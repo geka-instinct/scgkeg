@@ -64,8 +64,10 @@
 - New coverage: the timers lock (released, refuses while held, `list`
   does not block, an inherited lock does not deadlock); the burst floor
   at 1/100/256 kbit/s; r2q/quantum arithmetic (quantum inside the
-  1000..60000-byte no-warning band for 1..100000 kbit/s) and `r2q 8333` /
-  `quantum 1500` in the tc calls; the honest offload status,
+  1000..60000-byte no-warning band for 8..100000 kbit/s; at 1 kbit/s r2q is
+  already at its floor of 1, so the computed quantum is 125 bytes and the
+  explicit `quantum 1500` on every class is what keeps the kernel quiet)
+  and `r2q 8333` / `quantum 1500` in the tc calls; the honest offload status,
   `restart-needed` quiet before and firing after a later IPA line, and
   the doctor warning; the hotspot start time being recorded; IPv6
   detection in the snapshot, status and doctor (quiet for link-local);
