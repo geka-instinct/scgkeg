@@ -1,0 +1,158 @@
+# SCGKEG Architecture
+
+**Project:** SCGKEG — Smart Hotspot Speed Controller
+**Author:** GEKA (`@GEKA_EP`) · **Channel:** https://t.me/SCGKEG
+
+## Goals
+
+A privileged Android networking utility that never claims success it cannot
+verify. Four rules drive every component:
+
+1. **Ownership** — traffic control is shared kernel state. Touch only what is
+   provably ours.
+2. **Verification** — read the kernel back after every mutation.
+3. **Idempotence** — re-applying an unchanged policy must be a no-op.
+4. **Observability** — every refusal and failure names its cause and lands in a
+   file the UI can show.
+
+## Component map
+
+```
+KernelSU / KernelSU-Next
+   post-fs-data.sh   state directories, schema marker, stale lock cleanup
+   service.sh        single supervisor, 30 s cycle, log rotation
+   uninstall.sh      stop, owned-rule cleanup, remove state
+   action.sh         runs doctor.sh (module Action button)
+
+scripts/common.sh         paths, logging, validation, rate parsing, tc resolution
+scripts/hotspot.sh        interface selection, neighbour snapshot
+scripts/qos_engine.sh     the only component that runs tc
+scripts/device_manager.sh device records, delegates policy to qos_engine
+scripts/analytics.sh      interface counters, daily aggregates
+scripts/database.sh       versioned KEY=value persistence, backup/repair
+scripts/doctor.sh         on-device diagnostic
+
+webroot/index.html        WebUI entry
+webroot/js/api.js         KernelSU bridge, command allowlist, validation
+webroot/js/ui.js          the only event binder
+webroot/js/charts.js      canvas daily-traffic chart
+```
+
+There is no `api.cgi`. KernelSU's WebUI is a static WebView served from
+`https://mui.kernelsu.org` with an injected `ksu` bridge; there is no CGI
+runner, so the previous CGI file could only ever fail. The bridge is the
+supported path.
+
+## Interface selection
+
+Layered evidence, strongest first:
+
+1. interfaces with a private IPv4 address (`10/8`, `172.16/12`, `192.168/16`)
+   that are **not** the default-route device,
+2. known OEM hotspot names (`wlan1`, `ap0`, `softap0`, `swlan0`, `tether0`,
+   `br0`, `wlan2`) that exist and are not the default route,
+3. any `wlan*`/`ap*`/`tether*` link that is not the default route.
+
+Excluding the default-route interface is what stops the module from shaping the
+station link (`wlan0`) instead of the access point (`wlan1`).
+
+Clients come from `ip neigh show dev <iface>`, with `/proc/net/arp` as an IPv4
+fallback when the neighbour table is empty. Entries without an `lladdr`, and
+`FAILED`/`INCOMPLETE` states, are not clients. IPv6 entries are recorded with a
+family marker so one phone with a v4 and a v6 neighbour entry stays one device
+(the device layer keys on MAC).
+
+## Traffic control
+
+Single hierarchy, one code path:
+
+```
+root 1: htb default 10
+  1:10    global limit       htb rate <kbps>kbit ceil <kbps>kbit
+  1:1xx   per-device limits  htb rate <kbps>kbit ceil <kbps>kbit
+          filter parent 1: protocol ip prio <xx> u32 match ip dst <ip>/32 flowid 1:<xx>
+```
+
+Class minors are allocated from the device table (first free from 100), so two
+addresses can never share a class. The old `100 + (last octet % 100)` scheme
+collided.
+
+When only BusyBox `tc` is available the engine installs a TBF root instead and
+refuses per-device shaping with a message naming the missing capability. A
+static iproute2 binary in `bin/tc` takes precedence over `/system/bin/tc`.
+
+### Ownership model
+
+`data/qos.owner` records `iface`, `root` handle and `kind`. A root qdisc is
+ours only when the live kind and handle both match the record. Replacement is
+allowed for kernel/Android defaults and for our own qdisc; anything else is
+refused unless `config/settings.conf` sets `allow_replace_foreign=1`.
+
+`clear-global`, `remove-device`, `cleanup` and uninstall only ever delete
+recorded handles. No code path runs `tc qdisc del ... root` on an interface it
+cannot prove it owns.
+
+### Idempotent reconcile
+
+`qos_engine.sh reconcile` compares the saved policy with the live state
+(`tc class show`/`tc qdisc show` for the expected rate). Equal state means no
+mutation at all. This replaced a 5 s loop that replaced the qdisc on every tick.
+
+## Persistence
+
+`/data/adb/ksu/scgkeg`, `0700` directories and `0600` files:
+
+| Path | Content |
+|---|---|
+| `config/schema.version` | schema marker (1) |
+| `config/settings.conf` | `interval`, `allow_replace_foreign` |
+| `data/global.conf` | `LIMIT_KPS`, `LIMIT_KBIT`, `IFACE`, `MODE`, `TS` |
+| `data/devices.conf` | `id\|ip\|mac\|state\|iface\|policy\|quota\|last_seen` |
+| `data/qos.devices` | `ip\|kbps\|classid\|iface\|ts` |
+| `data/qos.owner` | `iface`, `root`, `kind` |
+| `data/qos.error` | last failure message |
+| `data/clients.snapshot` | `ip\|mac\|state\|iface\|family` |
+| `data/analytics.samples` | `ts\|iface\|rx\|tx`, 24 h retention |
+| `data/analytics.daily` | `day\|iface\|rx_bytes\|tx_bytes`, 30 d retention |
+| `run/` | `active_iface`, `service.lock`, `stop`, `analytics.last` |
+| `log/` | `service.log`, `boot.log`, `uninstall.log`, rotated at 512 KiB |
+
+Writes go through a temp file plus rename. Values are read by key with `sed`,
+never `eval`ed.
+
+## Analytics
+
+`analytics.sh sample` reads `/sys/class/net/<iface>/statistics/{rx,tx}_bytes`,
+appends a raw sample, folds the delta into today's row for that interface, and
+prunes at most once an hour. Interface totals are never presented as per-device
+usage.
+
+## WebUI contract
+
+`api.js` resolves the module directory (`/data/adb/modules/scgkeg`, falling back
+to `/data/adb/modules_update/scgkeg`), detects which bridge shape the manager
+exposes (callback `exec(cmd, options, cb)` or synchronous `exec(cmd)`), and runs
+an allowlisted script with quoted arguments. In synchronous mode the command is
+wrapped so exit status and stderr survive; the UI therefore shows real failures
+instead of an empty success.
+
+`ui.js` is the only file that binds events, and `index.html` loads it as a
+module with an external stylesheet, so there is exactly one handler per control.
+
+## Failure handling
+
+Missing binary, no interface, non-root execution, foreign qdisc, unsupported
+capability, tc rejection, verification mismatch and corrupt state all produce a
+non-zero exit, a message on stderr, a line in `data/qos.error` and a UI notice.
+The supervisor contains worker failures by running each worker as a separate
+process.
+
+## Extension points
+
+- Per-device byte accounting: parse `tc -s class show` counters, or use
+  nftables sets; never relabel interface totals.
+- IPv6 per-device filters (`protocol ipv6`, `match ip6 dst`).
+- Quota enforcement on top of the accounting counters (the device table already
+  has a `quota` column).
+- Native netlink backend to drop the `tc` binary dependency.
+- Signed release artifacts and an `update.json` update channel.

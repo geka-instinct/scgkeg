@@ -1,0 +1,46 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Syntax check
+        run: |
+          for f in post-fs-data.sh service.sh uninstall.sh action.sh scripts/*.sh tests/*.sh build.sh; do
+            sh -n "$f" || exit 1
+          done
+      - name: ShellCheck
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y shellcheck
+          shellcheck -s sh -e SC2086,SC1090,SC3043 post-fs-data.sh service.sh uninstall.sh action.sh scripts/*.sh build.sh || true
+      - name: Tests
+        run: |
+          for t in tests/test_*.sh; do TEST_SH=/bin/sh sh "$t"; done
+      - name: Build module zip
+        run: ./build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: scgkeg-module
+          path: dist/*.zip
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./build.sh
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.zip
+          generate_release_notes: true

@@ -1,0 +1,87 @@
+#!/bin/sh
+# Shared harness for the SCGKEG tests. Runs on any POSIX shell (dash, ash,
+# bash) with mocked ip/tc/id so the logic can be tested off-device.
+
+TEST_SH=${TEST_SH:-/bin/sh}
+PROJECT_ROOT=$(cd "$(dirname "$0")/.." && pwd)
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/scgkeg-test.XXXXXX")
+STATE="$TMP/state"
+BIN="$TMP/bin"
+FIXTURE="$TMP/fixture"
+NET="$TMP/net"
+
+mkdir -p "$BIN" "$FIXTURE" "$STATE" "$NET"
+cp "$PROJECT_ROOT/tests/mocks/ip" "$PROJECT_ROOT/tests/mocks/tc" "$PROJECT_ROOT/tests/mocks/id" "$BIN/"
+chmod 0755 "$BIN/ip" "$BIN/tc" "$BIN/id"
+
+export IP_FIXTURE="$FIXTURE"
+export TC_STATE="$TMP/tcstate"
+export SCGKEG_STATE_DIR="$STATE"
+export SCGKEG_CONFIG_DIR="$STATE/config"
+export SCGKEG_DATA_DIR="$STATE/data"
+export SCGKEG_RUN_DIR="$STATE/run"
+export SCGKEG_LOG_DIR="$STATE/log"
+export SCGKEG_LOG_FILE="$STATE/log/test.log"
+export SCGKEG_IP="$BIN/ip"
+export SCGKEG_TC="$BIN/tc"
+export SCGKEG_ID="$BIN/id"
+export SCGKEG_SYS_CLASS_NET="$NET"
+export SCGKEG_SH="$TEST_SH"
+
+FAILED=0
+PASSED=0
+
+fail() { printf 'FAIL: %s\n' "$*" >&2; FAILED=$((FAILED + 1)); }
+pass() { printf 'PASS: %s\n' "$*"; PASSED=$((PASSED + 1)); }
+assert_eq() {
+    if [ "$1" = "$2" ]; then pass "$3"; else fail "$3 (expected '$2', got '$1')"; fi
+}
+assert_contains() {
+    case "$1" in
+        *"$2"*) pass "$3" ;;
+        *) fail "$3 (expected to contain '$2', got '$1')" ;;
+    esac
+}
+assert_not_contains() {
+    case "$1" in
+        *"$2"*) fail "$3 (should not contain '$2')" ;;
+        *) pass "$3" ;;
+    esac
+}
+
+cleanup() { rm -rf "$TMP" 2>/dev/null || true; }
+trap cleanup EXIT INT TERM
+
+finish() {
+    printf '\n%s passed, %s failed\n' "$PASSED" "$FAILED"
+    [ "$FAILED" -eq 0 ] || exit 1
+    exit 0
+}
+
+run_script() {
+    script="$1"
+    shift
+    "$TEST_SH" "$PROJECT_ROOT/scripts/$script" "$@"
+}
+
+write_fixtures() {
+    cat > "$FIXTURE/addrs" <<'EOF'
+1: lo    inet 127.0.0.1/8 scope host lo
+4: wlan0    inet 192.168.1.24/24 brd 192.168.1.255 scope global wlan0
+9: wlan1    inet 192.168.43.1/24 brd 192.168.43.255 scope global wlan1
+EOF
+    cat > "$FIXTURE/default" <<'EOF'
+default via 192.168.1.1 dev wlan0 proto dhcp metric 600
+EOF
+    cat > "$FIXTURE/links" <<'EOF'
+1: lo: <LOOPBACK,UP>
+4: wlan0: <BROADCAST,UP>
+9: wlan1: <BROADCAST,UP>
+EOF
+    cat > "$FIXTURE/neigh.wlan1" <<'EOF'
+192.168.43.5 dev wlan1 lladdr aa:bb:cc:dd:ee:01 REACHABLE
+192.168.43.6 dev wlan1 lladdr aa:bb:cc:dd:ee:02 STALE
+192.168.43.7 dev wlan1 FAILED
+fe80::aabb:ccff:fedd:ee01 dev wlan1 lladdr aa:bb:cc:dd:ee:01 STALE
+EOF
+}

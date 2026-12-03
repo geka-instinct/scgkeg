@@ -1,0 +1,30 @@
+#!/bin/sh
+# Test double for Android's ip command. Controlled by IP_FIXTURE.
+fixture="${IP_FIXTURE:?IP_FIXTURE not set}"
+case "$*" in
+  "-o -4 addr show")
+    cat "$fixture/addrs" 2>/dev/null
+    exit 0
+    ;;
+  "route show default")
+    cat "$fixture/default" 2>/dev/null
+    exit 0
+    ;;
+  "-o link show")
+    cat "$fixture/links" 2>/dev/null
+    exit 0
+    ;;
+  neigh\ show\ dev\ *)
+    iface=${4:-}
+    cat "$fixture/neigh.$iface" 2>/dev/null
+    exit 0
+    ;;
+  link\ show\ dev\ *)
+    iface=${4:-}
+    if grep -qE "^[0-9]+: $iface:" "$fixture/links" 2>/dev/null; then exit 0; fi
+    exit 1
+    ;;
+  *)
+    exit 1
+    ;;
+esac

@@ -1,0 +1,295 @@
+#!/system/bin/sh
+# SCGKEG — shared runtime helpers
+# Author: GEKA (@GEKA_EP)
+# Channel: https://t.me/SCGKEG
+#
+# Sourced by every SCGKEG worker. POSIX-sh / BusyBox-ash compatible.
+# Contains no privileged networking actions by itself.
+
+if [ -z "${SCGKEG_ROOT:-}" ]; then
+    SCGKEG_ROOT=${PWD:-/data/adb/modules/scgkeg}
+fi
+
+SCGKEG_STATE_DIR="${SCGKEG_STATE_DIR:-/data/adb/ksu/scgkeg}"
+SCGKEG_CONFIG_DIR="${SCGKEG_CONFIG_DIR:-$SCGKEG_STATE_DIR/config}"
+SCGKEG_DATA_DIR="${SCGKEG_DATA_DIR:-$SCGKEG_STATE_DIR/data}"
+SCGKEG_RUN_DIR="${SCGKEG_RUN_DIR:-$SCGKEG_STATE_DIR/run}"
+SCGKEG_LOG_DIR="${SCGKEG_LOG_DIR:-$SCGKEG_STATE_DIR/log}"
+SCGKEG_LOG_FILE="${SCGKEG_LOG_FILE:-$SCGKEG_LOG_DIR/scgkeg.log}"
+SCGKEG_LOCK_DIR="${SCGKEG_LOCK_DIR:-$SCGKEG_RUN_DIR/state.lock}"
+SCGKEG_LOG_MAX_BYTES="${SCGKEG_LOG_MAX_BYTES:-524288}"
+SCGKEG_LOG_KEEP_LINES="${SCGKEG_LOG_KEEP_LINES:-400}"
+
+KSU_BUSYBOX="${KSU_BUSYBOX:-/data/adb/ksu/bin/busybox}"
+
+# Root handle used by SCGKEG on the hotspot interface. Everything this module
+# installs lives under this handle, which is what makes ownership verifiable.
+SCGKEG_ROOT_HANDLE="${SCGKEG_ROOT_HANDLE:-1:}"
+SCGKEG_GLOBAL_CLASS="${SCGKEG_GLOBAL_CLASS:-10}"
+SCGKEG_DEVICE_MINOR_BASE="${SCGKEG_DEVICE_MINOR_BASE:-100}"
+SCGKEG_DEVICE_MINOR_MAX="${SCGKEG_DEVICE_MINOR_MAX:-999}"
+
+# Root qdiscs that belong to the kernel/Android by default. Replacing one of
+# these is normal and safe; replacing anything else is treated as foreign.
+SCGKEG_DEFAULT_QDISCS="noqueue pfifo_fast fq_codel fq pfifo mq mqprio"
+
+find_cmd() {
+    common_cmd="$1"
+    common_fallback="$2"
+    command -v "$common_cmd" 2>/dev/null || printf '%s\n' "$common_fallback"
+}
+
+SCGKEG_DATE="${SCGKEG_DATE:-$(find_cmd date /system/bin/date)}"
+SCGKEG_AWK="${SCGKEG_AWK:-$(find_cmd awk /system/bin/awk)}"
+SCGKEG_SED="${SCGKEG_SED:-$(find_cmd sed /system/bin/sed)}"
+SCGKEG_GREP="${SCGKEG_GREP:-$(find_cmd grep /system/bin/grep)}"
+SCGKEG_CUT="${SCGKEG_CUT:-$(find_cmd cut /system/bin/cut)}"
+SCGKEG_CAT="${SCGKEG_CAT:-$(find_cmd cat /system/bin/cat)}"
+SCGKEG_MKDIR="${SCGKEG_MKDIR:-$(find_cmd mkdir /system/bin/mkdir)}"
+SCGKEG_MV="${SCGKEG_MV:-$(find_cmd mv /system/bin/mv)}"
+SCGKEG_RM="${SCGKEG_RM:-$(find_cmd rm /system/bin/rm)}"
+SCGKEG_SLEEP="${SCGKEG_SLEEP:-$(find_cmd sleep /system/bin/sleep)}"
+SCGKEG_ID="${SCGKEG_ID:-$(find_cmd id /system/bin/id)}"
+SCGKEG_IP="${SCGKEG_IP:-$(find_cmd ip /system/bin/ip)}"
+SCGKEG_TAIL="${SCGKEG_TAIL:-$(find_cmd tail /system/bin/tail)}"
+SCGKEG_WC="${SCGKEG_WC:-$(find_cmd wc /system/bin/wc)}"
+SCGKEG_CHMOD="${SCGKEG_CHMOD:-$(find_cmd chmod /system/bin/chmod)}"
+
+scgkeg_init_state() {
+    "$SCGKEG_MKDIR" -p "$SCGKEG_CONFIG_DIR" "$SCGKEG_DATA_DIR" \
+        "$SCGKEG_RUN_DIR" "$SCGKEG_LOG_DIR" 2>/dev/null || return 1
+    [ -f "$SCGKEG_LOG_FILE" ] || : > "$SCGKEG_LOG_FILE" 2>/dev/null || return 1
+    "$SCGKEG_CHMOD" 0700 "$SCGKEG_STATE_DIR" "$SCGKEG_CONFIG_DIR" "$SCGKEG_DATA_DIR" \
+        "$SCGKEG_RUN_DIR" "$SCGKEG_LOG_DIR" 2>/dev/null || true
+    "$SCGKEG_CHMOD" 0600 "$SCGKEG_LOG_FILE" 2>/dev/null || true
+    return 0
+}
+
+# Keep the log bounded. Android has no logrotate, and a supervisor that logs
+# every cycle would otherwise fill /data over weeks.
+scgkeg_rotate_log() {
+    [ -f "$SCGKEG_LOG_FILE" ] || return 0
+    size=$("$SCGKEG_WC" -c < "$SCGKEG_LOG_FILE" 2>/dev/null | tr -d ' ')
+    case "$size" in ''|*[!0-9]*) return 0 ;; esac
+    [ "$size" -gt "$SCGKEG_LOG_MAX_BYTES" ] || return 0
+    "$SCGKEG_TAIL" -n "$SCGKEG_LOG_KEEP_LINES" "$SCGKEG_LOG_FILE" > "$SCGKEG_LOG_FILE.cut" 2>/dev/null || return 0
+    "$SCGKEG_MV" -f "$SCGKEG_LOG_FILE.cut" "$SCGKEG_LOG_FILE" 2>/dev/null || true
+    return 0
+}
+
+scgkeg_log() {
+    scgkeg_init_state >/dev/null 2>&1 || true
+    printf '[%s] %s\n' "$("$SCGKEG_DATE" '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" "$*" \
+        >> "$SCGKEG_LOG_FILE" 2>/dev/null || true
+    scgkeg_rotate_log
+}
+
+scgkeg_warn() {
+    scgkeg_log "WARNING: $*"
+}
+
+scgkeg_error() {
+    scgkeg_log "ERROR: $*"
+    return 1
+}
+
+scgkeg_require_root() {
+    if [ "$("$SCGKEG_ID" -u 2>/dev/null)" != "0" ]; then
+        scgkeg_error "root privileges are required"
+        return 1
+    fi
+    return 0
+}
+
+scgkeg_trim() {
+    printf '%s\n' "${1:-}" | "$SCGKEG_SED" -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
+}
+
+scgkeg_valid_uint() {
+    case "${1:-}" in
+        ''|*[!0-9]*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+# Read a KEY=value entry without eval, so stored values can never become code.
+scgkeg_get_config() {
+    config_file="$1"
+    config_key="$2"
+    [ -f "$config_file" ] || return 1
+    "$SCGKEG_SED" -n "s/^${config_key}=//p" "$config_file" 2>/dev/null | "$SCGKEG_SED" -n '1p'
+}
+
+scgkeg_set_config() {
+    config_file="$1"
+    config_key="$2"
+    config_value="$3"
+    temp="${config_file}.new.$$"
+    if [ -f "$config_file" ]; then
+        "$SCGKEG_AWK" -F'=' -v key="$config_key" '$1 != key' "$config_file" > "$temp" 2>/dev/null || return 1
+    else
+        : > "$temp" || return 1
+    fi
+    printf '%s=%s\n' "$config_key" "$config_value" >> "$temp" || return 1
+    "$SCGKEG_CHMOD" 0600 "$temp" 2>/dev/null || true
+    "$SCGKEG_MV" -f "$temp" "$config_file" 2>/dev/null
+}
+
+scgkeg_atomic_write() {
+    target="$1"
+    shift
+    temp="${target}.new.$$"
+    printf '%s\n' "$*" > "$temp" 2>/dev/null || { "$SCGKEG_RM" -f "$temp" 2>/dev/null; return 1; }
+    "$SCGKEG_CHMOD" 0600 "$temp" 2>/dev/null || true
+    "$SCGKEG_MV" -f "$temp" "$target" 2>/dev/null
+}
+
+# Rates: plain numbers and K/k mean kilobits/s, M/m means 1024 kbit/s, and a
+# decimal is allowed (1.5M = 1536). Returns integer kbit/s.
+scgkeg_rate_kbps() {
+    rate=$(scgkeg_trim "${1:-}")
+    [ -n "$rate" ] || return 1
+    number=$rate
+    multiplier=1
+    case "$rate" in
+        *[Mm]) number=${rate%?}; multiplier=1024 ;;
+        *[Kk]) number=${rate%?}; multiplier=1 ;;
+    esac
+    case "$number" in
+        ''|.|*[!0-9.]*|*.*.*) return 1 ;;
+    esac
+    kbps=$("$SCGKEG_AWK" -v n="$number" -v m="$multiplier" \
+        'BEGIN { printf "%d", (n * m) + 0.5 }' 2>/dev/null)
+    scgkeg_valid_uint "$kbps" || return 1
+    [ "$kbps" -gt 0 ] 2>/dev/null || return 1
+    [ "$kbps" -le 100000000 ] 2>/dev/null || return 1
+    printf '%s\n' "$kbps"
+}
+
+scgkeg_valid_iface() {
+    case "${1:-}" in
+        ''|*[!A-Za-z0-9_.:-]*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+scgkeg_valid_ipv4() {
+    case "${1:-}" in
+        ''|*[!0-9.]*) return 1 ;;
+        *.*.*.*.*) return 1 ;;
+    esac
+    printf '%s\n' "$1" | "$SCGKEG_AWK" -F. '
+        NF == 4 { for (i = 1; i <= 4; i++) if ($i !~ /^[0-9]+$/ || $i > 255) exit 1; exit 0 }
+        { exit 1 }' 2>/dev/null
+}
+
+# Workers call each other through this helper instead of executing the script
+# directly, so a missing exec bit or a shell without the Android shebang cannot
+# break the chain.
+SCGKEG_SH="${SCGKEG_SH:-/system/bin/sh}"
+scgkeg_run() {
+    script="$1"
+    shift
+    [ -f "$script" ] || return 127
+    "$SCGKEG_SH" "$script" "$@"
+}
+
+scgkeg_now() {
+    "$SCGKEG_DATE" +%s 2>/dev/null
+}
+
+scgkeg_sleep() {
+    "$SCGKEG_SLEEP" "${1:-1}" 2>/dev/null || true
+}
+
+scgkeg_iface_exists() {
+    iface="${1:-}"
+    scgkeg_valid_iface "$iface" || return 1
+    "$SCGKEG_IP" link show dev "$iface" >/dev/null 2>&1
+}
+
+# Resolve the traffic-control binary once per process.
+#   SCGKEG_TC_CMD  command string (may contain a space, e.g. busybox tc)
+#   SCGKEG_TC_KIND iproute2 | busybox
+#   SCGKEG_TC_HTB  1 when htb classes and u32 filters are supported
+#
+# BusyBox's tc applet only implements a subset (pfifo/tbf/sfq and friends); it
+# has no htb class support and no u32 match, so per-device shaping requires a
+# real iproute2 tc. A static tc can be dropped into the module's bin/ folder.
+scgkeg_tc_resolve() {
+    [ -n "${SCGKEG_TC_RESOLVED:-}" ] && return 0
+    SCGKEG_TC_RESOLVED=1
+    SCGKEG_TC_CMD=""
+    SCGKEG_TC_KIND=""
+    SCGKEG_TC_HTB=0
+
+    if [ -n "${SCGKEG_TC:-}" ] && [ -x "${SCGKEG_TC}" ]; then
+        SCGKEG_TC_CMD="$SCGKEG_TC"
+    elif [ -x "$SCGKEG_ROOT/bin/tc" ]; then
+        SCGKEG_TC_CMD="$SCGKEG_ROOT/bin/tc"
+    elif [ -x /system/bin/tc ]; then
+        SCGKEG_TC_CMD=/system/bin/tc
+    elif [ -x "$KSU_BUSYBOX" ] && "$KSU_BUSYBOX" --list 2>/dev/null | "$SCGKEG_GREP" -qx tc; then
+        SCGKEG_TC_CMD="$KSU_BUSYBOX tc"
+    elif command -v tc >/dev/null 2>&1; then
+        SCGKEG_TC_CMD=$(command -v tc)
+    fi
+
+    [ -n "$SCGKEG_TC_CMD" ] || return 1
+
+    case "$SCGKEG_TC_CMD" in
+        *busybox*) SCGKEG_TC_KIND=busybox; SCGKEG_TC_HTB=0 ;;
+        *) SCGKEG_TC_KIND=iproute2; SCGKEG_TC_HTB=1 ;;
+    esac
+    [ "${SCGKEG_TC_HTB_OVERRIDE:-}" = "1" ] && SCGKEG_TC_HTB=1
+    [ "${SCGKEG_TC_HTB_OVERRIDE:-}" = "0" ] && SCGKEG_TC_HTB=0
+    return 0
+}
+
+# Intentionally unquoted: the command may be "busybox tc".
+scgkeg_tc() {
+    scgkeg_tc_resolve || return 127
+    $SCGKEG_TC_CMD "$@"
+}
+
+scgkeg_tc_ready() {
+    scgkeg_tc_resolve || return 1
+    scgkeg_tc qdisc show >/dev/null 2>&1
+}
+
+# First word after "qdisc" on the root line, e.g. fq_codel / htb / noqueue.
+scgkeg_root_qdisc_kind() {
+    iface="${1:-}"
+    scgkeg_valid_iface "$iface" || return 1
+    scgkeg_tc qdisc show dev "$iface" 2>/dev/null | "$SCGKEG_AWK" '
+        NR == 1 { for (i = 1; i <= NF; i++) if ($i == "qdisc") { print $(i + 1); exit } }'
+}
+
+scgkeg_root_handle() {
+    iface="${1:-}"
+    scgkeg_valid_iface "$iface" || return 1
+    scgkeg_tc qdisc show dev "$iface" 2>/dev/null | "$SCGKEG_AWK" '
+        NR == 1 { for (i = 1; i <= NF; i++) if ($i == "qdisc") { print $(i + 2); exit } }'
+}
+
+scgkeg_is_default_qdisc() {
+    case "${1:-}" in
+        '') return 1 ;;
+    esac
+    for known in $SCGKEG_DEFAULT_QDISCS; do
+        [ "$1" = "$known" ] && return 0
+    done
+    return 1
+}
+
+# Burst sized for roughly 20 ms of traffic, clamped to sane bounds. The old
+# fixed 16 kbit burst throttled anything above a few hundred kbit/s.
+scgkeg_burst_bytes() {
+    kbps="${1:-0}"
+    burst=$((kbps * 3))
+    [ "$burst" -lt 3000 ] && burst=3000
+    [ "$burst" -gt 2000000 ] && burst=2000000
+    printf '%s\n' "$burst"
+}
+
+return 0 2>/dev/null || exit 0

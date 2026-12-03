@@ -1,0 +1,198 @@
+# SCGKEG
+
+**Smart hotspot bandwidth control for rooted Android.** A KernelSU / KernelSU-Next
+module that discovers the hotspot interface, shapes its traffic with `tc`, keeps
+per-device limits, records interface analytics, and shows all of it in a WebUI
+inside KernelSU Manager.
+
+**Author:** GEKA (`@GEKA_EP`) · **Channel:** https://t.me/SCGKEG
+
+> SCGKEG is a privileged networking tool. A wrong traffic-control rule can cut
+> hotspot connectivity. Keep a root shell and a recovery path available.
+
+## Status
+
+v1.1.0 is the first version whose logic actually holds together: the global
+limit applies, per-device limits work when the device has iproute2 `tc`, and
+every change is verified against kernel state before it is reported as applied.
+
+It has **not** been run on a real rooted device yet. The shell logic is covered
+by 86 off-device assertions against mocked `ip`/`tc`, and the tc command
+sequences follow iproute2 syntax, but vendor kernels, SELinux contexts and
+Android's own tethering qdiscs can still surprise you. Run `doctor` first.
+
+## Requirements
+
+| Requirement | Why |
+|---|---|
+| Root + KernelSU or KernelSU-Next | module lifecycle, WebUI bridge |
+| `/system/bin/ip` | interface and neighbour discovery (present on Android) |
+| iproute2 `tc` | traffic control. `/system/bin/tc` if your ROM ships it, a static `tc` in `bin/tc`, or BusyBox `tc` for global limits only |
+| Android 9+ | the scripts only use toybox/BusyBox utilities |
+
+BusyBox's `tc` applet implements a subset: `qdisc ... tbf` works, but `class ...
+htb` and `filter ... u32` do not (checked against BusyBox `networking/tc.c`).
+With only BusyBox tc you get the global limit and an honest error for
+per-device limits. Drop a static iproute2 `tc` into `bin/tc` to enable the rest.
+
+## Install
+
+1. Download `scgkeg-v1.1.0.zip` from Releases (or build it: `./build.sh`).
+2. KernelSU Manager → Modules → Install from storage → pick the zip.
+3. Reboot.
+4. Open the module's WebUI from the module card, or run the diagnostic first:
+
+```sh
+su -c 'sh /data/adb/modules/scgkeg/scripts/doctor.sh'
+```
+
+Do **not** download the repository as a ZIP and install that: GitHub wraps the
+files in a folder, and KernelSU refuses a module without `module.prop` at the
+archive root. Use the release artifact or `./build.sh`.
+
+## Quick start
+
+```sh
+# what does this phone support?
+su -c 'sh /data/adb/modules/scgkeg/scripts/qos_engine.sh capabilities'
+
+# 1 Mbit/s for the whole hotspot
+su -c 'sh /data/adb/modules/scgkeg/scripts/qos_engine.sh apply-global 1M'
+
+# 256 kbit/s for one client
+su -c 'sh /data/adb/modules/scgkeg/scripts/device_manager.sh apply 192.168.43.5 256'
+
+# what is actually installed right now
+su -c 'sh /data/adb/modules/scgkeg/scripts/qos_engine.sh status'
+
+# remove everything this module owns
+su -c 'sh /data/adb/modules/scgkeg/scripts/qos_engine.sh cleanup'
+```
+
+Rates: a plain number or `K`/`k` means kbit/s, `M`/`m` means 1024 kbit/s, and
+decimals are allowed (`1.5M` = 1536 kbit/s).
+
+## Commands
+
+| Script | Commands |
+|---|---|
+| `hotspot.sh` | `detect`, `list`, `reconcile`, `status` |
+| `qos_engine.sh` | `capabilities`, `apply-global RATE [IFACE]`, `clear-global`, `apply-device IP RATE [IFACE]`, `remove-device IP`, `reconcile`, `cleanup`, `status` |
+| `device_manager.sh` | `refresh`, `list`, `apply IP RATE [IFACE]`, `remove IP`, `clear`, `status` |
+| `analytics.sh` | `sample`, `status`, `history raw\|daily`, `prune` |
+| `database.sh` | `init`, `get FILE KEY`, `set FILE KEY VALUE`, `delete FILE KEY`, `list FILE`, `backup`, `repair`, `migrate` |
+| `doctor.sh` | no arguments: full diagnostic, exit 1 if a check failed |
+
+## How it works
+
+```
+root qdisc 1: htb default 10
+  class 1:10        global limit (traffic without its own class)
+  class 1:1xx       per-device limit, matched by u32 on destination IPv4
+```
+
+Every operation follows the same shape: validate, check ownership, change,
+then read the kernel state back. A change that cannot be verified is reported
+as a failure and written to `data/qos.error`.
+
+**Ownership.** The engine records the interface, root handle and qdisc kind it
+installed. Before touching a root qdisc it checks whether that qdisc is a
+kernel/Android default (`noqueue`, `pfifo_fast`, `fq_codel`, `fq`, `pfifo`,
+`mq`, `mqprio`) or its own. Anything else is refused rather than overwritten,
+because replacing another tool's qdisc can break it silently.
+
+**Reconciliation.** The service loop wakes every 30 s, refreshes discovery,
+re-applies the saved policy only if the live state drifted, and samples
+analytics. Nothing is re-applied while the kernel already matches, so the qdisc
+is not churned and flash is not rewritten every cycle.
+
+## WebUI
+
+Dashboard (interface, limit, mode, devices, ownership), Devices (per-client
+rate controls), Analytics (daily traffic chart), Administration (doctor,
+capabilities, QoS state, log, settings, backup). The page talks to the scripts
+through the KernelSU WebUI bridge and never accepts a free-form shell command
+from the browser.
+
+## Troubleshooting
+
+Start with `doctor.sh`. It prints `OK` / `WARN` / `FAIL` per check.
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `no traffic-control binary found` | no iproute2 `tc` and no BusyBox `tc` applet | put a static `tc` in `bin/tc` |
+| `per-device shaping needs iproute2 tc` | BusyBox tc only | same |
+| `refusing to replace foreign root qdisc` | another tool owns the root qdisc | inspect with `tc qdisc show dev <iface>`; set `allow_replace_foreign=1` in `config/settings.conf` only if you know it is safe |
+| `per-device shaping needs the SCGKEG htb hierarchy` | no global limit applied yet | apply a global limit first |
+| limit shows as applied but speed is unchanged | shaped the wrong interface, or the traffic egresses elsewhere | `hotspot.sh status`, then check `qos_engine.sh status` shows the same interface |
+| nothing at all happens | module disabled or service not running | check `log/service.log`, then `ls /data/adb/ksu/scgkeg/run` |
+
+## State and logs
+
+Everything lives under `/data/adb/ksu/scgkeg`:
+
+```
+config/schema.version   config/settings.conf
+data/global.conf        data/devices.conf      data/qos.devices
+data/qos.owner          data/qos.error         data/clients.snapshot
+data/analytics.samples  data/analytics.daily
+run/active_iface        run/service.lock       run/stop
+log/service.log         log/boot.log           log/uninstall.log
+```
+
+Files are `0600`, directories `0700`, and writes are atomic (temp file plus
+rename). Values are read by key, never evaluated as shell code.
+
+## Uninstall
+
+Remove the module in KernelSU Manager. `uninstall.sh` stops the supervisor, asks
+the QoS engine to remove only the rules it recorded, and then deletes the state
+directory. If the engine is missing it leaves traffic-control state untouched
+instead of guessing.
+
+To reset without uninstalling:
+
+```sh
+su -c 'sh /data/adb/modules/scgkeg/scripts/qos_engine.sh cleanup'
+```
+
+## Limitations
+
+- Per-device limits need iproute2 `tc` and match IPv4 destinations only.
+- Analytics are interface totals. Per-device byte counts would need
+  `tc -s class show` parsing or nftables accounting; not implemented.
+- Global and per-device limits share one HTB root; changing the global limit
+  re-applies device classes.
+- No quota enforcement (bytes per day) yet, although the device table has the
+  column for it.
+- Replacing Android's own tethering qdisc can interfere with the system's
+  tethering accounting. The default is to refuse; use with care.
+
+## Development
+
+```sh
+./build.sh                 # syntax gate + dist/scgkeg-<version>.zip + SHA-256
+for t in tests/test_*.sh; do TEST_SH=/bin/sh sh "$t"; done
+```
+
+Tests run anywhere POSIX `sh` exists: they mock `ip`, `tc` and `id`, and cover
+rate parsing, interface selection, neighbour parsing, hierarchy building,
+ownership refusal, idempotent reconcile, per-device allocation, analytics
+aggregation and persistence.
+
+CI (`.github/workflows/build.yml`) runs the syntax check, ShellCheck, the tests
+and the build on every push, and attaches the zip to a GitHub release on a `v*`
+tag. To publish an update channel, build with
+`./build.sh --update-json https://raw.githubusercontent.com/<user>/<repo>/main/update.json`.
+
+## License
+
+GPL-3.0. See [`LICENSE`](LICENSE).
+
+## References
+
+1. KernelSU module guide — https://kernelsu.org/guide/module.html
+2. KernelSU module WebUI guide — https://kernelsu.org/guide/module-webui.html
+3. KernelSU module configuration — https://kernelsu.org/guide/module-config.html
+4. `tc-htb(8)` and `tc-tbf(8)` — iproute2 manual pages
+5. BusyBox `networking/tc.c` (applet scope) — https://github.com/mirror/busybox/blob/master/networking/tc.c

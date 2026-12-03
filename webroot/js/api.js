@@ -1,0 +1,215 @@
+/* SCGKEG WebUI API client
+ * Author: GEKA (@GEKA_EP)
+ * Channel: https://t.me/SCGKEG
+ *
+ * Talks to the module scripts through the KernelSU WebUI bridge. Two bridge
+ * shapes exist in the wild: a callback form (exec(cmd, options, cb)) and a
+ * synchronous form (exec(cmd) -> stdout). Both are supported; the shape is
+ * detected once with a cheap probe, and the synchronous path wraps the command
+ * so exit status and stderr still come back.
+ */
+
+const MODULE_ID = "scgkeg";
+const MODULE_CANDIDATES = [
+  `/data/adb/modules/${MODULE_ID}`,
+  `/data/adb/modules_update/${MODULE_ID}`
+];
+
+let moduleDir = null;
+let bridgeMode = null;
+
+function bridge() {
+  const ksu = globalThis.ksu;
+  if (!ksu || typeof ksu.exec !== "function") return null;
+  return ksu;
+}
+
+function callbackExec(command, timeoutMs) {
+  const ksu = bridge();
+  return new Promise(resolve => {
+    const name = `__scgkeg_cb_${Date.now()}_${Math.floor(Math.random() * 1e6)}`;
+    let settled = false;
+    const finish = result => {
+      if (settled) return;
+      settled = true;
+      try { delete globalThis[name]; } catch (_) { /* ignore */ }
+      resolve(result);
+    };
+    globalThis[name] = (errno, stdout, stderr) =>
+      finish({ errno: Number(errno) || 0, stdout: stdout || "", stderr: stderr || "" });
+    setTimeout(() => finish(null), timeoutMs);
+    try {
+      ksu.exec(command, JSON.stringify({}), name);
+    } catch (error) {
+      finish({ errno: 127, stdout: "", stderr: String(error) });
+    }
+  });
+}
+
+function syncExec(command) {
+  const ksu = bridge();
+  const marker = "__SCGKEG_EXIT__";
+  let raw;
+  try {
+    raw = String(ksu.exec(`{ ${command} ; } 2>&1; echo "${marker}$?"`) ?? "");
+  } catch (error) {
+    return { errno: 127, stdout: "", stderr: String(error) };
+  }
+  const match = raw.match(new RegExp(`${marker}(\\d+)\\s*$`));
+  const errno = match ? Number(match[1]) : 0;
+  const stdout = match ? raw.slice(0, match.index) : raw;
+  return { errno, stdout, stderr: errno === 0 ? "" : stdout };
+}
+
+async function detectMode() {
+  if (bridgeMode) return bridgeMode;
+  if (!bridge()) throw new Error("KernelSU WebUI bridge is unavailable. Open this page from KernelSU Manager.");
+  const probe = await callbackExec("echo scgkeg", 1500);
+  bridgeMode = probe && probe.stdout.includes("scgkeg") ? "callback" : "sync";
+  return bridgeMode;
+}
+
+async function execRaw(command) {
+  const mode = await detectMode();
+  if (mode === "callback") {
+    const result = await callbackExec(command, 60000);
+    return result || { errno: 1, stdout: "", stderr: "The WebUI bridge did not answer in time." };
+  }
+  return syncExec(command);
+}
+
+function shellQuote(value) {
+  return `'${String(value).replaceAll("'", `'\\''`)}'`;
+}
+
+async function resolveModuleDir() {
+  if (moduleDir) return moduleDir;
+  for (const candidate of MODULE_CANDIDATES) {
+    const result = await execRaw(`test -f ${shellQuote(`${candidate}/module.prop`)} && echo ok`);
+    if (result.stdout.trim() === "ok") {
+      moduleDir = candidate;
+      return moduleDir;
+    }
+  }
+  throw new Error("SCGKEG module files were not found on this device.");
+}
+
+async function run(scriptName, args = []) {
+  const dir = await resolveModuleDir();
+  const allowed = new Set(["hotspot.sh", "qos_engine.sh", "device_manager.sh", "analytics.sh", "database.sh", "doctor.sh"]);
+  if (!allowed.has(scriptName)) throw new Error("Unsupported backend script.");
+  const command = ["/system/bin/sh", shellQuote(`${dir}/scripts/${scriptName}`), ...args.map(shellQuote)].join(" ");
+  const result = await execRaw(command);
+  if (result.errno !== 0) {
+    throw new Error((result.stderr || result.stdout || `Backend command failed (${result.errno}).`).trim());
+  }
+  return result.stdout;
+}
+
+export function assertRate(rate) {
+  const value = String(rate ?? "").trim();
+  if (!/^[0-9]+(\.[0-9]+)?[kKmM]?$/.test(value)) throw new Error("Rate must look like 512, 512k or 1.5M.");
+  return value;
+}
+
+export function assertIPv4(ip) {
+  const value = String(ip ?? "").trim();
+  if (!/^[0-9]{1,3}(\.[0-9]{1,3}){3}$/.test(value)) throw new Error("A valid IPv4 address is required.");
+  if (value.split(".").some(octet => Number(octet) > 255)) throw new Error("IPv4 address has an invalid octet.");
+  return value;
+}
+
+export function assertInterface(iface) {
+  const value = String(iface ?? "").trim();
+  if (value && !/^[A-Za-z0-9_.:-]+$/.test(value)) throw new Error("Invalid interface name.");
+  return value;
+}
+
+export function parseRecords(text) {
+  const body = String(text || "").trim();
+  return body ? body.split(/\r?\n/).filter(Boolean).map(line => line.split("|")) : [];
+}
+
+function parseKeyValues(text) {
+  const out = {};
+  String(text || "").split(/\r?\n/).forEach(line => {
+    const index = line.indexOf("=");
+    if (index > 0) out[line.slice(0, index)] = line.slice(index + 1);
+  });
+  return out;
+}
+
+export const api = {
+  async capabilities() {
+    return parseKeyValues(await run("qos_engine.sh", ["capabilities"]));
+  },
+  async interfaceName() {
+    try { return (await run("hotspot.sh", ["detect"])).trim(); } catch (_) { return ""; }
+  },
+  async hotspotStatus() {
+    return run("hotspot.sh", ["status"]);
+  },
+  async qosStatus() {
+    return run("qos_engine.sh", ["status"]);
+  },
+  async applyGlobal(rate, iface = "") {
+    const args = ["apply-global", assertRate(rate)];
+    const validated = assertInterface(iface);
+    if (validated) args.push(validated);
+    return run("qos_engine.sh", args);
+  },
+  async clearGlobal() {
+    return run("qos_engine.sh", ["clear-global"]);
+  },
+  async devices({ refresh = false } = {}) {
+    if (refresh) await run("device_manager.sh", ["refresh"]);
+    return parseRecords(await run("device_manager.sh", ["list"]));
+  },
+  async applyDevice(ip, rate, iface = "") {
+    const args = ["apply", assertIPv4(ip), assertRate(rate)];
+    const validated = assertInterface(iface);
+    if (validated) args.push(validated);
+    return run("device_manager.sh", args);
+  },
+  async removeDevice(ip) {
+    return run("device_manager.sh", ["remove", assertIPv4(ip)]);
+  },
+  async clearDevices() {
+    return run("device_manager.sh", ["clear"]);
+  },
+  async analyticsStatus() {
+    return run("analytics.sh", ["status"]);
+  },
+  async analyticsHistory(format = "daily") {
+    if (!["daily", "raw"].includes(format)) throw new Error("Unsupported history format.");
+    return run("analytics.sh", ["history", format]);
+  },
+  async sampleNow() {
+    return run("analytics.sh", ["sample"]);
+  },
+  async logs(lines = 200) {
+    const count = Number(lines);
+    if (!Number.isInteger(count) || count < 1 || count > 1000) throw new Error("Invalid log line count.");
+    const result = await execRaw(`tail -n ${count} ${shellQuote("/data/adb/ksu/scgkeg/log/service.log")} 2>/dev/null || true`);
+    return result.stdout;
+  },
+  async doctor() {
+    const result = await execRaw(`/system/bin/sh ${shellQuote(`${await resolveModuleDir()}/scripts/doctor.sh`)} 2>&1 || true`);
+    return result.stdout;
+  },
+  async backup() {
+    return run("database.sh", ["backup"]);
+  },
+  async setSetting(key, value) {
+    return run("database.sh", ["set", "settings", key, value]);
+  },
+  async getSetting(key) {
+    try {
+      return (await run("database.sh", ["get", "settings", key])).trim();
+    } catch (_) {
+      return "";
+    }
+  }
+};
+
+export default api;

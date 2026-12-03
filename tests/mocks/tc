@@ -1,0 +1,100 @@
+#!/bin/sh
+# Test double for tc. Keeps qdisc/class/filter state under TC_STATE and logs
+# every invocation to $TC_STATE/calls so tests can assert idempotency.
+state="${TC_STATE:?TC_STATE not set}"
+mkdir -p "$state" 2>/dev/null
+printf '%s\n' "$*" >> "$state/calls" 2>/dev/null
+
+obj=$1
+action=$2
+[ $# -ge 2 ] && shift 2 || shift $#
+
+dev=""; handle=""; classid=""; parent=""; rate=""; prio=""; dst=""; kind=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        dev) dev=$2; shift 2 ;;
+        handle) handle=$2; shift 2 ;;
+        classid) classid=$2; shift 2 ;;
+        parent) parent=$2; shift 2 ;;
+        rate) rate=$2; shift 2 ;;
+        prio) prio=$2; shift 2 ;;
+        dst) dst=$2; shift 2 ;;
+        htb|tbf|fq_codel|netem|pfifo_fast|noqueue) kind=$1; shift ;;
+        *) shift ;;
+    esac
+done
+
+normalise_rate() {
+    case "$1" in
+        *kbit) printf '%sKbit\n' "$(printf '%s' "$1" | sed 's/[kK]bit$//')" ;;
+        *) printf '%s\n' "$1" ;;
+    esac
+}
+
+case "$obj:$action" in
+    qdisc:show)
+        if [ -z "$dev" ]; then printf 'qdisc noqueue 0: root\n'; exit 0; fi
+        if [ -f "$state/qdisc.$dev" ]; then cat "$state/qdisc.$dev"; else printf 'qdisc fq_codel 0: root refcnt 2 limit 10240p\n'; fi
+        exit 0
+        ;;
+    qdisc:replace|qdisc:add)
+        case "$kind" in
+            htb) printf 'qdisc htb 1: root refcnt 2 default 10 r2q 10\n' > "$state/qdisc.$dev" ;;
+            tbf) printf 'qdisc tbf 1: root refcnt 2 rate %s burst 6000b lat 200ms\n' "$(normalise_rate "$rate")" > "$state/qdisc.$dev" ;;
+            *) printf 'qdisc %s 0: root\n' "$kind" > "$state/qdisc.$dev" ;;
+        esac
+        exit 0
+        ;;
+    qdisc:del)
+        rm -f "$state/qdisc.$dev" "$state/classes.$dev" "$state/filters.$dev"
+        exit 0
+        ;;
+    class:replace|class:add)
+        mkdir -p "$state"
+        tmp="$state/classes.$dev.new"
+        if [ -f "$state/classes.$dev" ]; then
+            grep -v "class htb $classid " "$state/classes.$dev" > "$tmp" 2>/dev/null || : > "$tmp"
+        else
+            : > "$tmp"
+        fi
+        printf 'class htb %s root rate %s ceil %s\n' "$classid" "$(normalise_rate "$rate")" "$(normalise_rate "$rate")" >> "$tmp"
+        mv "$tmp" "$state/classes.$dev"
+        exit 0
+        ;;
+    class:show)
+        [ -f "$state/classes.$dev" ] && cat "$state/classes.$dev"
+        exit 0
+        ;;
+    class:del)
+        if [ -f "$state/classes.$dev" ]; then
+            grep -v "class htb $classid " "$state/classes.$dev" > "$state/c.new" 2>/dev/null || : > "$state/c.new"
+            mv "$state/c.new" "$state/classes.$dev"
+        fi
+        exit 0
+        ;;
+    filter:replace|filter:add)
+        tmp="$state/filters.$dev.new"
+        if [ -f "$state/filters.$dev" ]; then
+            grep -v "pref $prio " "$state/filters.$dev" > "$tmp" 2>/dev/null || : > "$tmp"
+        else
+            : > "$tmp"
+        fi
+        printf 'filter parent %s protocol ip pref %s u32 match ip dst %s flowid 1:%s\n' "$parent" "$prio" "$dst" "$prio" >> "$tmp"
+        mv "$tmp" "$state/filters.$dev"
+        exit 0
+        ;;
+    filter:show)
+        [ -f "$state/filters.$dev" ] && cat "$state/filters.$dev"
+        exit 0
+        ;;
+    filter:del)
+        if [ -f "$state/filters.$dev" ]; then
+            grep -v "pref $prio " "$state/filters.$dev" > "$state/f.new" 2>/dev/null || : > "$state/f.new"
+            mv "$state/f.new" "$state/filters.$dev"
+        fi
+        exit 0
+        ;;
+    *)
+        exit 0
+        ;;
+esac

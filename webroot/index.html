@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#111827">
+  <title>SCGKEG Control Center</title>
+  <link rel="stylesheet" href="./css/style.css">
+</head>
+<body>
+<header class="app-header">
+  <h1>SCGKEG Control Center</h1>
+  <p>Hotspot traffic control · GEKA · <a href="https://t.me/SCGKEG" target="_blank" rel="noreferrer">Telegram channel</a></p>
+</header>
+
+<main class="app-main">
+  <nav class="tabs" aria-label="Sections">
+    <button class="tab active" type="button" data-tab="dashboard">Dashboard</button>
+    <button class="tab" type="button" data-tab="devices">Devices</button>
+    <button class="tab" type="button" data-tab="analytics">Analytics</button>
+    <button class="tab" type="button" data-tab="admin">Administration</button>
+  </nav>
+
+  <div id="notice" class="notice" hidden></div>
+
+  <section id="dashboard" class="active">
+    <div class="grid">
+      <div class="card"><div class="label">Hotspot interface</div><div id="iface" class="metric">—</div></div>
+      <div class="card"><div class="label">Global limit</div><div id="limit" class="metric">—</div></div>
+      <div class="card"><div class="label">Mode</div><div id="mode" class="metric">—</div></div>
+      <div class="card"><div class="label">Connected devices</div><div id="deviceCount" class="metric">—</div></div>
+      <div class="card"><div class="label">Root qdisc</div><div id="rootQdisc" class="metric small">—</div></div>
+      <div class="card"><div class="label">Service</div><div id="serviceState" class="metric status"><span class="dot"></span>Loading</div></div>
+    </div>
+
+    <div class="card spaced">
+      <h2>Global bandwidth control</h2>
+      <div class="row">
+        <label for="rate">Rate</label>
+        <input id="rate" inputmode="numeric" placeholder="512 or 1M">
+        <button type="button" data-rate="256">256 kps</button>
+        <button type="button" data-rate="512">512 kps</button>
+        <button type="button" data-rate="1024">1 Mbps</button>
+        <button type="button" data-rate="2M">2 Mbps</button>
+        <button id="apply" class="primary" type="button">Apply</button>
+        <button id="clearGlobal" class="danger" type="button">Clear</button>
+      </div>
+      <p class="hint">A limit is only reported as applied after the backend reads the kernel state back. If the interface already carries a qdisc this module does not own, the engine refuses instead of overwriting it.</p>
+    </div>
+  </section>
+
+  <section id="devices">
+    <div class="card">
+      <h2>Connected devices</h2>
+      <div class="row">
+        <button id="refreshDevices" class="primary" type="button">Refresh</button>
+        <button id="clearDevices" class="danger" type="button">Clear all device limits</button>
+      </div>
+      <div class="scroll">
+        <table>
+          <thead>
+            <tr><th>Device</th><th>IP</th><th>MAC</th><th>State</th><th>Interface</th><th>Limit</th><th>Action</th></tr>
+          </thead>
+          <tbody id="deviceRows"><tr><td colspan="7">Loading…</td></tr></tbody>
+        </table>
+      </div>
+      <p class="hint">Per-device limits need iproute2 <code>tc</code> with htb support and a global limit first (it creates the htb hierarchy). BusyBox tc cannot do this, and the page says so instead of showing a fake success.</p>
+    </div>
+  </section>
+
+  <section id="analytics">
+    <div class="card">
+      <h2>Traffic per day</h2>
+      <canvas id="trafficChart" height="240" aria-label="Traffic per day chart"></canvas>
+      <div class="row">
+        <button id="refreshAnalytics" class="primary" type="button">Refresh</button>
+        <button id="sampleNow" type="button">Take sample now</button>
+      </div>
+    </div>
+    <div class="grid spaced">
+      <div class="card"><h2>Latest sample</h2><pre id="analyticsStatus">Loading…</pre></div>
+      <div class="card">
+        <h2>Recent days</h2>
+        <table>
+          <thead><tr><th>Day</th><th>Interface</th><th>RX</th><th>TX</th></tr></thead>
+          <tbody id="dailyRows"><tr><td colspan="4">Loading…</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section id="admin">
+    <div class="card">
+      <h2>Diagnostic</h2>
+      <div class="row"><button id="runDoctor" class="primary" type="button">Run doctor</button></div>
+      <pre id="doctorOut">Press "Run doctor" to check root, tc support, interface detection, ownership and saved state.</pre>
+    </div>
+    <div class="grid spaced">
+      <div class="card"><h2>Capabilities</h2><pre id="capsOut">Loading…</pre></div>
+      <div class="card"><h2>QoS state</h2><pre id="qosStatus">Loading…</pre></div>
+    </div>
+    <div class="card spaced">
+      <h2>Service log</h2>
+      <pre id="serviceLog">Loading…</pre>
+      <div class="row"><button id="refreshLog" type="button">Refresh log</button></div>
+    </div>
+    <div class="card spaced">
+      <h2>Settings</h2>
+      <div class="row">
+        <label for="interval">Service interval (seconds)</label>
+        <input id="interval" inputmode="numeric" placeholder="30">
+        <button id="saveInterval" type="button">Save</button>
+      </div>
+      <div class="row">
+        <label for="allowForeign">Replace foreign root qdisc</label>
+        <input id="allowForeign" type="checkbox">
+        <button id="saveForeign" type="button">Save</button>
+      </div>
+      <p class="hint">Replacing a foreign qdisc can break rules another tool installed. Leave it off unless you know the interface is clean.</p>
+      <div class="row"><button id="backup" type="button">Back up state</button></div>
+      <pre id="backupResult"></pre>
+    </div>
+  </section>
+</main>
+
+<script type="module" src="./js/ui.js"></script>
+</body>
+</html>

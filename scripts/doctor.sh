@@ -1,0 +1,154 @@
+#!/system/bin/sh
+# SCGKEG — on-device diagnostic
+# Author: GEKA (@GEKA_EP)
+# Channel: https://t.me/SCGKEG
+#
+# Answers "why is it not working on this phone?" in one command. Every check
+# prints OK / WARN / FAIL with the fact it observed, so a report can be pasted
+# into a bug report without guessing.
+#
+# Exit code: 0 when no check failed, 1 when at least one check failed.
+
+case "$0" in
+    */*) MODDIR=${0%/*} ;;
+    *) MODDIR=. ;;
+esac
+ROOTDIR=${MODDIR%/*}
+[ -n "$ROOTDIR" ] || ROOTDIR=.
+SCGKEG_ROOT="$ROOTDIR"
+export SCGKEG_ROOT
+
+COMMON="$ROOTDIR/scripts/common.sh"
+if [ ! -f "$COMMON" ]; then
+    printf 'FAIL common.sh is missing\n'
+    exit 1
+fi
+# shellcheck disable=SC1090
+. "$COMMON" || exit 1
+scgkeg_init_state >/dev/null 2>&1 || true
+
+FAILS=0
+WARNS=0
+iface=""
+
+ok()   { printf 'OK   %s: %s\n' "$1" "$2"; }
+warn() { WARNS=$((WARNS + 1)); printf 'WARN %s: %s\n' "$1" "$2"; }
+bad()  { FAILS=$((FAILS + 1)); printf 'FAIL %s: %s\n' "$1" "$2"; }
+
+check_root() {
+    uid=$("$SCGKEG_ID" -u 2>/dev/null)
+    if [ "$uid" = "0" ]; then ok root "running as uid 0"; else bad root "uid=$uid, root is required"; fi
+}
+
+check_files() {
+    missing=""
+    for script in common.sh hotspot.sh qos_engine.sh device_manager.sh analytics.sh database.sh doctor.sh; do
+        [ -f "$ROOTDIR/scripts/$script" ] || missing="$missing $script"
+    done
+    if [ -z "$missing" ]; then ok scripts "all worker scripts present in $ROOTDIR/scripts"; else bad scripts "missing:$missing"; fi
+    if [ -f "$ROOTDIR/module.prop" ]; then
+        ok module.prop "$(sed -n 's/^version=//p' "$ROOTDIR/module.prop" 2>/dev/null)"
+    else
+        bad module.prop "module.prop not found in $ROOTDIR"
+    fi
+}
+
+check_tools() {
+    if [ -x "$KSU_BUSYBOX" ]; then ok busybox "$KSU_BUSYBOX"; else warn busybox "not found at $KSU_BUSYBOX"; fi
+    if [ -x "$SCGKEG_IP" ]; then ok ip "$SCGKEG_IP"; else bad ip "not executable: $SCGKEG_IP"; fi
+}
+
+check_tc() {
+    if ! scgkeg_tc_resolve; then
+        bad tc "no tc binary: no bin/tc, no /system/bin/tc, no busybox tc applet"
+        return
+    fi
+    ok tc "command=$SCGKEG_TC_CMD kind=$SCGKEG_TC_KIND"
+    if ! scgkeg_tc qdisc show >/dev/null 2>&1; then
+        bad tc-run "$SCGKEG_TC_CMD cannot read qdisc state (SELinux or broken binary?)"
+        return
+    fi
+    if [ "$SCGKEG_TC_HTB" = "1" ]; then
+        ok tc-htb "htb classes and u32 filters available (per-device shaping possible)"
+    else
+        warn tc-htb "BusyBox tc has no htb/u32 support: the global limit works, per-device shaping does not. Put a static iproute2 tc at $ROOTDIR/bin/tc"
+    fi
+}
+
+check_interface() {
+    iface=$(scgkeg_run "$ROOTDIR/scripts/hotspot.sh" detect 2>/dev/null)
+    upstream=$("$SCGKEG_IP" route show default 2>/dev/null | "$SCGKEG_AWK" '{ for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }')
+    if [ -n "$iface" ]; then
+        ok hotspot-interface "$iface (upstream: ${upstream:-none})"
+    else
+        warn hotspot-interface "no hotspot interface detected right now (turn the hotspot on and re-run)"
+    fi
+}
+
+check_qdisc() {
+    [ -n "$iface" ] || return
+    kind=$(scgkeg_root_qdisc_kind "$iface" 2>/dev/null)
+    handle=$(scgkeg_root_handle "$iface" 2>/dev/null)
+    ok root-qdisc "${kind:-unknown} ${handle:-}"
+    if [ -f "$SCGKEG_DATA_DIR/qos.owner" ]; then
+        recorded=$(scgkeg_get_config "$SCGKEG_DATA_DIR/qos.owner" kind 2>/dev/null)
+        recorded_iface=$(scgkeg_get_config "$SCGKEG_DATA_DIR/qos.owner" iface 2>/dev/null)
+        if [ "$recorded_iface" = "$iface" ] && [ "$recorded" = "$kind" ]; then
+            ok ownership "root qdisc on $iface is SCGKEG-owned ($recorded)"
+        else
+            warn ownership "record says $recorded_iface/$recorded but the device shows $iface/$kind"
+        fi
+    else
+        ok ownership "no saved ownership record (nothing installed yet)"
+    fi
+}
+
+check_policy() {
+    if [ ! -f "$SCGKEG_DATA_DIR/global.conf" ]; then
+        ok policy "no saved policy"
+        return
+    fi
+    rate=$(scgkeg_get_config "$SCGKEG_DATA_DIR/global.conf" LIMIT_KPS 2>/dev/null)
+    saved_iface=$(scgkeg_get_config "$SCGKEG_DATA_DIR/global.conf" IFACE 2>/dev/null)
+    if [ -n "$rate" ]; then ok policy "saved ${rate}kbit/s on $saved_iface"; else ok policy "no saved policy"; fi
+    [ -n "$iface" ] || return
+    if [ -n "$saved_iface" ] && [ "$saved_iface" != "$iface" ]; then
+        warn policy "saved policy targets $saved_iface but the hotspot is on $iface; the service moves it on the next cycle"
+    fi
+}
+
+check_state() {
+    if [ -w "$SCGKEG_DATA_DIR" ]; then ok state-dir "$SCGKEG_STATE_DIR is writable"; else bad state-dir "$SCGKEG_STATE_DIR is not writable"; fi
+    if [ -f "$SCGKEG_DATA_DIR/qos.error" ]; then
+        warn last-error "$("$SCGKEG_CAT" "$SCGKEG_DATA_DIR/qos.error" 2>/dev/null)"
+    else
+        ok last-error "no recorded QoS error"
+    fi
+    devices=0
+    [ -f "$SCGKEG_DATA_DIR/devices.conf" ] && devices=$("$SCGKEG_WC" -l < "$SCGKEG_DATA_DIR/devices.conf" 2>/dev/null | tr -d ' ')
+    ok devices "${devices:-0} record(s)"
+    size=$("$SCGKEG_WC" -c < "$SCGKEG_LOG_FILE" 2>/dev/null | tr -d ' ')
+    ok log "service log ${size:-0} bytes"
+}
+
+check_env() {
+    ok kernel "$(uname -r 2>/dev/null)"
+    if command -v getenforce >/dev/null 2>&1; then ok selinux "$(getenforce 2>/dev/null)"; fi
+    ok android "$(getprop ro.build.version.release 2>/dev/null) / sdk $(getprop ro.build.version.sdk 2>/dev/null)"
+}
+
+printf 'SCGKEG doctor — module %s\n' "$ROOTDIR"
+printf 'State: %s\n\n' "$SCGKEG_STATE_DIR"
+check_root
+check_files
+check_tools
+check_tc
+check_interface
+check_qdisc
+check_policy
+check_state
+check_env
+
+printf '\nResult: %s failure(s), %s warning(s)\n' "$FAILS" "$WARNS"
+[ "$FAILS" -eq 0 ] || exit 1
+exit 0
