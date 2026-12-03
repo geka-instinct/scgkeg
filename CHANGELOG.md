@@ -1,5 +1,52 @@
 # Changelog
 
+## v1.3.0 — timers, soft-block, limits that follow the device
+
+### Added
+
+- **Timed limits** (`scripts/timers.sh`, WebUI "For" field). A global or
+  per-device limit can carry a duration (`90s`, `15m`, `2h`, `1d`; a bare
+  number is minutes; maximum 30 days). When it ends, the limit that was in force
+  before comes back (`restore`, the default) or the device limit is removed
+  (`remove`). Expiry is stored as an absolute time, so a restart or reboot never
+  extends it, and a timer that ran out while the phone was off is expired at the
+  first tick, before anything is re-applied. If the previous limit cannot be
+  restored the timed limit is removed and the failure is logged. A manual change
+  cancels the timer it would have overwritten.
+- **Soft-block.** `timers.sh block IP [DURATION]` (WebUI "Soft-block")
+  throttles a device to about 1 kbit/s. It stays connected. Remove the limit to
+  unblock.
+- **Device limits follow the MAC address.** Every limit is recorded against the
+  device's MAC (`data/device.bind`). When the device gets another IPv4 address
+  the supervisor moves the class and filter to it by itself, download and
+  upload, and its timer moves too. If the old address is taken by another
+  device the limit is taken off that address and kept for the owner. Limits made
+  before this version are bound on the next cycle. A phone that changes its MAC
+  (Android's rotating private address) cannot be followed: that looks like a
+  new device.
+- **Hardware offload guard** (`scripts/offload.sh`). The diagnostic of a Xiaomi
+  2209116AG shows the Qualcomm WLAN IPA offload switched on for the access point
+  (`wlan_ipa_uc_offload_enable_disable ... enable=1`). Traffic on that path can
+  skip the kernel qdisc, so a limit counts nothing. While any limit exists the
+  module sets Android's `tether_offload_disabled=1`, remembers the old value, and
+  puts it back when the last limit is gone. `manage_offload=0` in
+  `config/settings.conf` opts out. Not verified on a phone: whether this device
+  honours the switch without a hotspot restart is unknown.
+- **Traffic proof** (`scripts/proof.sh`, WebUI Admin, also in the diagnostic).
+  It reads the byte counters of every SCGKEG class (`tc -s class`) and of the
+  hotspot and upstream interfaces twice and says one of: no traffic, traffic
+  bypasses the kernel (offload suspected), traffic not counted by any class,
+  limit holding, or rate above the limit.
+- The diagnostic now includes `tc -s class`, `tc -s filter`, offload status and a
+  short proof.
+- The device list has a `TIMER` column (remaining time, computed when read).
+
+### Fixed
+
+- **Changing the limit of a device that already had one failed.** The stored
+  class id (`1:100`) was prefixed a second time (`1:1:100`), which tc rejects.
+  The same class is now reused. Found by the new timer tests.
+
 ## v1.2.6 — per-device limits on their own, honest status, no interface input
 
 ### Added

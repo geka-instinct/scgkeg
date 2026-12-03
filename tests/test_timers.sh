@@ -1,0 +1,139 @@
+#!/bin/sh
+# Timed limits, soft-block, and device limits that follow their device.
+set -u
+. "$(dirname "$0")/lib.sh"
+write_fixtures
+
+D="$STATE/data"
+mkdir -p "$D"
+snap() { printf '%s\n' "$@" > "$D/clients.snapshot"; }
+snap '192.168.43.5|aa:bb:cc:dd:ee:01|REACHABLE|wlan1|ipv4' '192.168.43.6|aa:bb:cc:dd:ee:02|REACHABLE|wlan1|ipv4'
+classes() { cat "$TC_STATE/classes.wlan1" 2>/dev/null; }
+
+# --- durations --------------------------------------------------------------
+. "$PROJECT_ROOT/scripts/common.sh"
+assert_eq "$(scgkeg_duration_seconds 90s)" "90" "90s"
+assert_eq "$(scgkeg_duration_seconds 15m)" "900" "15m"
+assert_eq "$(scgkeg_duration_seconds 2h)" "7200" "2h"
+assert_eq "$(scgkeg_duration_seconds 1d)" "86400" "1d"
+assert_eq "$(scgkeg_duration_seconds 10)" "600" "a bare number is minutes"
+scgkeg_duration_seconds 0 >/dev/null 2>&1 && fail "zero duration accepted" || pass "zero duration refused"
+scgkeg_duration_seconds 31d >/dev/null 2>&1 && fail "31 days accepted" || pass "more than 30 days refused"
+scgkeg_duration_seconds 5x >/dev/null 2>&1 && fail "bad unit accepted" || pass "bad unit refused"
+
+# --- timed global limit: applied, then restored to what was there ------------
+run_script qos_engine.sh apply-global 512 wlan1 >/dev/null 2>&1
+out=$(run_script timers.sh global 256 10m 2>&1) && pass "timed global limit set" || fail "timed global failed: $out"
+assert_contains "$(classes)" "256Kbit" "timed rate installed"
+assert_contains "$(run_script timers.sh list)" "global|global|" "timer listed"
+assert_contains "$(cat "$D/timers.conf")" "|restore|512" "previous limit (512) saved"
+run_script timers.sh tick
+assert_contains "$(classes)" "256Kbit" "timer still running: nothing expired"
+# a second timed limit keeps the ORIGINAL previous limit
+run_script timers.sh global 128 10m >/dev/null 2>&1
+assert_contains "$(cat "$D/timers.conf")" "|restore|512" "re-timing keeps the original previous limit"
+# expire by rewriting the absolute time
+past=$(( $(date +%s) - 5 ))
+sed -i "s/^global|global|[0-9]*|/global|global|$past|/" "$D/timers.conf"
+run_script timers.sh tick
+assert_contains "$(classes)" "512Kbit" "expired timer restored the previous global limit"
+assert_not_contains "$(classes)" "128Kbit" "timed limit is gone"
+[ -f "$D/timers.conf" ] && fail "expired record left behind" || pass "expired record removed"
+run_script timers.sh tick
+assert_contains "$(classes)" "512Kbit" "a second tick does not restore again or change anything"
+
+# --- manual change cancels the timer ----------------------------------------
+run_script timers.sh global 64 10m >/dev/null 2>&1
+run_script qos_engine.sh apply-global 700 wlan1 >/dev/null 2>&1
+[ -f "$D/timers.conf" ] && fail "manual change left the timer" || pass "a manual global change cancels the timer"
+assert_contains "$(classes)" "700Kbit" "manual rate kept"
+
+# --- timed device limit with restore / remove -------------------------------
+run_script qos_engine.sh apply-device 192.168.43.5 300 wlan1 >/dev/null 2>&1
+run_script timers.sh device 192.168.43.5 100 5m >/dev/null 2>&1 && pass "timed device limit set" || fail "timed device failed"
+assert_contains "$(classes)" "100Kbit" "timed device rate installed"
+past=$(( $(date +%s) - 1 ))
+sed -i "s/^device|192.168.43.5|[0-9]*|/device|192.168.43.5|$past|/" "$D/timers.conf"
+run_script timers.sh tick
+assert_contains "$(classes)" "300Kbit" "device restored to its previous limit"
+assert_not_contains "$(classes)" "100Kbit" "timed device limit gone"
+
+run_script timers.sh device 192.168.43.6 80 5m remove >/dev/null 2>&1
+past=$(( $(date +%s) - 1 ))
+sed -i "s/^device|192.168.43.6|[0-9]*|/device|192.168.43.6|$past|/" "$D/timers.conf"
+run_script timers.sh tick
+assert_not_contains "$(classes)" "80Kbit" "remove action drops the device limit"
+assert_not_contains "$(cat "$D/qos.devices")" "192.168.43.6" "device record dropped"
+
+# --- expiry that happens while the service was down --------------------------
+run_script timers.sh device 192.168.43.6 90 5m >/dev/null 2>&1
+printf 'device|192.168.43.6|%s|remove|none\n' "$(( $(date +%s) - 86400 ))" > "$D/timers.conf"
+run_script timers.sh tick
+assert_not_contains "$(cat "$D/qos.devices")" "192.168.43.6" "a timer that expired during downtime is expired at the first tick"
+[ -f "$D/timers.conf" ] && fail "stale timer kept" || pass "no stale timer after downtime"
+
+# --- soft-block --------------------------------------------------------------
+run_script timers.sh block 192.168.43.6 >/dev/null 2>&1 && pass "soft-block applied" || fail "soft-block failed"
+assert_contains "$(cat "$D/qos.devices")" "192.168.43.6|1|" "soft-block is a 1 kbit/s limit (device stays connected)"
+run_script qos_engine.sh remove-device 192.168.43.6 >/dev/null 2>&1
+assert_not_contains "$(cat "$D/qos.devices")" "192.168.43.6" "unblock removes it"
+run_script timers.sh block 192.168.43.6 2m >/dev/null 2>&1
+assert_contains "$(cat "$D/timers.conf")" "device|192.168.43.6|" "timed soft-block has a timer"
+run_script timers.sh cancel 192.168.43.6
+[ -f "$D/timers.conf" ] && fail "cancel left the timer" || pass "cancel removes the timer and keeps the current limit"
+assert_contains "$(cat "$D/qos.devices")" "192.168.43.6|1|" "cancel keeps the limit"
+run_script timers.sh global 64 bogus >/dev/null 2>&1 && fail "bad duration accepted" || pass "bad duration refused, nothing applied"
+
+# --- device limit follows its MAC -------------------------------------------
+run_script qos_engine.sh remove-device 192.168.43.6 >/dev/null 2>&1
+run_script qos_engine.sh apply-device 192.168.43.5 256 wlan1 >/dev/null 2>&1
+assert_contains "$(cat "$D/device.bind")" "down|aa:bb:cc:dd:ee:01|256|192.168.43.5" "limit bound to the MAC"
+# same device, new address (DHCP change)
+snap '192.168.43.5|aa:bb:cc:dd:ee:01|REACHABLE|wlan1|ipv4' '192.168.43.20|aa:bb:cc:dd:ee:01|REACHABLE|wlan1|ipv4'
+run_script qos_engine.sh reconcile >/dev/null 2>&1
+assert_contains "$(cat "$D/qos.devices")" "192.168.43.5|256" "two equally live addresses: the limit stays put (no flapping)"
+snap '192.168.43.20|aa:bb:cc:dd:ee:01|REACHABLE|wlan1|ipv4' '192.168.43.5|aa:bb:cc:dd:ee:01|STALE|wlan1|ipv4'
+run_script qos_engine.sh reconcile >/dev/null 2>&1
+assert_contains "$(cat "$D/qos.devices")" "192.168.43.20|256" "limit moved to the new address"
+assert_not_contains "$(cat "$D/qos.devices")" "192.168.43.5|" "old address released"
+assert_contains "$(cat "$TC_STATE/filters.wlan1")" "c0a82b14/ffffffff" "filter now matches the new address (hex)"
+assert_not_contains "$(cat "$TC_STATE/filters.wlan1")" "c0a82b05/ffffffff" "old filter removed"
+assert_contains "$(cat "$D/device.bind")" "down|aa:bb:cc:dd:ee:01|256|192.168.43.20" "binding updated"
+
+# a timer follows the device
+run_script timers.sh device 192.168.43.20 100 30m >/dev/null 2>&1
+snap '192.168.43.31|aa:bb:cc:dd:ee:01|REACHABLE|wlan1|ipv4'
+run_script qos_engine.sh reconcile >/dev/null 2>&1
+assert_contains "$(cat "$D/timers.conf")" "device|192.168.43.31|" "the timer moved with the device"
+run_script timers.sh cancel 192.168.43.31
+
+# device away, address reused by someone else: the stranger is not throttled
+snap '192.168.43.31|aa:bb:cc:dd:ee:99|REACHABLE|wlan1|ipv4'
+run_script qos_engine.sh reconcile >/dev/null 2>&1
+assert_not_contains "$(cat "$D/qos.devices" 2>/dev/null)" "192.168.43.31" "limit removed from an address another device now uses"
+assert_contains "$(cat "$D/device.bind")" "down|aa:bb:cc:dd:ee:01|100|-" "the limit stays on record, parked"
+# and it comes back when the device returns
+snap '192.168.43.44|aa:bb:cc:dd:ee:01|REACHABLE|wlan1|ipv4' '192.168.43.31|aa:bb:cc:dd:ee:99|REACHABLE|wlan1|ipv4'
+run_script qos_engine.sh reconcile >/dev/null 2>&1
+assert_contains "$(cat "$D/qos.devices")" "192.168.43.44|100" "the parked limit is applied when the device is back"
+
+# removing the limit removes the binding
+run_script qos_engine.sh remove-device 192.168.43.44 >/dev/null 2>&1
+assert_not_contains "$(cat "$D/device.bind" 2>/dev/null)" "aa:bb:cc:dd:ee:01" "binding dropped with the limit"
+
+# migration of a limit made before bindings existed
+rm -f "$D/device.bind"
+printf '192.168.43.5|256|1:100|wlan1|1\n' > "$D/qos.devices"
+snap '192.168.43.5|aa:bb:cc:dd:ee:01|REACHABLE|wlan1|ipv4'
+run_script qos_engine.sh reconcile >/dev/null 2>&1
+assert_contains "$(cat "$D/device.bind" 2>/dev/null)" "down|aa:bb:cc:dd:ee:01|256|192.168.43.5" "an old limit gets bound on the next cycle"
+
+# upload limit follows the MAC too
+run_script qos_engine.sh apply-device-up 192.168.43.5 200 wlan1 >/dev/null 2>&1
+assert_contains "$(cat "$D/device.bind")" "up|aa:bb:cc:dd:ee:01|200|192.168.43.5" "upload limit bound"
+snap '192.168.43.60|aa:bb:cc:dd:ee:01|REACHABLE|wlan1|ipv4'
+run_script qos_engine.sh reconcile >/dev/null 2>&1
+assert_contains "$(cat "$D/qos.devices.up")" "192.168.43.60|200" "upload limit moved"
+assert_contains "$(cat "$D/qos.devices")" "192.168.43.60|256" "download limit moved in the same cycle"
+
+finish

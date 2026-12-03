@@ -1,0 +1,208 @@
+#!/system/bin/sh
+# SCGKEG — timed limits and soft-block
+# Author: GEKA (@GEKA_EP)
+# Channel: https://t.me/SCGKEG
+#
+# Commands:
+#   global RATE DURATION                 timed global download limit
+#   device IP RATE DURATION [ACTION]     timed per-device limit
+#   block IP [DURATION]                  soft-block: throttle to 1 kbit/s
+#   cancel global|IP                     cancel a timer, keep the current limit
+#   list                                 scope|key|remaining_seconds|action|previous
+#   tick                                 expire due timers (run by the supervisor)
+#
+# DURATION: 90s, 15m, 2h, 1d (a bare number means minutes, maximum 30 days).
+# ACTION when a device timer ends: restore (put the limit that was in force
+# before the timer back, the default) or remove (drop the device limit, so the
+# global policy applies again). A global timer always restores what was there
+# before it.
+#
+# The expiry is stored as an absolute time. A restart or reboot never extends
+# a timer: whatever has expired by the next tick is expired, and its timed
+# limit is never re-applied. If restoring fails the timed limit is removed, so
+# the device is never left throttled by an expired timer.
+
+case "$0" in
+    */*) MODDIR=${0%/*} ;;
+    *) MODDIR=. ;;
+esac
+case "$MODDIR" in
+    */*) ROOTDIR=${MODDIR%/*} ;;
+    *) ROOTDIR=. ;;
+esac
+[ -n "$ROOTDIR" ] || ROOTDIR=.
+SCGKEG_ROOT="$ROOTDIR"
+export SCGKEG_ROOT
+
+COMMON="$ROOTDIR/scripts/common.sh"
+QOS="$ROOTDIR/scripts/qos_engine.sh"
+if [ ! -f "$COMMON" ]; then
+    printf 'timers.sh: common.sh is missing\n' >&2
+    exit 1
+fi
+# shellcheck disable=SC1090
+. "$COMMON" || exit 1
+umask 077
+scgkeg_init_state || exit 1
+
+TIMERS=$(scgkeg_timers_file)
+POLICY_FILE="$SCGKEG_DATA_DIR/global.conf"
+DEVICE_FILE="$SCGKEG_DATA_DIR/qos.devices"
+SOFT_BLOCK_KBPS=1
+
+qos() {
+    SCGKEG_TIMER_INTERNAL=1 scgkeg_run "$QOS" "$@"
+}
+
+existing_previous() {
+    [ -f "$TIMERS" ] || return 1
+    "$SCGKEG_AWK" -F'|' -v s="$1" -v k="$2" '$1 == s && $2 == k { print $5; found = 1; exit } END { exit !found }' "$TIMERS" 2>/dev/null
+}
+
+current_global() {
+    [ -f "$POLICY_FILE" ] || { printf 'none\n'; return 0; }
+    mode=$("$SCGKEG_SED" -n 's/^MODE=//p' "$POLICY_FILE" 2>/dev/null | "$SCGKEG_SED" -n '1p')
+    kbps=$("$SCGKEG_SED" -n 's/^LIMIT_KPS=//p' "$POLICY_FILE" 2>/dev/null | "$SCGKEG_SED" -n '1p')
+    case "$mode" in
+        global-*) scgkeg_valid_uint "$kbps" && { printf '%s\n' "$kbps"; return 0; } ;;
+    esac
+    printf 'none\n'
+}
+
+current_device() {
+    [ -f "$DEVICE_FILE" ] || { printf 'none\n'; return 0; }
+    kbps=$("$SCGKEG_AWK" -F'|' -v ip="$1" '$1 == ip { print $2; exit }' "$DEVICE_FILE" 2>/dev/null)
+    if scgkeg_valid_uint "$kbps"; then printf '%s\n' "$kbps"; else printf 'none\n'; fi
+}
+
+# The timer file is replaced as a whole; a record for the same scope/key is
+# overwritten so a device never carries two timers.
+store() {
+    scope="$1"; key="$2"; expires="$3"; action="$4"; previous="$5"
+    scgkeg_timer_drop "$scope" "$key" || return 1
+    {
+        [ -f "$TIMERS" ] && "$SCGKEG_CAT" "$TIMERS"
+        printf '%s|%s|%s|%s|%s\n' "$scope" "$key" "$expires" "$action" "$previous"
+    } > "$TIMERS.new" 2>/dev/null || return 1
+    "$SCGKEG_MV" -f "$TIMERS.new" "$TIMERS" || return 1
+    "$SCGKEG_CHMOD" 0600 "$TIMERS" 2>/dev/null || true
+}
+
+valid_ip() {
+    scgkeg_ipv4_hex "$1" >/dev/null 2>&1
+}
+
+timed_global() {
+    rate="$1"; duration="$2"
+    [ -n "$rate" ] && [ -n "$duration" ] || { printf 'Usage: %s global RATE DURATION\n' "$0" >&2; return 2; }
+    seconds=$(scgkeg_duration_seconds "$duration") || { scgkeg_error "invalid duration: $duration (use 90s, 15m, 2h, 1d)"; return 2; }
+    previous=$(existing_previous global global 2>/dev/null || true)
+    [ -n "$previous" ] || previous=$(current_global)
+    qos apply-global "$rate" || return 1
+    expires=$(( $(scgkeg_now) + seconds ))
+    store global global "$expires" restore "$previous" || return 1
+    scgkeg_log "timed global limit: rate=$rate for ${seconds}s previous=$previous"
+    printf 'Timed global limit %s for %ss (then back to: %s)\n' "$rate" "$seconds" "$previous"
+}
+
+timed_device() {
+    ip="$1"; rate="$2"; duration="$3"; action="${4:-restore}"
+    [ -n "$ip" ] && [ -n "$rate" ] && [ -n "$duration" ] || { printf 'Usage: %s device IP RATE DURATION [restore|remove]\n' "$0" >&2; return 2; }
+    valid_ip "$ip" || { scgkeg_error "invalid IPv4 address: $ip"; return 2; }
+    case "$action" in restore|remove) : ;; global) action=remove ;; *) scgkeg_error "invalid timer action: $action"; return 2 ;; esac
+    seconds=$(scgkeg_duration_seconds "$duration") || { scgkeg_error "invalid duration: $duration (use 90s, 15m, 2h, 1d)"; return 2; }
+    previous=$(existing_previous device "$ip" 2>/dev/null || true)
+    [ -n "$previous" ] || previous=$(current_device "$ip")
+    qos apply-device "$ip" "$rate" || return 1
+    expires=$(( $(scgkeg_now) + seconds ))
+    store device "$ip" "$expires" "$action" "$previous" || return 1
+    scgkeg_log "timed device limit: ip=$ip rate=$rate for ${seconds}s action=$action previous=$previous"
+    printf 'Timed limit %s on %s for %ss (then: %s)\n' "$rate" "$ip" "$seconds" "$action"
+}
+
+block_device() {
+    ip="$1"; duration="${2:-}"
+    [ -n "$ip" ] || { printf 'Usage: %s block IP [DURATION]\n' "$0" >&2; return 2; }
+    valid_ip "$ip" || { scgkeg_error "invalid IPv4 address: $ip"; return 2; }
+    if [ -n "$duration" ]; then
+        timed_device "$ip" "$SOFT_BLOCK_KBPS" "$duration" restore || return 1
+    else
+        qos apply-device "$ip" "$SOFT_BLOCK_KBPS" || return 1
+        scgkeg_timer_drop device "$ip" || true
+    fi
+    scgkeg_log "soft-block: ip=$ip duration=${duration:-none}"
+    printf 'Soft-blocked %s (about %s kbit/s, still connected)\n' "$ip" "$SOFT_BLOCK_KBPS"
+}
+
+cancel_timer() {
+    target="$1"
+    [ -n "$target" ] || { printf 'Usage: %s cancel global|IP\n' "$0" >&2; return 2; }
+    if [ "$target" = "global" ]; then
+        scgkeg_timer_drop global global
+    else
+        scgkeg_timer_drop device "$target"
+    fi
+    scgkeg_log "timer cancelled: $target"
+}
+
+list_timers() {
+    [ -f "$TIMERS" ] || return 0
+    now=$(scgkeg_now)
+    "$SCGKEG_AWK" -F'|' -v now="$now" '{ r = $3 - now; if (r < 0) r = 0; printf "%s|%s|%d|%s|%s\n", $1, $2, r, $4, $5 }' "$TIMERS" 2>/dev/null
+}
+
+expire_one() {
+    scope="$1"; key="$2"; action="$3"; previous="$4"
+    if [ "$scope" = "global" ]; then
+        if [ "$previous" != "none" ] && qos apply-global "$previous" >/dev/null 2>&1; then
+            scgkeg_log "timer expired: global limit restored to ${previous}kbit/s"; return 0
+        fi
+        if [ "$previous" = "none" ] && qos clear-global >/dev/null 2>&1; then
+            scgkeg_log "timer expired: global limit removed"; return 0
+        fi
+        scgkeg_warn "timer expired but the previous global limit could not be restored; removing the timed limit"
+        qos clear-global >/dev/null 2>&1 || scgkeg_error "timer expired and the timed global limit could not be removed"
+        return 1
+    fi
+    if [ "$action" = "restore" ] && [ "$previous" != "none" ]; then
+        if qos apply-device "$key" "$previous" >/dev/null 2>&1; then
+            scgkeg_log "timer expired: device $key restored to ${previous}kbit/s"; return 0
+        fi
+        scgkeg_warn "timer expired but the previous limit of $key could not be restored; removing the timed limit"
+    fi
+    if qos remove-device "$key" >/dev/null 2>&1; then
+        scgkeg_log "timer expired: device limit removed for $key"; return 0
+    fi
+    scgkeg_error "timer expired and the timed limit on $key could not be removed"
+    return 1
+}
+
+tick() {
+    [ -f "$TIMERS" ] || return 0
+    now=$(scgkeg_now)
+    scgkeg_valid_uint "$now" || return 1
+    due=$("$SCGKEG_AWK" -F'|' -v now="$now" '$3 + 0 <= now + 0' "$TIMERS" 2>/dev/null)
+    [ -n "$due" ] || return 0
+    printf '%s\n' "$due" | while IFS='|' read -r scope key expires action previous; do
+        [ -n "$scope" ] || continue
+        expire_one "$scope" "$key" "$action" "$previous" || true
+        # Drop the record only after the expiry has been handled, by key, so a
+        # timer set meanwhile for the same key (newer expiry) is not lost.
+        cur=$("$SCGKEG_AWK" -F'|' -v s="$scope" -v k="$key" '$1 == s && $2 == k { print $3; exit }' "$TIMERS" 2>/dev/null)
+        [ "$cur" = "$expires" ] && scgkeg_timer_drop "$scope" "$key"
+    done
+    return 0
+}
+
+case "${1:-list}" in
+    global) timed_global "${2:-}" "${3:-}" ;;
+    device) timed_device "${2:-}" "${3:-}" "${4:-}" "${5:-}" ;;
+    block) block_device "${2:-}" "${3:-}" ;;
+    cancel) cancel_timer "${2:-}" ;;
+    list) list_timers ;;
+    tick) tick ;;
+    *)
+        printf 'Usage: %s {global RATE DURATION|device IP RATE DURATION [restore|remove]|block IP [DURATION]|cancel global|IP|list|tick}\n' "$0" >&2
+        exit 2
+        ;;
+esac

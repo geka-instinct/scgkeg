@@ -12,7 +12,8 @@ inside KernelSU Manager.
 
 ## Status
 
-v1.2.1 shapes download and polices upload: a global limit, a per-device limit,
+v1.3.0 adds timed limits, soft-block, limits that follow the device MAC,
+a hardware-offload guard and a traffic proof (`scripts/proof.sh`). It shapes download and polices upload: a global limit, a per-device limit,
 and an upload cap for the hotspot or for one client. Every change is read back
 from kernel state before it is reported as applied. One tap on the KernelSU
 Action button (or one button in the WebUI) writes a full diagnostic bundle to

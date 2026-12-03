@@ -1,0 +1,156 @@
+#!/system/bin/sh
+# SCGKEG — traffic proof
+# Author: GEKA (@GEKA_EP)
+# Channel: https://t.me/SCGKEG
+#
+#   proof.sh [SECONDS]    measure for SECONDS (default 10, 3..60) and say
+#                         whether the limits are really holding
+#
+# Run it while the limited device is downloading. It reads the byte counters
+# of every SCGKEG class (tc -s) and of the hotspot and upstream interfaces
+# twice, and compares the two. A limit is only called "holding" when packets
+# were counted in its class AND the measured rate stayed near the limit.
+
+case "$0" in
+    */*) MODDIR=${0%/*} ;;
+    *) MODDIR=. ;;
+esac
+case "$MODDIR" in
+    */*) ROOTDIR=${MODDIR%/*} ;;
+    *) ROOTDIR=. ;;
+esac
+[ -n "$ROOTDIR" ] || ROOTDIR=.
+SCGKEG_ROOT="$ROOTDIR"
+export SCGKEG_ROOT
+COMMON="$ROOTDIR/scripts/common.sh"
+HOTSPOT="$ROOTDIR/scripts/hotspot.sh"
+OFFLOAD="$ROOTDIR/scripts/offload.sh"
+[ -f "$COMMON" ] || { printf 'proof.sh: common.sh is missing\n' >&2; exit 1; }
+# shellcheck disable=SC1090
+. "$COMMON" || exit 1
+scgkeg_init_state || exit 1
+
+SYS_NET="${SCGKEG_SYS_CLASS_NET:-/sys/class/net}"
+DEVICE_FILE="$SCGKEG_DATA_DIR/qos.devices"
+POLICY_FILE="$SCGKEG_DATA_DIR/global.conf"
+SECONDS_WINDOW="${1:-10}"
+case "$SECONDS_WINDOW" in ''|*[!0-9]*) SECONDS_WINDOW=10 ;; esac
+[ "$SECONDS_WINDOW" -ge 3 ] 2>/dev/null || SECONDS_WINDOW=3
+[ "$SECONDS_WINDOW" -le 60 ] 2>/dev/null || SECONDS_WINDOW=60
+
+iface=$(scgkeg_run "$HOTSPOT" detect 2>/dev/null | "$SCGKEG_SED" -n '1p')
+[ -n "$iface" ] || { printf 'Verdict: no hotspot interface detected, nothing to measure\n'; exit 1; }
+upstream=$(scgkeg_run "$HOTSPOT" status 2>/dev/null | "$SCGKEG_SED" -n 's/^Upstream (default route): //p' | "$SCGKEG_SED" -n '1p')
+case "$upstream" in '<none>') upstream="" ;; esac
+
+counter() {
+    # $1 interface, $2 statistic name
+    value=$("$SCGKEG_CAT" "$SYS_NET/$1/statistics/$2" 2>/dev/null)
+    scgkeg_valid_uint "$value" && printf '%s\n' "$value" || printf '0\n'
+}
+
+# classid bytes, one per line, from "tc -s class show"
+class_bytes() {
+    scgkeg_tc -s class show dev "$iface" 2>/dev/null | "$SCGKEG_AWK" '
+        $1 == "class" && $2 == "htb" { id = $3 }
+        $1 == "Sent" && id != "" { print id, $2; id = "" }'
+}
+
+class_label() {
+    cid="$1"
+    if [ -f "$DEVICE_FILE" ]; then
+        found=$("$SCGKEG_AWK" -F'|' -v c="$cid" '$3 == c { print $1 "|" $2; exit }' "$DEVICE_FILE" 2>/dev/null)
+        [ -n "$found" ] && { printf '%s\n' "$found"; return 0; }
+    fi
+    case "$cid" in
+        "1:$SCGKEG_TOTAL_CLASS") printf 'total|%s\n' "$(scgkeg_get_config "$POLICY_FILE" LIMIT_KPS 2>/dev/null)" ;;
+        "1:$SCGKEG_GLOBAL_CLASS") printf 'default (everyone else)|%s\n' "$(scgkeg_get_config "$POLICY_FILE" LIMIT_KPS 2>/dev/null)" ;;
+        *) printf '%s|\n' "$cid" ;;
+    esac
+}
+
+b_tx=$(counter "$iface" tx_bytes)
+b_rx=$(counter "$iface" rx_bytes)
+b_up=0; [ -n "$upstream" ] && b_up=$(counter "$upstream" rx_bytes)
+b_classes=$(class_bytes)
+scgkeg_sleep "$SECONDS_WINDOW"
+a_tx=$(counter "$iface" tx_bytes)
+a_rx=$(counter "$iface" rx_bytes)
+a_up=0; [ -n "$upstream" ] && a_up=$(counter "$upstream" rx_bytes)
+a_classes=$(class_bytes)
+
+d_tx=$((a_tx - b_tx)); d_rx=$((a_rx - b_rx)); d_up=$((a_up - b_up))
+[ "$d_tx" -ge 0 ] || d_tx=0
+[ "$d_rx" -ge 0 ] || d_rx=0
+[ "$d_up" -ge 0 ] || d_up=0
+kbit() { printf '%s\n' $(( $1 * 8 / 1000 / SECONDS_WINDOW )); }
+
+printf 'Traffic proof: %ss window\n' "$SECONDS_WINDOW"
+printf 'Hotspot interface: %s\n' "$iface"
+printf 'Upstream interface: %s\n' "${upstream:-none}"
+printf '%s to clients (tx): %s bytes = %s kbit/s\n' "$iface" "$d_tx" "$(kbit "$d_tx")"
+printf '%s from clients (rx): %s bytes = %s kbit/s\n' "$iface" "$d_rx" "$(kbit "$d_rx")"
+[ -z "$upstream" ] || printf '%s received: %s bytes = %s kbit/s\n' "$upstream" "$d_up" "$(kbit "$d_up")"
+
+printf '%s\n' "$a_classes" | while read -r cid abytes; do
+    [ -n "$cid" ] || continue
+    bbytes=$(printf '%s\n' "$b_classes" | "$SCGKEG_AWK" -v c="$cid" '$1 == c { print $2; exit }')
+    scgkeg_valid_uint "$bbytes" || bbytes=0
+    scgkeg_valid_uint "$abytes" || continue
+    delta=$((abytes - bbytes)); [ "$delta" -ge 0 ] || delta=0
+    label=$(class_label "$cid")
+    name=${label%%|*}; limit=${label#*|}
+    printf 'class %s (%s, limit %s kbit/s): %s bytes = %s kbit/s\n' "$cid" "$name" "${limit:-none}" "$delta" "$(kbit "$delta")"
+done
+
+# The verdict needs sums and the per-class rule, so compute it in awk over the
+# same data instead of shell variables lost in the pipe above.
+verdict=$(
+    {
+        printf 'T|%s|%s|%s|%s\n' "$d_tx" "$d_up" "$SECONDS_WINDOW" "${upstream:-}"
+        printf '%s\n' "$a_classes" | while read -r cid abytes; do
+            [ -n "$cid" ] || continue
+            bbytes=$(printf '%s\n' "$b_classes" | "$SCGKEG_AWK" -v c="$cid" '$1 == c { print $2; exit }')
+            scgkeg_valid_uint "$bbytes" || bbytes=0
+            scgkeg_valid_uint "$abytes" || continue
+            label=$(class_label "$cid")
+            printf 'C|%s|%s|%s\n' "$cid" "$((abytes - bbytes))" "${label#*|}"
+        done
+    } | "$SCGKEG_AWK" -F'|' '
+        $1 == "T" { tx = $2; up = $3; win = $4; next }
+        $1 == "C" {
+            id = $2; d = $3 + 0; lim = $4 + 0
+            if (id == "1:1") next             # the total class repeats the others
+            sum += d
+            if (lim > 0) {
+                allowed = lim * 125 * win + 6000
+                if (d > 0 && d <= allowed * 1.25) hold++
+                else if (d > allowed * 1.25) bad++
+            }
+        }
+        END {
+            if (tx < 20000 && up < 100000) {
+                print "no-traffic"
+            } else if (tx < 20000) {
+                print "bypass"
+            } else if (sum < tx * 0.5) {
+                print "unmatched"
+            } else if (bad > 0) {
+                print "not-holding"
+            } else if (hold > 0) {
+                print "holding"
+            } else {
+                print "counted-no-limit"
+            }
+        }'
+)
+
+case "$verdict" in
+    no-traffic) printf 'Verdict: no meaningful traffic in the window. Start a download on the limited client and run the proof again.\n' ;;
+    bypass) printf 'Verdict: the upstream received data but almost nothing left %s toward clients. Either it is the phone own traffic, or client traffic is not passing through the kernel (hardware tethering offload). Run: sh %s status\n' "$iface" "$OFFLOAD" ;;
+    unmatched) printf 'Verdict: %s sent traffic that SCGKEG classes did not count. The packets do not pass through the htb tree (offload or another path), so the limit cannot hold. Run: sh %s status\n' "$iface" "$OFFLOAD" ;;
+    not-holding) printf 'Verdict: packets reach the classes but the measured rate is above the limit. The shaping is not holding; send this export to the author.\n' ;;
+    holding) printf 'Verdict: limit is holding. Packets are counted in the class and the rate stays at or below the limit.\n' ;;
+    *) printf 'Verdict: traffic is counted but no class carries a limit to compare with.\n' ;;
+esac
+exit 0

@@ -113,10 +113,25 @@ refresh() {
         scgkeg_log "device database refreshed: records=$("$SCGKEG_WC" -l < "$DEVICES_FILE" 2>/dev/null | tr -d ' ')"
 }
 
+# TIMER is computed at read time from the absolute expiry, never stored.
 list_devices() {
-    printf 'ID|IP|MAC|STATE|INTERFACE|POLICY|QUOTA|LAST_SEEN\n'
+    printf 'ID|IP|MAC|STATE|INTERFACE|POLICY|QUOTA|LAST_SEEN|TIMER\n'
     [ -f "$DEVICES_FILE" ] || return 0
-    "$SCGKEG_CAT" "$DEVICES_FILE" 2>/dev/null || true
+    timers="$SCGKEG_DATA_DIR/timers.conf"
+    [ -f "$timers" ] || timers=/dev/null
+    now=$(scgkeg_now)
+    "$SCGKEG_AWK" -F'|' -v OFS='|' -v now="$now" '
+        FNR == NR { if ($1 == "device") exp[$2] = $3; next }
+        {
+            t = "-"
+            if ($2 in exp) {
+                r = exp[$2] - now; if (r < 0) r = 0
+                if (r >= 3600) t = sprintf("%dh%02dm", r / 3600, (r % 3600) / 60)
+                else if (r >= 60) t = sprintf("%dm%02ds", r / 60, r % 60)
+                else t = r "s"
+            }
+            print $0, t
+        }' "$timers" "$DEVICES_FILE" 2>/dev/null || true
 }
 
 apply_policy() {

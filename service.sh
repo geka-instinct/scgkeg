@@ -96,6 +96,8 @@ HOTSPOT="$SCRIPTDIR/hotspot.sh"
 QOS="$SCRIPTDIR/qos_engine.sh"
 DEVICES="$SCRIPTDIR/device_manager.sh"
 ANALYTICS="$SCRIPTDIR/analytics.sh"
+TIMERS="$SCRIPTDIR/timers.sh"
+OFFLOAD="$SCRIPTDIR/offload.sh"
 
 log "service supervisor started; module=$ROOTDIR boot_wait=${boot_wait}s interval=${INTERVAL}s"
 
@@ -120,8 +122,16 @@ while [ ! -e "$STOP_FILE" ]; do
             if [ -f "$DEVICES" ]; then
                 run_sh "$DEVICES" refresh >> "$LOG_FILE" 2>&1 || log "device refresh returned non-zero"
             fi
+            # Expire due timers before the reconcile, so a limit whose timer ran
+            # out while the phone was off is never re-applied.
+            if [ -f "$TIMERS" ]; then
+                run_sh "$TIMERS" tick >> "$LOG_FILE" 2>&1 || log "timer tick returned non-zero"
+            fi
             if [ -f "$QOS" ]; then
                 run_sh "$QOS" reconcile >> "$LOG_FILE" 2>&1 || log "qos reconcile returned non-zero"
+            fi
+            if [ -f "$OFFLOAD" ]; then
+                run_sh "$OFFLOAD" ensure >> "$LOG_FILE" 2>&1 || true
             fi
             if [ -f "$ANALYTICS" ]; then
                 run_sh "$ANALYTICS" sample >> "$LOG_FILE" 2>&1 || true

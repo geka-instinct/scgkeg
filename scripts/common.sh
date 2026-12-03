@@ -374,6 +374,61 @@ scgkeg_burst_bytes() {
     printf '%s\n' "$burst"
 }
 
+# --- Timers ----------------------------------------------------------------
+# Records live in data/timers.conf as scope|key|expires_epoch|action|previous.
+# The expiry is an absolute epoch, so a reboot or a restart never restarts or
+# extends a timer: an expired record is simply handled on the next tick.
+scgkeg_timers_file() {
+    printf '%s\n' "$SCGKEG_DATA_DIR/timers.conf"
+}
+
+# 30s, 10m, 2h, 1d. A bare number means minutes. Output: seconds (1s..30d).
+scgkeg_duration_seconds() {
+    text="${1:-}"
+    case "$text" in
+        ''|*[!0-9smhdSMHD]*) return 1 ;;
+    esac
+    number=$(printf '%s' "$text" | "$SCGKEG_SED" 's/[^0-9].*$//')
+    unit=$(printf '%s' "$text" | "$SCGKEG_SED" 's/^[0-9]*//' | tr 'SMHD' 'smhd')
+    scgkeg_valid_uint "$number" || return 1
+    case "$unit" in
+        s) mult=1 ;;
+        ''|m) mult=60 ;;
+        h) mult=3600 ;;
+        d) mult=86400 ;;
+        *) return 1 ;;
+    esac
+    [ "$number" -gt 0 ] 2>/dev/null || return 1
+    seconds=$((number * mult))
+    [ "$seconds" -le 2592000 ] || return 1
+    printf '%s\n' "$seconds"
+}
+
+# Remove the record for one scope/key (a no-op when there is none).
+scgkeg_timer_drop() {
+    file=$(scgkeg_timers_file)
+    [ -f "$file" ] || return 0
+    "$SCGKEG_AWK" -F'|' -v s="$1" -v k="$2" '!($1 == s && $2 == k)' "$file" > "$file.new" 2>/dev/null || { "$SCGKEG_RM" -f "$file.new" 2>/dev/null; return 1; }
+    "$SCGKEG_MV" -f "$file.new" "$file" 2>/dev/null || return 1
+    [ -s "$file" ] || "$SCGKEG_RM" -f "$file" 2>/dev/null
+    return 0
+}
+
+# A manual change cancels the timer that would later overwrite it. The timer
+# script sets SCGKEG_TIMER_INTERNAL for its own calls.
+scgkeg_timer_cancel_manual() {
+    [ "${SCGKEG_TIMER_INTERNAL:-0}" = "1" ] && return 0
+    scgkeg_timer_drop "$1" "$2" || true
+}
+
+# A device limit follows the device: the timer of a moved limit keeps running.
+scgkeg_timer_rekey() {
+    file=$(scgkeg_timers_file)
+    [ -f "$file" ] || return 0
+    "$SCGKEG_AWK" -F'|' -v OFS='|' -v s="$1" -v o="$2" -v n="$3" '$1 == s && $2 == o { $2 = n } { print }' "$file" > "$file.new" 2>/dev/null || { "$SCGKEG_RM" -f "$file.new" 2>/dev/null; return 1; }
+    "$SCGKEG_MV" -f "$file.new" "$file" 2>/dev/null
+}
+
 # --- Verification helpers ------------------------------------------------
 # tc output carries lines that are not qdisc/class/filter records: some
 # iproute2 builds print "!!!Deficit ..." between records when the kernel dump

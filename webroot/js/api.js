@@ -96,7 +96,7 @@ async function resolveModuleDir() {
 
 async function run(scriptName, args = []) {
   const dir = await resolveModuleDir();
-  const allowed = new Set(["hotspot.sh", "qos_engine.sh", "device_manager.sh", "analytics.sh", "database.sh", "doctor.sh", "diag_export.sh"]);
+  const allowed = new Set(["hotspot.sh", "qos_engine.sh", "device_manager.sh", "timers.sh", "proof.sh", "offload.sh", "analytics.sh", "database.sh", "doctor.sh", "diag_export.sh"]);
   if (!allowed.has(scriptName)) throw new Error("Unsupported backend script.");
   const command = ["/system/bin/sh", shellQuote(`${dir}/scripts/${scriptName}`), ...args.map(shellQuote)].join(" ");
   const result = await execRaw(command);
@@ -109,6 +109,12 @@ async function run(scriptName, args = []) {
 export function assertRate(rate) {
   const value = String(rate ?? "").trim();
   if (!/^[0-9]+(\.[0-9]+)?[kKmM]?$/.test(value)) throw new Error("Rate must look like 512, 512k or 1.5M.");
+  return value;
+}
+
+export function assertDuration(text) {
+  const value = String(text ?? "").trim();
+  if (!/^[0-9]+[smhdSMHD]?$/.test(value)) throw new Error("Duration must look like 30m, 2h or 1d.");
   return value;
 }
 
@@ -157,6 +163,29 @@ export const api = {
     const validated = assertInterface(iface);
     if (validated) args.push(validated);
     return run("qos_engine.sh", args);
+  },
+  async applyGlobalFor(rate, duration) {
+    return run("timers.sh", ["global", assertRate(rate), assertDuration(duration)]);
+  },
+  async applyDeviceFor(ip, rate, duration, action = "restore") {
+    if (!["restore", "remove"].includes(action)) throw new Error("Unsupported timer action.");
+    return run("timers.sh", ["device", assertIPv4(ip), assertRate(rate), assertDuration(duration), action]);
+  },
+  async softBlock(ip, duration = "") {
+    const args = ["block", assertIPv4(ip)];
+    if (String(duration).trim()) args.push(assertDuration(duration));
+    return run("timers.sh", args);
+  },
+  async timers() {
+    return parseRecords(await run("timers.sh", ["list"]));
+  },
+  async proof(seconds = 10) {
+    const n = Number(seconds);
+    if (!Number.isInteger(n) || n < 3 || n > 50) throw new Error("Seconds must be between 3 and 50.");
+    return run("proof.sh", [String(n)]);
+  },
+  async offloadStatus() {
+    return run("offload.sh", ["status"]);
   },
   async clearGlobal() {
     return run("qos_engine.sh", ["clear-global"]);

@@ -69,7 +69,15 @@ async function refreshDashboard() {
     ]);
     setText("iface", iface || "no hotspot");
     setText("mode", statusField(qos, "Mode"));
-    setText("limit", statusField(qos, "Saved policy"));
+    let limitText = statusField(qos, "Saved policy");
+    try {
+      const timer = (await api.timers()).find(row => row[0] === "global");
+      if (timer) {
+        const left = Number(timer[2]);
+        limitText += ` (ends in ${left >= 3600 ? `${Math.floor(left / 3600)}h${String(Math.floor((left % 3600) / 60)).padStart(2, "0")}m` : left >= 60 ? `${Math.floor(left / 60)}m` : `${left}s`})`;
+      }
+    } catch (_) { /* the timer note is optional */ }
+    setText("limit", limitText);
     setText("upLimit", statusField(qos, "Upload limit"));
     setText("deviceCount", Math.max(0, devices.length - 1));
     const rootQdisc = statusField(qos, "Root qdisc");
@@ -100,9 +108,10 @@ async function refreshDashboard() {
 }
 
 function deviceRow(row) {
-  const [id, ip, mac, state, iface, policy] = row;
+  const [id, ip, mac, state, iface, policy, , , timer] = row;
   const tr = document.createElement("tr");
-  [id, ip, mac, state, iface, policy].forEach(value => {
+  const shownPolicy = policy === "1kps" ? "soft-blocked (1 kbit/s)" : policy;
+  [id, ip, mac, state, iface, shownPolicy, timer].forEach(value => {
     const td = document.createElement("td");
     td.textContent = value || "—";
     tr.appendChild(td);
@@ -114,6 +123,12 @@ function deviceRow(row) {
   input.placeholder = "512 or 1M";
   input.inputMode = "numeric";
   input.className = "rate-inline";
+  const forInput = document.createElement("input");
+  forInput.placeholder = "for 30m (optional)";
+  forInput.className = "rate-inline";
+  const block = document.createElement("button");
+  block.type = "button";
+  block.textContent = "Soft-block";
   const apply = document.createElement("button");
   apply.type = "button";
   apply.textContent = "Apply";
@@ -126,8 +141,12 @@ function deviceRow(row) {
     try {
       const rate = assertRate(input.value);
       busy(apply, true);
-      await api.applyDevice(ip, rate);
-      notice(`Limit ${rate} applied to ${ip}.`, "ok");
+      if (forInput.value.trim()) {
+        notice(await api.applyDeviceFor(ip, rate, forInput.value), "ok");
+      } else {
+        await api.applyDevice(ip, rate);
+        notice(`Limit ${rate} applied to ${ip}.`, "ok");
+      }
       await refreshDevices();
     } catch (error) {
       notice(error.message, "error");
@@ -149,7 +168,19 @@ function deviceRow(row) {
     }
   });
 
-  action.append(input, apply, remove);
+  block.addEventListener("click", async () => {
+    try {
+      busy(block, true);
+      notice(await api.softBlock(ip, forInput.value), "ok");
+      await refreshDevices();
+    } catch (error) {
+      notice(error.message, "error");
+    } finally {
+      busy(block, false);
+    }
+  });
+
+  action.append(input, forInput, apply, block, remove);
   tr.appendChild(action);
   return tr;
 }
@@ -159,7 +190,7 @@ function deviceRow(row) {
 function tableMessage(text) {
   const tr = document.createElement("tr");
   const td = document.createElement("td");
-  td.colSpan = 7;
+  td.colSpan = 8;
   td.textContent = text;
   tr.appendChild(td);
   return tr;
@@ -183,7 +214,7 @@ async function refreshDevices() {
       body.replaceChildren();
       const tr = document.createElement("tr");
       const td = document.createElement("td");
-      td.colSpan = 7;
+      td.colSpan = 8;
       td.textContent = error.message;
       tr.appendChild(td);
       body.appendChild(tr);
@@ -264,8 +295,13 @@ function bind() {
     try {
       const rate = assertRate($("rate").value);
       busy(button, true);
-      await api.applyGlobal(rate);
-      notice(`Global limit ${rate} applied and verified.`, "ok");
+      const forText = $("rateFor")?.value.trim();
+      if (forText) {
+        notice(await api.applyGlobalFor(rate, forText), "ok");
+      } else {
+        await api.applyGlobal(rate);
+        notice(`Global limit ${rate} applied and verified.`, "ok");
+      }
       await refreshDashboard();
     } catch (error) {
       notice(error.message, "error");
@@ -374,6 +410,25 @@ function bind() {
   });
   $("refreshLog")?.addEventListener("click", refreshAdmin);
   $("runDoctor")?.addEventListener("click", runDoctor);
+  $("runProof")?.addEventListener("click", async event => {
+    const button = event.currentTarget;
+    try {
+      busy(button, true);
+      setText("proofOut", "Measuring for 10 seconds…");
+      setText("proofOut", await api.proof(10));
+    } catch (error) {
+      setText("proofOut", error.message);
+    } finally {
+      busy(button, false);
+    }
+  });
+  $("showOffload")?.addEventListener("click", async () => {
+    try {
+      setText("proofOut", await api.offloadStatus());
+    } catch (error) {
+      setText("proofOut", error.message);
+    }
+  });
   $("backup")?.addEventListener("click", async () => {
     try {
       setText("backupResult", await api.backup());

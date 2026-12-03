@@ -49,6 +49,11 @@ run_script qos_engine.sh remove-device 192.168.43.5 >/dev/null 2>&1 && pass "rem
 assert_eq "$(wc -l < "$STATE/data/qos.devices" | tr -d ' ')" "1" "record removed"
 assert_not_contains "$(cat "$TC_STATE/filters.wlan1")" "c0a82b05/ffffffff" "filter removed"
 
+# Changing the limit of a device that already has one reuses its class.
+run_script qos_engine.sh apply-device 192.168.43.6 64 wlan1 >/dev/null 2>&1 && pass "device limit changed" || fail "changing a device limit failed"
+assert_not_contains "$(cat "$TC_STATE/classes.wlan1")" "1:1:" "re-applying a device limit builds a valid class id"
+assert_contains "$(cat "$STATE/data/qos.devices")" "192.168.43.6|64|1:101|" "same class kept, new rate saved"
+
 run_script qos_engine.sh clear-global >/dev/null 2>&1
 rm -f "$TC_STATE/qdisc.wlan1" "$STATE/data/qos.devices"
 out=$(run_script qos_engine.sh apply-device 192.168.43.5 256 wlan1 2>&1) && pass "a device limit works with no global limit" || fail "standalone device limit failed: $out"

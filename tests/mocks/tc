@@ -9,6 +9,11 @@ mkdir -p "$state" 2>/dev/null
 raw="$*"
 printf '%s\n' "$raw" >> "$state/calls" 2>/dev/null
 
+stats=0
+while [ "${1:-}" = "-s" ] || [ "${1:-}" = "-p" ] || [ "${1:-}" = "-d" ]; do
+    [ "$1" = "-s" ] && stats=1
+    shift
+done
 obj=$1
 action=$2
 if [ $# -ge 2 ]; then shift 2; else shift $#; fi
@@ -112,7 +117,17 @@ case "$obj:$action" in
         exit 0
         ;;
     class:show)
-        [ -f "$state/classes.$dev" ] && cat "$state/classes.$dev"
+        [ -f "$state/classes.$dev" ] || exit 0
+        if [ "$stats" = "1" ] && [ -f "$state/stats.$dev" ]; then
+            while IFS= read -r line; do
+                printf '%s\n' "$line"
+                cid=$(printf '%s' "$line" | awk '{print $3}')
+                bytes=$(awk -v c="$cid" '$1 == c { print $2 }' "$state/stats.$dev")
+                [ -n "$bytes" ] && printf ' Sent %s bytes 10 pkt (dropped 0, overlimits 0 requeues 0)\n rate 0bit 0pps backlog 0b 0p requeues 0\n' "$bytes"
+            done < "$state/classes.$dev"
+            exit 0
+        fi
+        cat "$state/classes.$dev"
         exit 0
         ;;
     class:del)

@@ -47,6 +47,8 @@
         <button type="button" data-rate="512">512 kps</button>
         <button type="button" data-rate="1024">1 Mbps</button>
         <button type="button" data-rate="2M">2 Mbps</button>
+        <label for="rateFor">For</label>
+        <input id="rateFor" placeholder="optional: 30m, 2h, 1d" size="14">
         <button id="apply" class="primary" type="button">Apply</button>
         <button id="clearGlobal" class="danger" type="button">Clear</button>
       </div>
@@ -74,11 +76,12 @@
       <div class="scroll">
         <table>
           <thead>
-            <tr><th>Device</th><th>IP</th><th>MAC</th><th>State</th><th>Interface</th><th>Limit</th><th>Action</th></tr>
+            <tr><th>Device</th><th>IP</th><th>MAC</th><th>State</th><th>Interface</th><th>Limit</th><th>Timer</th><th>Action</th></tr>
           </thead>
-          <tbody id="deviceRows"><tr><td colspan="7">Loading…</td></tr></tbody>
+          <tbody id="deviceRows"><tr><td colspan="8">Loading…</td></tr></tbody>
         </table>
       </div>
+      <p class="hint">A device limit follows the device: it is tied to the MAC address and moves by itself when the phone gets a new IP. It cannot follow a phone that changes its MAC (Android's "rotating" private address). With a duration the limit ends by itself and the previous limit comes back. Soft-block throttles a device to about 1 kbit/s without disconnecting it.</p>
       <p class="hint">Per-device limits need iproute2 <code>tc</code> with htb support. A global limit is not required: the first device limit builds the htb tree by itself and every other device keeps full speed. BusyBox tc cannot do this, and the page says so instead of showing a fake success.</p>
     </div>
   </section>
@@ -111,6 +114,15 @@
       <pre id="doctorOut">Press "Run doctor" to check root, tc support, interface detection, ownership and saved state.</pre>
       <div class="row"><button id="exportDiag" type="button">Export diagnostic bundle</button></div>
       <pre id="diagOut">Writes one text file to /sdcard/Download with doctor output, tc state, clients, logs and versions. It includes hotspot client IP and MAC addresses.</pre>
+    </div>
+    <div class="card spaced">
+      <h2>Traffic proof</h2>
+      <div class="row">
+        <button id="runProof" class="primary" type="button">Measure 10 s</button>
+        <button id="showOffload" type="button">Offload status</button>
+      </div>
+      <pre id="proofOut">Start a download on the limited device, then press "Measure". It reports the bytes counted in each limit class and says whether the limit holds, or whether the traffic bypasses the kernel (hardware offload).</pre>
+      <p class="hint">SCGKEG switches tethering hardware offload off by itself while a limit exists, because offloaded traffic never reaches the limit. If a limit still does not hold, switch the hotspot off and on once.</p>
     </div>
     <div class="grid spaced">
       <div class="card"><h2>Capabilities</h2><pre id="capsOut">Loading…</pre></div>

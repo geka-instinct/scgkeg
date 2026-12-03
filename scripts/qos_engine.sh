@@ -62,6 +62,11 @@ ERROR_FILE="$SCGKEG_DATA_DIR/qos.error"
 OWNER_UP_FILE="$SCGKEG_DATA_DIR/qos.owner.up"
 POLICY_UP_FILE="$SCGKEG_DATA_DIR/global.up.conf"
 DEVICE_UP_FILE="$SCGKEG_DATA_DIR/qos.devices.up"
+# Device limits belong to a device, not to an address: kind|mac|kbps|ip, where
+# ip is the address the limit is installed on right now ("-" while the device
+# is away). Reconcile moves the installed limit when the device gets a new IP.
+BIND_FILE="$SCGKEG_DATA_DIR/device.bind"
+CLIENTS_FILE="$SCGKEG_DATA_DIR/clients.snapshot"
 
 write_error() (
     printf '%s\n' "$*" >&2
@@ -645,7 +650,11 @@ apply_device() (
         fi
     fi
 
+    # The record stores the full class id ("1:100"); the minor is what follows
+    # the colon. Without this a second limit on the same device built the class
+    # id "1:1:100", which tc rejects.
     minor=$(device_minor_for "$address" 2>/dev/null || true)
+    minor=${minor#*:}
     [ -n "$minor" ] || minor=$(device_alloc_minor) || { write_error "no free device class available"; return 1; }
     classid="1:$minor"
 
@@ -744,7 +753,7 @@ cleanup() (
     "$SCGKEG_RM" -f "$DEVICE_FILE" 2>/dev/null || true
     clear_global
     clear_global_up
-    "$SCGKEG_RM" -f "$DEVICE_FILE" "$ERROR_FILE" 2>/dev/null || true
+    "$SCGKEG_RM" -f "$DEVICE_FILE" "$ERROR_FILE" "$BIND_FILE" 2>/dev/null || true
     return 0
 )
 
@@ -757,6 +766,119 @@ device_state_ok() (
     ds_kbps="$4"
     scgkeg_class_rate_ok "$ds_iface" "$ds_class" "$ds_kbps" || return 1
     scgkeg_filter_has_ip "$ds_iface" "$SCGKEG_ROOT_HANDLE" "$ds_address" "$ds_class"
+)
+
+# --- Device identity binding ------------------------------------------------
+bind_mac_for_ip() (
+    [ -f "$CLIENTS_FILE" ] || return 1
+    mac=$("$SCGKEG_AWK" -F'|' -v ip="$1" '$1 == ip && $2 ~ /^[0-9A-Fa-f][0-9A-Fa-f](:[0-9A-Fa-f][0-9A-Fa-f])+$/ { print tolower($2); exit }' "$CLIENTS_FILE" 2>/dev/null)
+    [ -n "$mac" ] || return 1
+    printf '%s\n' "$mac"
+)
+
+# The IPv4 address a MAC uses now. A live neighbour state beats a stale one; a
+# failed or incomplete entry is ignored.
+bind_ip_for_mac() (
+    [ -f "$CLIENTS_FILE" ] || return 1
+    "$SCGKEG_AWK" -F'|' -v mac="$1" -v cur="${2:--}" '
+        tolower($2) == mac && ($5 == "" || $5 == "ipv4") && $3 != "FAILED" && $3 != "INCOMPLETE" {
+            r = ($3 == "REACHABLE") ? 4 : ($3 == "DELAY") ? 3 : ($3 == "PROBE") ? 2 : 1
+            rank[$1] = r
+            order[++n] = $1
+        }
+        END {
+            # Keep the address the limit is on unless another one is strictly
+            # fresher, so two live addresses never make the limit flap.
+            best = 0; ip = ""
+            if (cur != "-" && (cur in rank)) { best = rank[cur]; ip = cur }
+            for (i = 1; i <= n; i++) if (rank[order[i]] > best) { best = rank[order[i]]; ip = order[i] }
+            if (ip != "") print ip; else exit 1
+        }' "$CLIENTS_FILE" 2>/dev/null
+)
+
+bind_write() (
+    kind="$1"; mac="$2"; kbps="$3"; ip="$4"
+    temp="${BIND_FILE}.new.$$"
+    if [ -f "$BIND_FILE" ]; then
+        "$SCGKEG_AWK" -F'|' -v k="$kind" -v m="$mac" -v ip="$ip" '!($1 == k && ($2 == m || ($4 == ip && ip != "-")))' "$BIND_FILE" > "$temp" 2>/dev/null || : > "$temp"
+    else
+        : > "$temp"
+    fi
+    printf '%s|%s|%s|%s\n' "$kind" "$mac" "$kbps" "$ip" >> "$temp"
+    "$SCGKEG_CHMOD" 0600 "$temp" 2>/dev/null || true
+    "$SCGKEG_MV" -f "$temp" "$BIND_FILE" 2>/dev/null
+)
+
+# Called after a limit is installed on an address: remember whose it is.
+bind_set() (
+    kind="$1"; ip="$2"; rate="$3"
+    mac=$(bind_mac_for_ip "$ip" 2>/dev/null) || return 0
+    kbps=$(scgkeg_rate_kbps "$rate" 2>/dev/null) || return 0
+    bind_write "$kind" "$mac" "$kbps" "$ip"
+)
+
+bind_drop() (
+    [ -f "$BIND_FILE" ] || return 0
+    temp="${BIND_FILE}.new.$$"
+    "$SCGKEG_AWK" -F'|' -v k="$1" -v ip="$2" '!($1 == k && $4 == ip)' "$BIND_FILE" > "$temp" 2>/dev/null || { "$SCGKEG_RM" -f "$temp" 2>/dev/null; return 1; }
+    "$SCGKEG_MV" -f "$temp" "$BIND_FILE" 2>/dev/null
+    [ -s "$BIND_FILE" ] || "$SCGKEG_RM" -f "$BIND_FILE" 2>/dev/null
+    return 0
+)
+
+# Installed limits that predate the binding file get one the first time their
+# device is visible.
+bind_migrate() (
+    for pair in "down:$DEVICE_FILE" "up:$DEVICE_UP_FILE"; do
+        kind=${pair%%:*}; file=${pair#*:}
+        [ -f "$file" ] || continue
+        while IFS='|' read -r mip mkbps rest; do
+            [ -n "$mip" ] || continue
+            if [ -f "$BIND_FILE" ] && "$SCGKEG_AWK" -F'|' -v k="$kind" -v ip="$mip" '$1 == k && $4 == ip { f = 1 } END { exit !f }' "$BIND_FILE" 2>/dev/null; then
+                continue
+            fi
+            bind_set "$kind" "$mip" "$mkbps"
+        done < "$file"
+    done
+    return 0
+)
+
+rebind_devices() (
+    active="$1"
+    bind_migrate
+    [ -f "$BIND_FILE" ] || return 0
+    [ -f "$CLIENTS_FILE" ] || return 0
+    snapshot=$("$SCGKEG_CAT" "$BIND_FILE" 2>/dev/null)
+    printf '%s\n' "$snapshot" | while IFS='|' read -r kind mac kbps applied; do
+        [ -n "$mac" ] || continue
+        cur=$(bind_ip_for_mac "$mac" "$applied" 2>/dev/null || true)
+        if [ -z "$cur" ]; then
+            # The device is away. If its old address now belongs to another
+            # device, take the limit off that address instead of throttling a
+            # stranger; the limit stays on record for when the device returns.
+            [ "$applied" != "-" ] || continue
+            owner=$("$SCGKEG_AWK" -F'|' -v ip="$applied" '$1 == ip { print tolower($2); exit }' "$CLIENTS_FILE" 2>/dev/null)
+            if [ -n "$owner" ] && [ "$owner" != "$mac" ]; then
+                if [ "$kind" = "down" ]; then remove_device "$applied" >/dev/null 2>&1 || true
+                else remove_device_up "$applied" >/dev/null 2>&1 || true; fi
+                bind_write "$kind" "$mac" "$kbps" "-"
+                scgkeg_log "device limit parked: mac=$mac ($applied now belongs to another device)"
+            fi
+            continue
+        fi
+        [ "$cur" != "$applied" ] || continue
+        if [ "$kind" = "down" ]; then
+            apply_device "$cur" "$kbps" "$active" >/dev/null 2>&1 || { scgkeg_log "WARNING: could not move the limit of $mac to $cur"; continue; }
+            [ "$applied" = "-" ] || remove_device "$applied" >/dev/null 2>&1 || true
+            scgkeg_timer_rekey device "$applied" "$cur" || true
+        else
+            apply_device_up "$cur" "$kbps" "$active" >/dev/null 2>&1 || { scgkeg_log "WARNING: could not move the upload limit of $mac to $cur"; continue; }
+            [ "$applied" = "-" ] || remove_device_up "$applied" >/dev/null 2>&1 || true
+        fi
+        bind_write "$kind" "$mac" "$kbps" "$cur"
+        scgkeg_log "device limit followed its device: mac=$mac ${applied} -> $cur (${kind}, ${kbps}kbit)"
+    done
+    return 0
 )
 
 reconcile() (
@@ -782,6 +904,9 @@ reconcile() (
             fi
         fi
     fi
+
+    # Move device limits whose device changed address before they are verified.
+    rebind_devices "$active"
 
     # Per-device policies are checked every cycle, not only after a fresh
     # global apply: a driver reset or another tool can drop one class while the
@@ -914,18 +1039,26 @@ case "${1:-status}" in
         ;;
 esac
 
+# Hardware tethering offload bypasses the qdisc: keep it off while limits exist
+# (and give the setting back when none are left). Silent when the phone has no
+# `settings` command; never fails the command that triggered it.
+offload_guard() {
+    [ -f "$SCGKEG_ROOT/scripts/offload.sh" ] || return 0
+    scgkeg_run "$SCGKEG_ROOT/scripts/offload.sh" ensure >/dev/null 2>&1 || true
+}
+
 case "${1:-status}" in
     capabilities) capabilities ;;
     reconcile) reconcile ;;
-    apply-global) apply_global "${2:-}" "${3:-}" ;;
-    clear-global) clear_global ;;
-    apply-device) apply_device "${2:-}" "${3:-}" "${4:-}" ;;
-    remove-device) remove_device "${2:-}" ;;
-    apply-global-up) apply_global_up "${2:-}" "${3:-}" ;;
-    clear-global-up) clear_global_up ;;
-    apply-device-up) apply_device_up "${2:-}" "${3:-}" "${4:-}" ;;
-    remove-device-up) remove_device_up "${2:-}" ;;
-    cleanup) cleanup ;;
+    apply-global) apply_global "${2:-}" "${3:-}" && { scgkeg_timer_cancel_manual global global; offload_guard; } ;;
+    clear-global) clear_global && { scgkeg_timer_cancel_manual global global; offload_guard; } ;;
+    apply-device) apply_device "${2:-}" "${3:-}" "${4:-}" && { bind_set down "${2:-}" "${3:-}"; scgkeg_timer_cancel_manual device "${2:-}"; offload_guard; } ;;
+    remove-device) remove_device "${2:-}"; rc=$?; bind_drop down "${2:-}"; [ "$rc" -eq 0 ] && scgkeg_timer_cancel_manual device "${2:-}"; offload_guard; exit "$rc" ;;
+    apply-global-up) apply_global_up "${2:-}" "${3:-}" && offload_guard ;;
+    clear-global-up) clear_global_up && offload_guard ;;
+    apply-device-up) apply_device_up "${2:-}" "${3:-}" "${4:-}" && { bind_set up "${2:-}" "${3:-}"; offload_guard; } ;;
+    remove-device-up) remove_device_up "${2:-}"; rc=$?; bind_drop up "${2:-}"; offload_guard; exit "$rc" ;;
+    cleanup) cleanup; offload_guard ;;
     status) status ;;
     *)
         printf 'Usage: %s {capabilities|apply-global RATE [IFACE]|clear-global|apply-global-up RATE [IFACE]|clear-global-up|apply-device IP RATE [IFACE]|remove-device IP|apply-device-up IP RATE [IFACE]|remove-device-up IP|reconcile|cleanup|status}\n' "$0" >&2

@@ -243,6 +243,8 @@ for iface in $ifaces; do
     diag_run "tc filter dev $iface (egress)" "$SCGKEG_TC" filter show dev "$iface"
     diag_run "tc filter dev $iface (ingress)" "$SCGKEG_TC" filter show dev "$iface" parent ffff:
     diag_run "tc -s qdisc dev $iface" "$SCGKEG_TC" -s qdisc show dev "$iface"
+    diag_run "tc -s class dev $iface (bytes per class)" "$SCGKEG_TC" -s class show dev "$iface"
+    diag_run "tc -s filter dev $iface (hits)" "$SCGKEG_TC" -s filter show dev "$iface"
 done
 
 # ---------------------------------------------------------------------------
@@ -252,11 +254,15 @@ diag_section "Engine"
 diag_run "capabilities" "$SCGKEG_SH" "$SCGKEG_ROOT/scripts/qos_engine.sh" capabilities
 diag_run "status" "$SCGKEG_SH" "$SCGKEG_ROOT/scripts/qos_engine.sh" status
 
+diag_section "Hardware offload and traffic proof"
+diag_run "offload status" "$SCGKEG_SH" "$SCGKEG_ROOT/scripts/offload.sh" status
+diag_run "traffic proof (5 s; run it while a limited client downloads)" "$SCGKEG_SH" "$SCGKEG_ROOT/scripts/proof.sh" 5
+
 # ---------------------------------------------------------------------------
 # 7. clients (IP and MAC addresses live here)
 # ---------------------------------------------------------------------------
 diag_section "Hotspot clients"
-printf 'Columns: ID|IP|MAC|STATE|INTERFACE|POLICY|QUOTA|LAST_SEEN\n' >> "$DIAG_TMP"
+printf 'Columns: ID|IP|MAC|STATE|INTERFACE|POLICY|QUOTA|LAST_SEEN|TIMER\n' >> "$DIAG_TMP"
 diag_run "device records" "$SCGKEG_SH" "$SCGKEG_ROOT/scripts/device_manager.sh" list
 
 # ---------------------------------------------------------------------------
