@@ -236,4 +236,21 @@ run_script hotspot.sh reconcile >/dev/null 2>&1
 snapshot=$(cat "$STATE/data/clients.snapshot")
 assert_contains "$snapshot" "2001:db8::5|aa:bb:cc:dd:ee:05|REACHABLE|wlan1|ipv6" "a global IPv6 neighbour is recorded with its family"
 
+# --- upstream route lookups are cached per process -----------------------
+# Wrap the ip mock with a counter: one detect used to run `ip route ...`
+# again per candidate. With the per-process cache it is a handful of
+# lookups (show default, show table all, route get as fallback).
+write_fixtures
+mv "$BIN/ip" "$BIN/ip.real"
+{
+    printf '#!/bin/sh\n'
+    printf 'printf "%%s\\n" "$*" >> "%s"\n' "$TMP/ip.calls"
+    printf 'exec "%s/ip.real" "$@"\n' "$BIN"
+} > "$BIN/ip"
+chmod 0755 "$BIN/ip"
+: > "$TMP/ip.calls"
+run_script hotspot.sh detect >/dev/null 2>&1
+n=$(grep -c '^route' "$TMP/ip.calls" 2>/dev/null || true)
+[ "$n" -le 4 ] && pass "one detect runs $n route lookups (upstream cached)" || fail "detect ran $n route lookups; the upstream cache is not working"
+
 finish

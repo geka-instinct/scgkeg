@@ -50,7 +50,31 @@ dev_field() {
     "$SCGKEG_AWK" '{ for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }'
 }
 
+# Per-process cache for the two route lookups below. Each used to spawn
+# `ip route ...` again on every call — once per candidate in select_iface(),
+# once per neighbour count, once per client collection — so one detect could
+# run a dozen identical netlink queries. The values are read once per process
+# (prime_upstream, called by the dispatch below) and every later call in this
+# process reuses them; a new process re-reads them, so nothing goes stale
+# across cycles. A lookup that finds nothing is cached as empty too: within
+# one detect the routing table is one snapshot.
+SCGKEG_UPSTREAM_GW=""
+SCGKEG_UPSTREAM_GW_SET=0
+SCGKEG_DEFAULT_IFACE=""
+SCGKEG_DEFAULT_IFACE_SET=0
+
 default_route_iface() {
+    if [ "$SCGKEG_DEFAULT_IFACE_SET" = "1" ]; then
+        [ -n "$SCGKEG_DEFAULT_IFACE" ] && { printf '%s\n' "$SCGKEG_DEFAULT_IFACE"; return 0; }
+        return 1
+    fi
+    SCGKEG_DEFAULT_IFACE_SET=1
+    SCGKEG_DEFAULT_IFACE=$(_default_route_iface_uncached 2>/dev/null || true)
+    [ -n "$SCGKEG_DEFAULT_IFACE" ] && { printf '%s\n' "$SCGKEG_DEFAULT_IFACE"; return 0; }
+    return 1
+}
+
+_default_route_iface_uncached() {
     # Some builds of `ip` ignore the "default" selector and print the whole main
     # table. Only a line that really starts with "default" counts; taking the
     # first "dev" of any line made the access point look like the upstream.
@@ -90,14 +114,35 @@ private_ipv4_ifaces() {
 }
 
 # The next hop of the upstream link. Used to keep the router out of the client
-# list and out of the access-point evidence.
+# list and out of the access-point evidence. Cached per process like the
+# default-route interface (see prime_upstream).
 upstream_gateway() {
+    if [ "$SCGKEG_UPSTREAM_GW_SET" = "1" ]; then
+        [ -n "$SCGKEG_UPSTREAM_GW" ] && { printf '%s\n' "$SCGKEG_UPSTREAM_GW"; return 0; }
+        return 1
+    fi
+    SCGKEG_UPSTREAM_GW_SET=1
+    SCGKEG_UPSTREAM_GW=$(_upstream_gateway_uncached 2>/dev/null || true)
+    [ -n "$SCGKEG_UPSTREAM_GW" ] && { printf '%s\n' "$SCGKEG_UPSTREAM_GW"; return 0; }
+    return 1
+}
+
+_upstream_gateway_uncached() {
     gw=$("$SCGKEG_IP" route show table all 2>/dev/null | "$SCGKEG_AWK" '
         $1 == "default" { for (i = 1; i < NF; i++) if ($i == "via") { print $(i + 1); exit } }')
     [ -n "$gw" ] || gw=$("$SCGKEG_IP" route get 1.1.1.1 2>/dev/null | "$SCGKEG_AWK" '
         { for (i = 1; i < NF; i++) if ($i == "via") { print $(i + 1); exit } }')
     [ -n "$gw" ] && { printf '%s\n' "$gw"; return 0; }
     return 1
+}
+
+# Read both route lookups once, directly (not in a command substitution, so
+# the cached values survive in this process). Called by the dispatch below;
+# every helper in this process then reuses them instead of spawning `ip`
+# again per candidate.
+prime_upstream() {
+    default_route_iface >/dev/null 2>&1 || true
+    upstream_gateway >/dev/null 2>&1 || true
 }
 
 # CIDR networks of one interface, e.g. "192.168.43.1/24".
@@ -440,6 +485,10 @@ show_status() {
         rm -f "$DISCOVERY_TMP" 2>/dev/null || true
     fi
 }
+
+# Read the upstream once per process; every helper above reuses it instead
+# of spawning `ip route` again per candidate.
+prime_upstream
 
 case "${1:-reconcile}" in
     explain)

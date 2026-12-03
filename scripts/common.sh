@@ -380,9 +380,11 @@ scgkeg_is_default_qdisc() {
 }
 
 # Calendar day (UTC, YYYY-MM-DD) of an epoch, by arithmetic: Android's toybox
-# date has no portable epoch-to-day option.
+# date has no portable epoch-to-day option. Uses $SCGKEG_AWK (the resolved
+# awk), not a bare `awk`: on a phone the command may only exist through the
+# KernelSU BusyBox shim, and a bare name would miss it.
 scgkeg_epoch_ymd() {
-    awk -v t="${1:-0}" 'BEGIN {
+    "$SCGKEG_AWK" -v t="${1:-0}" 'BEGIN {
         z = int(t / 86400) + 719468
         era = int(z / 146097); doe = z - era * 146097
         yoe = int((doe - int(doe / 1460) + int(doe / 36524) - int(doe / 146096)) / 365)

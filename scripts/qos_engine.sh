@@ -55,6 +55,31 @@ umask 077
 
 scgkeg_init_state || exit 1
 
+# Per-process cache file for iface_from_state() (see that function). The
+# exit trap below removes it; prune_iface_cache() removes files left by
+# processes that died without running their trap (SIGKILL), keyed on a pid
+# that is no longer alive.
+SCGKEG_IFACE_CACHE_FILE="$SCGKEG_RUN_DIR/iface.$$.cache"
+
+prune_iface_cache() {
+    for cache_file in "$SCGKEG_RUN_DIR"/iface.*.cache; do
+        [ -e "$cache_file" ] || continue
+        [ "$cache_file" = "$SCGKEG_IFACE_CACHE_FILE" ] && continue
+        cache_name=${cache_file##*/iface.}
+        cache_pid=${cache_name%.cache}
+        scgkeg_valid_uint "$cache_pid" || continue
+        "$SCGKEG_KILL" -0 "$cache_pid" 2>/dev/null || \
+            "$SCGKEG_RM" -f "$cache_file" 2>/dev/null || true
+    done
+}
+prune_iface_cache
+
+qos_cleanup_exit() {
+    "$SCGKEG_RM" -f "$SCGKEG_IFACE_CACHE_FILE" 2>/dev/null || true
+    scgkeg_lock_release
+}
+trap 'qos_cleanup_exit' EXIT INT TERM HUP
+
 POLICY_FILE="$SCGKEG_DATA_DIR/global.conf"
 DEVICE_FILE="$SCGKEG_DATA_DIR/qos.devices"
 OWNER_FILE="$SCGKEG_DATA_DIR/qos.owner"
@@ -112,12 +137,30 @@ require_tc() {
 }
 
 iface_from_state() (
+    # One hotspot detect per process. This used to run `hotspot.sh detect`
+    # on every call — and it is called from apply, status, reconcile and
+    # every ingress lookup, so one command could detect half a dozen times.
+    # The result is cached in a file named after this process ($$ is the same
+    # in every subshell of this process), read back with the shell's `read`
+    # builtin (no new process), and removed on exit. A new process
+    # re-detects, so nothing goes stale across cycles. A cached name that no
+    # longer exists is dropped and detection runs again.
+    if [ -f "$SCGKEG_IFACE_CACHE_FILE" ]; then
+        IFS= read -r iface < "$SCGKEG_IFACE_CACHE_FILE" 2>/dev/null || iface=""
+        iface=$(scgkeg_trim "$iface")
+        if scgkeg_iface_exists "$iface"; then
+            printf '%s\n' "$iface"
+            return 0
+        fi
+        "$SCGKEG_RM" -f "$SCGKEG_IFACE_CACHE_FILE" 2>/dev/null || true
+    fi
     # Detect first, every time. The stored name is only a fallback for the few
     # cycles where detection finds nothing (the startup grace period).
     hotspot="$ROOTDIR/scripts/hotspot.sh"
     if [ -f "$hotspot" ]; then
         iface=$(scgkeg_run "$hotspot" detect 2>/dev/null || true)
         if scgkeg_iface_exists "$iface"; then
+            printf '%s\n' "$iface" > "$SCGKEG_IFACE_CACHE_FILE" 2>/dev/null || true
             printf '%s\n' "$iface"
             return 0
         fi
@@ -125,6 +168,7 @@ iface_from_state() (
     if [ -f "$SCGKEG_RUN_DIR/active_iface" ]; then
         iface=$(scgkeg_trim "$("$SCGKEG_CAT" "$SCGKEG_RUN_DIR/active_iface" 2>/dev/null)")
         if scgkeg_iface_exists "$iface"; then
+            printf '%s\n' "$iface" > "$SCGKEG_IFACE_CACHE_FILE" 2>/dev/null || true
             printf '%s\n' "$iface"
             return 0
         fi
@@ -1071,7 +1115,7 @@ case "${1:-status}" in
             write_error "another SCGKEG operation is holding the state lock"
             exit 1
         fi
-        trap 'scgkeg_lock_release' EXIT INT TERM HUP
+        trap 'qos_cleanup_exit' EXIT INT TERM HUP
         ;;
 esac
 

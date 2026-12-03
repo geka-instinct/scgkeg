@@ -203,4 +203,10 @@ rm -rf "$STATE/run/state.lock"
 run_script timers.sh cancel global >/dev/null 2>&1
 [ -f "$D/timers.conf" ] && fail "cancel left the timer" || pass "cancel after the lock tests removes the timer"
 
+# --- efficiency (v1.3.3-mv1) ----------------------------------------------
+# scgkeg_epoch_ymd must use $SCGKEG_AWK, not a bare awk: with a broken awk
+# configured it must fail instead of silently using the system one.
+_ymd_out=$( ( export SCGKEG_AWK=/bin/false; . "$PROJECT_ROOT/scripts/common.sh" >/dev/null 2>&1; scgkeg_epoch_ymd 0 ) 2>/dev/null)
+assert_eq "$_ymd_out" "" "epoch_ymd honours SCGKEG_AWK (no bare awk)"
+
 finish

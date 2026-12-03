@@ -282,4 +282,8 @@ doc=$(run_script doctor.sh 2>&1 || true)
 assert_contains "$doc" "ipv6-unshaped" "doctor warns about unshaped IPv6"
 assert_not_contains "$doc" "fe80::" "doctor does not warn about link-local IPv6"
 
+# --- one detect per process: the iface cache is cleaned up --------------
+run_script qos_engine.sh apply-global 512 wlan1 >/dev/null 2>&1
+assert_not_contains "$(ls "$STATE/run" 2>/dev/null)" "iface." "the per-process iface cache is removed on exit"
+
 finish
