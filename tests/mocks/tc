@@ -122,6 +122,8 @@ case "$obj:$action" in
         exit 0
         ;;
     filter:replace|filter:add)
+        # The real u32 parser rejects an empty major in a flowid (": What is :1").
+        case " $* " in *" flowid :"*) printf 'What is ":1"?\n' >&2; exit 1 ;; esac
         if ingress_parent "$parent"; then
             file="$state/ingressfilters.$dev"
             if [ -f "$file" ]; then

@@ -200,4 +200,23 @@ run_script qos_engine.sh apply-global 512 wlan1 >/dev/null 2>&1 && pass "a stale
 assert_contains "$(cat "$SCGKEG_LOG_FILE")" "removed stale state lock" "stale recovery is logged"
 [ -d "$STATE/run/state.lock" ] && fail "the lock was left behind" || pass "the lock is released after the command"
 
+# --- the interface moves: the old root goes, the new one gets the limit ----
+# Regression for a bundle where the log said "removed ... from previous
+# interface wlan0" and then "applied: iface=wlan0": a helper overwrote the
+# caller's iface variable.
+printf "30: wlan0: <BROADCAST,UP>\n32: wlan2: <BROADCAST,UP>\n" >> "$FIXTURE/links"
+rm -rf "$TC_STATE" "$STATE/data/qos.owner" "$STATE/data/global.conf" "$STATE/data/qos.owner.up"
+mkdir -p "$TC_STATE"
+run_script qos_engine.sh apply-global 256 wlan0 >/dev/null 2>&1 || fail "initial apply on wlan0 failed"
+assert_contains "$(cat "$TC_STATE/qdisc.wlan0" 2>/dev/null)" "htb" "limit starts on wlan0"
+out=$(run_script qos_engine.sh apply-global 256 wlan2 2>&1) && pass "apply on the new interface succeeded" || fail "move to wlan2 failed: $out"
+assert_contains "$(cat "$TC_STATE/qdisc.wlan2" 2>/dev/null)" "htb" "the new interface carries the htb root"
+[ -f "$TC_STATE/qdisc.wlan0" ] && fail "wlan0 still has a qdisc after the move" || pass "the old interface was cleaned"
+assert_eq "$(sed -n 's/^IFACE=//p' "$STATE/data/global.conf")" "wlan2" "the policy records the new interface"
+assert_eq "$(sed -n 's/^iface=//p' "$STATE/data/qos.owner")" "wlan2" "ownership moved with it"
+assert_contains "$out" "on wlan2" "the message names the new interface"
+
+# Upload limit on an interface that has the clsact qdisc, no flowid sent.
+run_script qos_engine.sh apply-global-up 256 wlan2 >/dev/null 2>&1 && pass "upload police installs without a bad flowid" || fail "upload police failed: $(cat "$STATE/data/qos.error" 2>/dev/null)"
+
 finish

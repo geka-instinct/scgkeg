@@ -1,5 +1,30 @@
 # Changelog
 
+## v1.2.5 — the move to the hotspot interface actually lands
+
+A v1.2.4 bundle showed the interface fix working (wlan2 selected, wlan0 listed
+as upstream, 2 neighbours seen) but the limit never reached wlan2: the log said
+"removed SCGKEG qdisc from previous interface wlan0" and then "global QoS
+applied: iface=wlan0". wlan2 stayed on its `mq` root and wlan0 got the htb
+back.
+
+### Fixed
+
+- **Shell variable clobbering in `qos_engine.sh`.** The functions shared global
+  names such as `iface`, `kbps` and `rate`. `is_owned_root "$previous"` set
+  `iface` to the previous interface, so the apply that followed ran on the old
+  one. Every engine function now runs in its own subshell, so no helper can
+  change a caller's variables. A test moves a limit from one interface to
+  another and fails on v1.2.4 with the same symptoms.
+- **Upload limit: `What is ":1"?`.** The ingress police filter was sent with
+  `flowid :1`, which the device's `tc` rejects. The flowid is not needed on
+  `clsact` and is gone. The `tc` mock now rejects an empty-major flowid.
+- **Doctor "upstream: wlan2".** The doctor ran its own `ip route show default`
+  and showed the AP as the upstream. It now asks `hotspot.sh status`, the same
+  logic that selects the interface.
+
+Not verified on a phone. 238 checks pass on a Linux host with mocks.
+
 ## v1.2.4 — the access point was mistaken for the upstream
 
 Found in a v1.2.3 diagnostic bundle from the same Xiaomi 2209116AG. The module

@@ -87,7 +87,8 @@ check_tc() {
 
 check_interface() {
     iface=$(scgkeg_run "$ROOTDIR/scripts/hotspot.sh" detect 2>/dev/null)
-    upstream=$("$SCGKEG_IP" route show default 2>/dev/null | "$SCGKEG_AWK" '{ for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }')
+    upstream=$(scgkeg_run "$ROOTDIR/scripts/hotspot.sh" status 2>/dev/null | "$SCGKEG_SED" -n 's/^Upstream (default route): //p' | head -1)
+    [ "$upstream" = "<none>" ] && upstream=""
     if [ -n "$iface" ]; then
         ok hotspot-interface "$iface (upstream: ${upstream:-none})"
     else
