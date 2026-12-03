@@ -128,6 +128,19 @@ snap '192.168.43.5|aa:bb:cc:dd:ee:01|REACHABLE|wlan1|ipv4'
 run_script qos_engine.sh reconcile >/dev/null 2>&1
 assert_contains "$(cat "$D/device.bind" 2>/dev/null)" "down|aa:bb:cc:dd:ee:01|256|192.168.43.5" "an old limit gets bound on the next cycle"
 
+# orphan limit: made before bindings, then the hotspot picked a new subnet
+rm -f "$D/device.bind"
+snap '10.28.208.217|aa:bb:cc:dd:ee:01|REACHABLE|wlan1|ipv4' '10.28.208.50|aa:bb:cc:dd:ee:77|REACHABLE|wlan1|ipv4'
+run_script qos_engine.sh reconcile >/dev/null 2>&1
+assert_contains "$(cat "$D/qos.devices")" "192.168.43.5|256" "orphan limit with two clients connected: not guessed"
+snap '10.28.208.217|aa:bb:cc:dd:ee:01|REACHABLE|wlan1|ipv4' 'fe80::1|aa:bb:cc:dd:ee:01|STALE|wlan1|ipv6'
+run_script qos_engine.sh reconcile >/dev/null 2>&1
+assert_contains "$(cat "$D/qos.devices")" "10.28.208.217|256" "orphan limit follows the only connected client to the new subnet"
+assert_not_contains "$(cat "$D/qos.devices")" "192.168.43.5|" "stale address released"
+assert_contains "$(cat "$D/device.bind")" "down|aa:bb:cc:dd:ee:01|256|10.28.208.217" "orphan now bound to the MAC"
+snap '192.168.43.5|aa:bb:cc:dd:ee:01|REACHABLE|wlan1|ipv4'
+run_script qos_engine.sh reconcile >/dev/null 2>&1
+
 # upload limit follows the MAC too
 run_script qos_engine.sh apply-device-up 192.168.43.5 200 wlan1 >/dev/null 2>&1
 assert_contains "$(cat "$D/device.bind")" "up|aa:bb:cc:dd:ee:01|200|192.168.43.5" "upload limit bound"

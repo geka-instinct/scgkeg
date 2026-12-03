@@ -136,8 +136,8 @@ sample() {
         scgkeg_warn "analytics sample skipped: counters unavailable for $iface"
         return 1
     }
-    rx=${counters%%|*}
-    tx=${counters#*|}
+    rx=${counters%%"|"*}
+    tx=${counters#*"|"}
     now=$(scgkeg_now)
     # A half-read counter must never reach the samples file: it would shift
     # every later field and poison the chart.

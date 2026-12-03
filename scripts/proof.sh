@@ -99,7 +99,7 @@ printf '%s\n' "$a_classes" | while read -r cid abytes; do
     scgkeg_valid_uint "$abytes" || continue
     delta=$((abytes - bbytes)); [ "$delta" -ge 0 ] || delta=0
     label=$(class_label "$cid")
-    name=${label%%|*}; limit=${label#*|}
+    name=${label%%"|"*}; limit=${label#*"|"}
     printf 'class %s (%s, limit %s kbit/s): %s bytes = %s kbit/s\n' "$cid" "$name" "${limit:-none}" "$delta" "$(kbit "$delta")"
 done
 
@@ -114,7 +114,7 @@ verdict=$(
             scgkeg_valid_uint "$bbytes" || bbytes=0
             scgkeg_valid_uint "$abytes" || continue
             label=$(class_label "$cid")
-            printf 'C|%s|%s|%s\n' "$cid" "$((abytes - bbytes))" "${label#*|}"
+            printf 'C|%s|%s|%s\n' "$cid" "$((abytes - bbytes))" "${label#*"|"}"
         done
     } | "$SCGKEG_AWK" -F'|' '
         $1 == "T" { tx = $2; up = $3; win = $4; next }

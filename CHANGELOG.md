@@ -1,5 +1,20 @@
 # Changelog
 
+## v1.3.1 — limit follows the device across a new hotspot subnet
+
+### Fixed
+
+- **A limit set before v1.3.0 stayed on an address nobody used.** Android gave
+  the hotspot a new subnet (10.69.228.x became 10.28.208.x), the limited device
+  got a new address, and the old limit matched nothing, so the device ran at full
+  speed. MAC binding could not rescue it because the old address was unknown to
+  the client list. Now a lone unbound limit is adopted by the only connected
+  client, bound to its MAC, and moved to its current address on the next cycle.
+  With two or more clients it is not guessed.
+- **Measure output labels** (`proof.sh`) were wrong on the device shell (empty
+  name, limit shown as "ip|kbit") and the verdict could not read the limit. The
+  separators are now quoted. Same fix in analytics.
+
 ## v1.3.0 — timers, soft-block, limits that follow the device
 
 ### Added

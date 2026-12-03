@@ -826,6 +826,24 @@ bind_drop() (
     return 0
 )
 
+# A limit from before MAC binding whose address nobody uses any more (the
+# hotspot picked a new subnet). When it is the only limit of its kind and
+# exactly one IPv4 client is connected, that client is the owner.
+bind_adopt_orphan() (
+    kind="$1"; ip="$2"; kbps="$3"; file="$4"
+    [ -f "$CLIENTS_FILE" ] || return 0
+    "$SCGKEG_AWK" -F'|' -v ip="$ip" '$1 == ip { f = 1 } END { exit f ? 0 : 1 }' "$CLIENTS_FILE" 2>/dev/null && return 0
+    [ "$("$SCGKEG_AWK" -F'|' 'NF >= 2 { n++ } END { print n + 0 }' "$file" 2>/dev/null)" = "1" ] || return 0
+    macs=$("$SCGKEG_AWK" -F'|' '($5 == "" || $5 == "ipv4") && $3 != "FAILED" && $3 != "INCOMPLETE" && $2 ~ /^[0-9A-Fa-f][0-9A-Fa-f](:[0-9A-Fa-f][0-9A-Fa-f])+$/ { m[tolower($2)] = 1 } END { for (k in m) print k }' "$CLIENTS_FILE" 2>/dev/null)
+    [ -n "$macs" ] || return 0
+    [ "$(printf '%s\n' "$macs" | "$SCGKEG_AWK" 'END { print NR }')" = "1" ] || return 0
+    if [ -f "$BIND_FILE" ] && "$SCGKEG_AWK" -F'|' -v k="$kind" -v m="$macs" '$1 == k && $2 == m { f = 1 } END { exit !f }' "$BIND_FILE" 2>/dev/null; then
+        return 0
+    fi
+    bind_write "$kind" "$macs" "$kbps" "$ip"
+    scgkeg_log "orphan device limit adopted: $ip (unused address) -> mac=$macs"
+)
+
 # Installed limits that predate the binding file get one the first time their
 # device is visible.
 bind_migrate() (
@@ -837,7 +855,8 @@ bind_migrate() (
             if [ -f "$BIND_FILE" ] && "$SCGKEG_AWK" -F'|' -v k="$kind" -v ip="$mip" '$1 == k && $4 == ip { f = 1 } END { exit !f }' "$BIND_FILE" 2>/dev/null; then
                 continue
             fi
-            bind_set "$kind" "$mip" "$mkbps"
+            bind_set "$kind" "$mip" "$mkbps" || true
+            bind_adopt_orphan "$kind" "$mip" "$mkbps" "$file"
         done < "$file"
     done
     return 0
