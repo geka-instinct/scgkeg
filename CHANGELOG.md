@@ -24,7 +24,15 @@
   detects the interface again, and the stored name is only a fallback for the
   few startup cycles where detection finds nothing.
 
-Not verified on a phone. 258 checks pass on a Linux host with mocks.
+- **Dependencies need nothing from the user.** A command that is neither on
+  `PATH` nor at its usual system path falls back to KernelSU's own BusyBox
+  applet through a small wrapper (`run/shim/`). The doctor lists every command
+  the module calls and where it came from (`dep-*`). `iw` is optional:
+  detection still works from the gateway subnet, the hostapd socket and
+  neighbours. `tc` and `ip` are required and ship with Android; no binary is
+  bundled, because none can be verified for this phone.
+
+Not verified on a phone. 264 checks pass on a Linux host with mocks.
 
 ## v1.2.5 — the move to the hotspot interface actually lands
 

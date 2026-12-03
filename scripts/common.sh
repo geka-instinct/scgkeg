@@ -77,6 +77,27 @@ find_cmd() {
     esac
     # BusyBox ash answers `command -v` with the bare applet name ("ip"), which
     # is not a path and fails every later -x check. The explicit path wins.
+    if [ -x "$common_fallback" ]; then
+        printf '%s\n' "$common_fallback"
+        return 0
+    fi
+    # Not on PATH and not at the usual place: KernelSU always ships a BusyBox,
+    # so use its applet through a tiny wrapper that is a real executable path.
+    common_bb="${KSU_BUSYBOX:-/data/adb/ksu/bin/busybox}"
+    common_shim_dir="${SCGKEG_RUN_DIR:-/data/adb/ksu/scgkeg/run}/shim"
+    if [ -x "$common_bb" ] && "$common_bb" --list 2>/dev/null | grep -qx "$common_cmd"; then
+        mkdir -p "$common_shim_dir" 2>/dev/null || true
+        if [ ! -x "$common_shim_dir/$common_cmd" ]; then
+            common_sh=/system/bin/sh
+            [ -x "$common_sh" ] || common_sh=/bin/sh
+            printf '#!%s\nexec %s %s "$@"\n' "$common_sh" "$common_bb" "$common_cmd" \
+                > "$common_shim_dir/$common_cmd" 2>/dev/null && chmod 0755 "$common_shim_dir/$common_cmd" 2>/dev/null
+        fi
+        if [ -x "$common_shim_dir/$common_cmd" ]; then
+            printf '%s\n' "$common_shim_dir/$common_cmd"
+            return 0
+        fi
+    fi
     printf '%s\n' "$common_fallback"
 }
 

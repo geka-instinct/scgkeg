@@ -61,6 +61,26 @@ check_files() {
 check_tools() {
     if [ -x "$KSU_BUSYBOX" ]; then ok busybox "$KSU_BUSYBOX"; else warn busybox "not found at $KSU_BUSYBOX"; fi
     if scgkeg_cmd_usable "$SCGKEG_IP"; then ok ip "$SCGKEG_IP"; else bad ip "not executable: $SCGKEG_IP"; fi
+    # Every other command the module calls, with where it came from. The text
+    # tools fall back to KernelSU's BusyBox when the system lacks them, so a
+    # missing one is only a warning if even that fallback is absent.
+    for dep in awk sed grep cut cat mkdir mv rm sleep id tail wc chmod cmp kill date; do
+        dep_cmd=""
+        eval "dep_cmd=\${SCGKEG_$(printf '%s' "$dep" | tr 'a-z' 'A-Z'):-}"
+        if scgkeg_cmd_usable "$dep_cmd"; then
+            case "$dep_cmd" in
+                */shim/*) ok "dep-$dep" "KernelSU BusyBox applet (system has none)" ;;
+                *) ok "dep-$dep" "$dep_cmd" ;;
+            esac
+        else
+            bad "dep-$dep" "not found on the system or in KernelSU BusyBox"
+        fi
+    done
+    if scgkeg_cmd_usable "$SCGKEG_IW"; then
+        ok dep-iw "$SCGKEG_IW (optional: without it the hotspot is found from the gateway subnet, hostapd and neighbours)"
+    else
+        ok dep-iw "not present (optional: detection uses the gateway subnet, hostapd socket and neighbours)"
+    fi
 }
 
 check_tc() {
