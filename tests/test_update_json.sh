@@ -26,7 +26,7 @@ zip="$copy/dist/scgkeg-$version.zip"
 [ -f "$zip" ] && pass "flashable zip built" || fail "flashable zip missing: $zip"
 if [ -f "$zip" ]; then
     unzip -p "$zip" module.prop > "$TMP/module.prop" 2>/dev/null
-    assert_contains "$(cat "$TMP/module.prop")" "updateJson=https://raw.githubusercontent.com/gekainstinct-lab/scgkeg/main/update.json" \
+    assert_contains "$(cat "$TMP/module.prop")" "updateJson=https://raw.githubusercontent.com/geka-instinct/scgkeg/main/update.json" \
         "packaged module.prop points at the update file"
     assert_contains "$(unzip -l "$zip" 2>/dev/null)" "scripts/qos_engine.sh" "zip keeps the module layout"
 fi

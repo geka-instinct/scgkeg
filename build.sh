@@ -63,7 +63,7 @@ if [ -n "$ZIP_URL" ]; then
   "version": "$VERSION",
   "versionCode": $VERSION_CODE,
   "zipUrl": "$ZIP_URL",
-  "changelog": "https://raw.githubusercontent.com/gekainstinct-lab/scgkeg/main/CHANGELOG.md"
+  "changelog": "https://raw.githubusercontent.com/geka-instinct/scgkeg/main/CHANGELOG.md"
 }
 EOF
     printf 'Wrote update.json for %s\n' "$ZIP_URL"
