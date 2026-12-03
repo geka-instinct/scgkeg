@@ -1,0 +1,70 @@
+#!/bin/sh
+# Portability and hygiene checks: the review of the previous version found
+# bash-only syntax, non-portable date parsing and unescaped HTML injection.
+# These assertions keep that class of defect from coming back.
+set -u
+. "$(dirname "$0")/lib.sh"
+write_fixtures
+
+bad=0
+for f in "$PROJECT_ROOT"/*.sh "$PROJECT_ROOT"/scripts/*.sh "$PROJECT_ROOT"/tests/*.sh; do
+    if ! "$TEST_SH" -n "$f" 2>/dev/null; then
+        bad=$((bad + 1))
+        fail "syntax error in ${f#$PROJECT_ROOT/}"
+    fi
+done
+[ "$bad" -eq 0 ] && pass "every shell file parses with $TEST_SH"
+
+if grep -R -n '<<<' "$PROJECT_ROOT"/*.sh "$PROJECT_ROOT"/scripts >/dev/null 2>&1; then
+    fail "here-string (<<<) found in a POSIX script"
+else
+    pass "no here-strings in the POSIX scripts"
+fi
+
+if grep -R -n 'date -d\|date --date' "$PROJECT_ROOT"/scripts "$PROJECT_ROOT"/*.sh >/dev/null 2>&1; then
+    fail "GNU-style date parsing found in a script that runs on Android"
+else
+    pass "no GNU-only date parsing"
+fi
+
+if grep -R -n 'innerHTML *= *`[^`]*\${' "$PROJECT_ROOT"/webroot/js >/dev/null 2>&1; then
+    fail "innerHTML receives interpolated data (HTML injection risk)"
+else
+    pass "no interpolated innerHTML in the WebUI"
+fi
+
+# build.sh runs on the developer machine, not on the phone, so it keeps a
+# plain /bin/sh shebang. Everything that ships inside the module must use the
+# Android shell explicitly.
+for f in "$PROJECT_ROOT"/scripts/*.sh "$PROJECT_ROOT"/post-fs-data.sh "$PROJECT_ROOT"/service.sh \
+         "$PROJECT_ROOT"/uninstall.sh "$PROJECT_ROOT"/action.sh; do
+    head -n 1 "$f" | grep -q '^#!/system/bin/sh' || fail "missing Android shebang in ${f#$PROJECT_ROOT/}"
+done
+pass "every script declares the Android shell"
+
+# A service started by the kernel can run with PWD=/, so path resolution must
+# come from the script location. Run the engine from / and require it to work.
+out=$(cd / && "$TEST_SH" "$PROJECT_ROOT/scripts/qos_engine.sh" apply-global 512 wlan1 2>&1) \
+    && pass "engine works when started from an unrelated working directory" \
+    || fail "engine failed from a foreign working directory: $out"
+assert_contains "$(cat "$TC_STATE/qdisc.wlan1" 2>/dev/null)" "htb" "root qdisc installed from a foreign working directory"
+
+# Invoking a worker with a relative path must resolve the same module root.
+out=$(cd "$PROJECT_ROOT" && "$TEST_SH" scripts/qos_engine.sh apply-global 256 wlan1 2>&1) \
+    && pass "engine works when invoked with a relative path" \
+    || fail "engine failed with a relative path: $out"
+
+# The scripts that sit at the module root must treat MODDIR as the root, not
+# its parent: that was the bug that stopped v1.0 from doing anything at all.
+for f in post-fs-data.sh service.sh uninstall.sh; do
+    grep -q '^ROOTDIR=$MODDIR$' "$PROJECT_ROOT/$f" || fail "$f derives the module root from the wrong level"
+done
+pass "root-level scripts treat MODDIR as the module root"
+
+if grep -l '^ROOTDIR=${MODDIR%/' "$PROJECT_ROOT"/scripts/*.sh >/dev/null 2>&1; then
+    fail "a worker still derives ROOTDIR without handling a bare 'scripts' path"
+else
+    pass "workers handle both relative and absolute invocation"
+fi
+
+finish

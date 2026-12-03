@@ -11,7 +11,8 @@ case "$0" in
     */*) MODDIR=${0%/*} ;;
     *) MODDIR=. ;;
 esac
-ROOTDIR=${MODDIR%/*}
+# This script sits at the module root, so MODDIR *is* the module root.
+ROOTDIR=$MODDIR
 [ -n "$ROOTDIR" ] || ROOTDIR=.
 SCRIPTDIR="$ROOTDIR/scripts"
 
@@ -62,8 +63,10 @@ else
     log "service supervisor stopped"
 fi
 
+CLEANUP_OK=0
 if [ -f "$QOS" ]; then
     if run_sh "$QOS" cleanup >> "$LOG_FILE" 2>&1; then
+        CLEANUP_OK=1
         log "owned QoS cleanup completed"
     else
         log "WARNING: QoS cleanup returned non-zero; no broad tc flush performed"
@@ -75,10 +78,18 @@ fi
 rm -f "$STOP_FILE" "$RUN_DIR/module_root" 2>/dev/null || true
 rm -rf "$LOCK_DIR" 2>/dev/null || true
 
-if rm -rf "$STATE_DIR" 2>/dev/null; then
-    :
+# The recorded policy is the only way to remove rules later. If cleanup did not
+# succeed, keep it: a stale qdisc with no record is worse than a small leftover
+# folder, and the user can reinstall and run cleanup again.
+if [ "$CLEANUP_OK" = "1" ]; then
+    if rm -rf "$STATE_DIR" 2>/dev/null; then
+        :
+    else
+        log "WARNING: could not remove persistent state directory $STATE_DIR"
+    fi
 else
-    log "WARNING: could not remove persistent state directory $STATE_DIR"
+    printf 'cleanup failed at %s\n' "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" > "$RUN_DIR/cleanup.pending" 2>/dev/null || true
+    log "state kept at $STATE_DIR because traffic-control cleanup did not complete; reinstall and run cleanup again"
 fi
 
 exit 0

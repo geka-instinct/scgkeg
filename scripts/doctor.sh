@@ -13,7 +13,12 @@ case "$0" in
     */*) MODDIR=${0%/*} ;;
     *) MODDIR=. ;;
 esac
-ROOTDIR=${MODDIR%/*}
+# ${MODDIR%/*} leaves a bare "scripts" unchanged when the script is invoked
+# with a relative path, so handle both shapes explicitly.
+case "$MODDIR" in
+    */*) ROOTDIR=${MODDIR%/*} ;;
+    *) ROOTDIR=. ;;
+esac
 [ -n "$ROOTDIR" ] || ROOTDIR=.
 SCGKEG_ROOT="$ROOTDIR"
 export SCGKEG_ROOT
@@ -72,6 +77,11 @@ check_tc() {
         ok tc-htb "htb classes and u32 filters available (per-device shaping possible)"
     else
         warn tc-htb "BusyBox tc has no htb/u32 support: the global limit works, per-device shaping does not. Put a static iproute2 tc at $ROOTDIR/bin/tc"
+    fi
+    if [ "$SCGKEG_TC_HTB" = "1" ]; then
+        ok tc-ingress "ingress policing available (upload limits possible)"
+    else
+        warn tc-ingress "BusyBox tc has no police action: upload limits need iproute2 tc"
     fi
 }
 

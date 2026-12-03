@@ -9,6 +9,10 @@
 #   clear-global               remove only SCGKEG-owned global state
 #   apply-device IP RATE [IF]  apply a per-device class and filter
 #   remove-device IP           remove a recorded per-device class
+#   apply-global-up RATE [IF]  police upload traffic on the ingress of IF
+#   clear-global-up            remove only SCGKEG-owned ingress policing
+#   apply-device-up IP RATE    police one device's upload traffic
+#   remove-device-up IP        remove a recorded per-device upload filter
 #   reconcile                  re-apply saved policy only when it drifted
 #   cleanup                    remove recorded SCGKEG-owned rules
 #   status                     show verified qdisc/class state
@@ -26,7 +30,12 @@ case "$0" in
     */*) MODDIR=${0%/*} ;;
     *) MODDIR=. ;;
 esac
-ROOTDIR=${MODDIR%/*}
+# ${MODDIR%/*} leaves a bare "scripts" unchanged when the script is invoked
+# with a relative path, so handle both shapes explicitly.
+case "$MODDIR" in
+    */*) ROOTDIR=${MODDIR%/*} ;;
+    *) ROOTDIR=. ;;
+esac
 [ -n "$ROOTDIR" ] || ROOTDIR=.
 SCGKEG_ROOT="$ROOTDIR"
 export SCGKEG_ROOT
@@ -45,6 +54,9 @@ POLICY_FILE="$SCGKEG_DATA_DIR/global.conf"
 DEVICE_FILE="$SCGKEG_DATA_DIR/qos.devices"
 OWNER_FILE="$SCGKEG_DATA_DIR/qos.owner"
 ERROR_FILE="$SCGKEG_DATA_DIR/qos.error"
+OWNER_UP_FILE="$SCGKEG_DATA_DIR/qos.owner.up"
+POLICY_UP_FILE="$SCGKEG_DATA_DIR/global.up.conf"
+DEVICE_UP_FILE="$SCGKEG_DATA_DIR/qos.devices.up"
 
 write_error() {
     printf '%s\n' "$*" >&2
@@ -66,6 +78,8 @@ capabilities() {
     printf 'ip_available=%s\n' "$([ -x "$SCGKEG_IP" ] && printf 1 || printf 0)"
     printf 'root_handle=%s\n' "$SCGKEG_ROOT_HANDLE"
     printf 'global_class=1:%s\n' "$SCGKEG_GLOBAL_CLASS"
+    printf 'tc_ingress=%s\n' "$SCGKEG_TC_HTB"
+    printf 'upload_mode=ingress-police\n'
 }
 
 require_tc() {
@@ -268,6 +282,213 @@ clear_global() {
     return 0
 }
 
+# --- Upload (ingress) policing -------------------------------------------
+# Download shaping is egress on the hotspot interface. Upload from a connected
+# device arrives on that interface's ingress, where the kernel cannot queue and
+# schedule, so it is policed instead: traffic above the rate is dropped. Drops
+# are counted by the kernel and visible in `tc -s filter show`.
+#
+#   ingress qdisc ffff:
+#     prio 10..99   per-device police filters, matched on source IPv4
+#     prio 999      catch-all police filter for everything else
+
+ingress_iface_from_state() {
+    if [ -f "$OWNER_UP_FILE" ]; then
+        recorded=$(scgkeg_get_config "$OWNER_UP_FILE" iface 2>/dev/null || true)
+        if [ -n "$recorded" ] && scgkeg_iface_exists "$recorded"; then
+            printf '%s\n' "$recorded"
+            return 0
+        fi
+    fi
+    iface_from_state
+}
+
+ingress_present() {
+    iface="${1:-}"
+    scgkeg_valid_iface "$iface" || return 1
+    scgkeg_tc qdisc show dev "$iface" 2>/dev/null | "$SCGKEG_GREP" -q 'ingress'
+}
+
+# The police action and u32 match exist only in iproute2; BusyBox tc cannot do
+# either, so refuse with a diagnostic rather than installing nothing.
+require_ingress_tc() {
+    if [ "$SCGKEG_TC_HTB" != "1" ]; then
+        write_error "upload limits need iproute2 tc (u32 match plus the police action); current tc is $SCGKEG_TC_KIND ($SCGKEG_TC_CMD)"
+        return 1
+    fi
+    return 0
+}
+
+ingress_ensure_qdisc() {
+    iface="$1"
+    ingress_present "$iface" && return 0
+    scgkeg_tc qdisc add dev "$iface" handle "$SCGKEG_INGRESS_HANDLE" ingress 2>"$ERROR_FILE" || {
+        write_error "failed to add ingress qdisc on $iface: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
+        return 1
+    }
+    if ! ingress_present "$iface"; then
+        write_error "verification failed: no ingress qdisc on $iface"
+        return 1
+    fi
+    return 0
+}
+
+save_owner_up() {
+    iface="$1"
+    scgkeg_atomic_write "$OWNER_UP_FILE" "iface=$iface
+root=$SCGKEG_INGRESS_HANDLE
+kind=ingress"
+}
+
+# tc prints the filter slot as "pref" and the police rate as e.g. "512Kbit";
+# accept either spelling of the slot so this survives iproute2 wording changes.
+ingress_global_matches() {
+    iface="$1"
+    kbps="$2"
+    listing=$(scgkeg_tc filter show dev "$iface" parent "$SCGKEG_INGRESS_HANDLE" 2>/dev/null || true)
+    [ -n "$listing" ] || return 1
+    printf '%s\n' "$listing" | "$SCGKEG_GREP" -Eqi "police rate ${kbps}Kbit" || return 1
+    printf '%s\n' "$listing" | "$SCGKEG_GREP" -Eqi "(pref|prio)[[:space:]]+$SCGKEG_INGRESS_GLOBAL_PRIO([[:space:]]|$)" || return 1
+    return 0
+}
+
+apply_global_up() {
+    rate="$1"
+    iface="${2:-$(ingress_iface_from_state 2>/dev/null || true)}"
+    [ -n "$iface" ] || { write_error "no hotspot interface available"; return 1; }
+    scgkeg_iface_exists "$iface" || { write_error "interface does not exist: $iface"; return 1; }
+    kbps=$(scgkeg_rate_kbps "$rate") || { write_error "invalid rate: $rate"; return 1; }
+    require_tc || return 1
+    require_ingress_tc || return 1
+    ingress_ensure_qdisc "$iface" || return 1
+
+    burst=$(scgkeg_burst_bytes "$kbps")
+    scgkeg_tc filter replace dev "$iface" parent "$SCGKEG_INGRESS_HANDLE" protocol ip \
+        prio "$SCGKEG_INGRESS_GLOBAL_PRIO" u32 match u32 0 0 \
+        police rate "${kbps}kbit" burst "$burst" drop flowid :1 2>"$ERROR_FILE" || {
+        write_error "failed to install upload police filter on $iface: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
+        return 1
+    }
+    if ! ingress_global_matches "$iface" "$kbps"; then
+        write_error "verification failed: upload police filter on $iface does not show ${kbps}kbit"
+        return 1
+    fi
+
+    save_owner_up "$iface" || { write_error "could not save upload ownership state"; return 1; }
+    scgkeg_atomic_write "$POLICY_UP_FILE" "LIMIT_KPS=$kbps
+LIMIT_KBIT=${kbps}kbit
+IFACE=$iface
+MODE=ingress-police
+TS=$(scgkeg_now)" || return 1
+    clear_error
+    scgkeg_log "upload policy applied: iface=$iface rate=${kbps}kps mode=ingress-police"
+    printf 'Applied upload limit: %skbit/s on %s (ingress policing, excess dropped)\n' "$kbps" "$iface"
+    return 0
+}
+
+clear_global_up() {
+    iface=$(scgkeg_get_config "$OWNER_UP_FILE" iface 2>/dev/null || true)
+    if [ -n "$iface" ] && scgkeg_iface_exists "$iface" && ingress_present "$iface"; then
+        scgkeg_tc qdisc del dev "$iface" ingress 2>/dev/null || {
+            write_error "failed to remove ingress qdisc from $iface"
+            return 1
+        }
+        scgkeg_log "upload policy removed: iface=$iface"
+    fi
+    "$SCGKEG_RM" -f "$OWNER_UP_FILE" "$POLICY_UP_FILE" "$DEVICE_UP_FILE" 2>/dev/null || true
+    return 0
+}
+
+device_up_prio_for() {
+    address="$1"
+    [ -f "$DEVICE_UP_FILE" ] || return 1
+    "$SCGKEG_AWK" -F'|' -v ip="$address" '$1 == ip { print $3; exit }' "$DEVICE_UP_FILE" 2>/dev/null
+}
+
+device_up_alloc_prio() {
+    used=""
+    if [ -f "$DEVICE_UP_FILE" ]; then
+        used=$("$SCGKEG_AWK" -F'|' '{ print $3 }' "$DEVICE_UP_FILE" 2>/dev/null | tr '\n' ' ')
+    fi
+    prio=$SCGKEG_INGRESS_PRIO_MIN
+    while [ "$prio" -le "$SCGKEG_INGRESS_PRIO_MAX" ]; do
+        busy=0
+        for taken in $used; do
+            [ "$taken" = "$prio" ] && busy=1 && break
+        done
+        [ "$busy" = "0" ] && { printf '%s\n' "$prio"; return 0; }
+        prio=$((prio + 1))
+    done
+    return 1
+}
+
+apply_device_up() {
+    address="$1"
+    rate="$2"
+    iface="${3:-$(ingress_iface_from_state 2>/dev/null || true)}"
+    scgkeg_valid_ipv4 "$address" || { write_error "per-device IPv4 address required: ${address:-<empty>}"; return 1; }
+    [ -n "$iface" ] || { write_error "no hotspot interface available"; return 1; }
+    scgkeg_iface_exists "$iface" || { write_error "interface does not exist: $iface"; return 1; }
+    kbps=$(scgkeg_rate_kbps "$rate") || { write_error "invalid device rate: $rate"; return 1; }
+    require_tc || return 1
+    require_ingress_tc || return 1
+    ingress_ensure_qdisc "$iface" || return 1
+
+    prio=$(device_up_prio_for "$address" 2>/dev/null || true)
+    [ -n "$prio" ] || prio=$(device_up_alloc_prio) || { write_error "no free upload filter slot available"; return 1; }
+    burst=$(scgkeg_burst_bytes "$kbps")
+
+    scgkeg_tc filter replace dev "$iface" parent "$SCGKEG_INGRESS_HANDLE" protocol ip \
+        prio "$prio" u32 match ip src "$address"/32 \
+        police rate "${kbps}kbit" burst "$burst" drop flowid :1 2>"$ERROR_FILE" || {
+        write_error "failed to install upload filter for $address: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
+        return 1
+    }
+    if ! scgkeg_tc filter show dev "$iface" parent "$SCGKEG_INGRESS_HANDLE" 2>/dev/null | \
+        "$SCGKEG_GREP" -q "src $address"; then
+        write_error "verification failed: no upload filter on $iface matches $address"
+        return 1
+    fi
+
+    temp="${DEVICE_UP_FILE}.new.$$"
+    if [ -f "$DEVICE_UP_FILE" ]; then
+        "$SCGKEG_AWK" -F'|' -v ip="$address" '$1 != ip' "$DEVICE_UP_FILE" > "$temp" 2>/dev/null || : > "$temp"
+    else
+        : > "$temp"
+    fi
+    printf '%s|%s|%s|%s|%s\n' "$address" "$kbps" "$prio" "$iface" "$(scgkeg_now)" >> "$temp"
+    "$SCGKEG_CHMOD" 0600 "$temp" 2>/dev/null || true
+    "$SCGKEG_MV" -f "$temp" "$DEVICE_UP_FILE" 2>/dev/null || return 1
+
+    clear_error
+    scgkeg_log "device upload policy applied: ip=$address rate=${kbps}kps iface=$iface prio=$prio"
+    printf 'Applied upload limit: %skbit/s for %s on %s (police prio %s)\n' "$kbps" "$address" "$iface" "$prio"
+    return 0
+}
+
+remove_device_up() {
+    address="$1"
+    scgkeg_valid_ipv4 "$address" || { write_error "per-device IPv4 address required: ${address:-<empty>}"; return 1; }
+    [ -f "$DEVICE_UP_FILE" ] || return 0
+    found=1
+    temp="${DEVICE_UP_FILE}.new.$$"
+    : > "$temp" || return 1
+    while IFS='|' read -r dip dkbps dprio dif dts; do
+        [ -n "$dip" ] || continue
+        if [ "$dip" = "$address" ]; then
+            found=0
+            if scgkeg_iface_exists "$dif"; then
+                scgkeg_tc filter del dev "$dif" parent "$SCGKEG_INGRESS_HANDLE" prio "$dprio" u32 2>/dev/null || true
+            fi
+            scgkeg_log "device upload policy removed: ip=$address prio=$dprio iface=$dif"
+        else
+            printf '%s|%s|%s|%s|%s\n' "$dip" "$dkbps" "$dprio" "$dif" "$dts" >> "$temp"
+        fi
+    done < "$DEVICE_UP_FILE"
+    "$SCGKEG_MV" -f "$temp" "$DEVICE_UP_FILE" 2>/dev/null || return 1
+    return "$found"
+}
+
 device_minor_for() {
     address="$1"
     [ -f "$DEVICE_FILE" ] || return 1
@@ -396,23 +617,38 @@ cleanup() {
         done < "$DEVICE_FILE"
     fi
     clear_global
+    clear_global_up
     "$SCGKEG_RM" -f "$DEVICE_FILE" "$ERROR_FILE" 2>/dev/null || true
     return 0
 }
 
 reconcile() {
-    [ -f "$POLICY_FILE" ] || return 0
-    rate=$(scgkeg_get_config "$POLICY_FILE" LIMIT_KPS 2>/dev/null || true)
-    saved_iface=$(scgkeg_get_config "$POLICY_FILE" IFACE 2>/dev/null || true)
-    [ -n "$rate" ] || return 0
-
     active=$(iface_from_state 2>/dev/null || true)
     [ -n "$active" ] || return 0
 
-    if [ "$active" = "$saved_iface" ] && state_matches "$active" "$rate"; then
-        return 0    # already correct: no tc churn, no flash writes
+    # Download (egress) policy first: upload filters sit on the same interface.
+    if [ -f "$POLICY_FILE" ]; then
+        rate=$(scgkeg_get_config "$POLICY_FILE" LIMIT_KPS 2>/dev/null || true)
+        saved_iface=$(scgkeg_get_config "$POLICY_FILE" IFACE 2>/dev/null || true)
+        if [ -n "$rate" ]; then
+            if [ "$active" = "$saved_iface" ] && state_matches "$active" "$rate"; then
+                :    # already correct: no tc churn, no flash writes
+            else
+                apply_global "$rate" "$active"
+            fi
+        fi
     fi
-    apply_global "$rate" "$active"
+
+    # Upload (ingress) policy: independent of the download limit, because a
+    # user may only want to cap what connected devices send.
+    up_rate=$(scgkeg_get_config "$POLICY_UP_FILE" LIMIT_KPS 2>/dev/null || true)
+    up_iface=$(scgkeg_get_config "$POLICY_UP_FILE" IFACE 2>/dev/null || true)
+    if [ -n "$up_rate" ] && [ "$up_iface" = "$active" ]; then
+        if ! ingress_global_matches "$active" "$up_rate"; then
+            apply_global_up "$up_rate" "$active"
+        fi
+    fi
+    return 0
 }
 
 status() {
@@ -433,7 +669,27 @@ status() {
     else
         printf 'Verified state: unavailable\n'
     fi
-    printf 'Device policies: %s\n' "$("$SCGKEG_WC" -l < "$DEVICE_FILE" 2>/dev/null | tr -d ' ' || printf 0)"
+    printf 'Upload limit: %s\n' "$(scgkeg_get_config "$POLICY_UP_FILE" LIMIT_KPS 2>/dev/null || printf '<none>')"
+    if [ -n "$active" ] && scgkeg_iface_exists "$active" && scgkeg_tc_ready; then
+        if ingress_present "$active"; then
+            printf 'Ingress qdisc: present on %s\n' "$active"
+            scgkeg_tc filter show dev "$active" parent "$SCGKEG_INGRESS_HANDLE" 2>/dev/null | "$SCGKEG_SED" -n '1,12p'
+        else
+            printf 'Ingress qdisc: none\n'
+        fi
+    fi
+    if [ -f "$DEVICE_FILE" ]; then
+        device_count=$("$SCGKEG_WC" -l < "$DEVICE_FILE" 2>/dev/null | tr -d ' ')
+    else
+        device_count=0
+    fi
+    printf 'Device policies: %s\n' "${device_count:-0}"
+    if [ -f "$DEVICE_UP_FILE" ]; then
+        upload_count=$("$SCGKEG_WC" -l < "$DEVICE_UP_FILE" 2>/dev/null | tr -d ' ')
+    else
+        upload_count=0
+    fi
+    printf 'Device upload policies: %s\n' "${upload_count:-0}"
     if [ -f "$ERROR_FILE" ]; then printf 'Last error: '; "$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null; fi
     return 0
 }
@@ -445,10 +701,14 @@ case "${1:-status}" in
     clear-global) clear_global ;;
     apply-device) apply_device "${2:-}" "${3:-}" "${4:-}" ;;
     remove-device) remove_device "${2:-}" ;;
+    apply-global-up) apply_global_up "${2:-}" "${3:-}" ;;
+    clear-global-up) clear_global_up ;;
+    apply-device-up) apply_device_up "${2:-}" "${3:-}" "${4:-}" ;;
+    remove-device-up) remove_device_up "${2:-}" ;;
     cleanup) cleanup ;;
     status) status ;;
     *)
-        printf 'Usage: %s {capabilities|apply-global RATE [IFACE]|clear-global|apply-device IP RATE [IFACE]|remove-device IP|reconcile|cleanup|status}\n' "$0" >&2
+        printf 'Usage: %s {capabilities|apply-global RATE [IFACE]|clear-global|apply-global-up RATE [IFACE]|clear-global-up|apply-device IP RATE [IFACE]|remove-device IP|apply-device-up IP RATE [IFACE]|remove-device-up IP|reconcile|cleanup|status}\n' "$0" >&2
         exit 2
         ;;
 esac

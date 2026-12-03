@@ -1,6 +1,7 @@
 id=scgkeg
 name=SCGKEG - Hotspot Traffic Control
-version=v1.1.0
-versionCode=110
+version=v1.2.0
+versionCode=120
 author=GEKA
-description=Ownership-aware hotspot bandwidth control with verified tc state, per-device shaping, analytics and a KernelSU WebUI.
+description=Ownership-aware hotspot bandwidth control: download shaping and upload policing, global and per-device, with verified tc state, analytics and a KernelSU WebUI.
+updateJson=https://raw.githubusercontent.com/gekainstinct-lab/scgkeg/main/update.json

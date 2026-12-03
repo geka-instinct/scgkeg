@@ -13,7 +13,8 @@ case "$0" in
     */*) MODDIR=${0%/*} ;;
     *) MODDIR=. ;;
 esac
-ROOTDIR=${MODDIR%/*}
+# This script sits at the module root, so MODDIR *is* the module root.
+ROOTDIR=$MODDIR
 [ -n "$ROOTDIR" ] || ROOTDIR=.
 SCRIPTDIR="$ROOTDIR/scripts"
 

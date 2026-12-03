@@ -61,13 +61,16 @@ async function refreshDashboard() {
     setText("iface", iface || "no hotspot");
     setText("mode", statusField(qos, "Mode"));
     setText("limit", statusField(qos, "Saved policy"));
+    setText("upLimit", statusField(qos, "Upload limit"));
     setText("deviceCount", Math.max(0, devices.length - 1));
     const rootQdisc = statusField(qos, "Root qdisc");
     const owned = statusField(qos, "Owned");
     const state = $("serviceState");
     if (state) {
       const healthy = Boolean(iface) && capabilities.tc_available !== "0";
-      state.innerHTML = `<span class="dot ${healthy ? "good" : "bad"}"></span>${healthy ? "Active" : "Needs attention"}`;
+      const dot = document.createElement("span");
+      dot.className = `dot ${healthy ? "good" : "bad"}`;
+      state.replaceChildren(dot, document.createTextNode(healthy ? "Active" : "Needs attention"));
     }
     setText("rootQdisc", rootQdisc ? `${rootQdisc}${owned === "yes" ? " (owned)" : ""}` : "—");
     const warn = warnings();
@@ -150,7 +153,15 @@ async function refreshDevices() {
     }
     rows.slice(1).forEach(row => body.appendChild(deviceRow(row)));
   } catch (error) {
-    if (body) body.innerHTML = `<tr><td colspan="7">${error.message}</td></tr>`;
+    if (body) {
+      body.replaceChildren();
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 7;
+      td.textContent = error.message;
+      tr.appendChild(td);
+      body.appendChild(tr);
+    }
   }
 }
 
@@ -241,6 +252,40 @@ function bind() {
       busy(button, true);
       await api.clearGlobal();
       notice("Global limit cleared.", "ok");
+      await refreshDashboard();
+    } catch (error) {
+      notice(error.message, "error");
+    } finally {
+      busy(button, false);
+    }
+  });
+
+  document.querySelectorAll("[data-up-rate]").forEach(button => {
+    button.addEventListener("click", () => {
+      if ($("upRate")) $("upRate").value = button.dataset.upRate;
+    });
+  });
+
+  $("applyUp")?.addEventListener("click", async event => {
+    const button = event.currentTarget;
+    try {
+      const rate = assertRate($("upRate").value);
+      busy(button, true);
+      notice(await api.applyGlobalUpload(rate), "ok");
+      await refreshDashboard();
+    } catch (error) {
+      notice(error.message, "error");
+    } finally {
+      busy(button, false);
+    }
+  });
+
+  $("clearUp")?.addEventListener("click", async event => {
+    const button = event.currentTarget;
+    try {
+      busy(button, true);
+      await api.clearGlobalUpload();
+      notice("Upload limit cleared.", "ok");
       await refreshDashboard();
     } catch (error) {
       notice(error.message, "error");

@@ -156,3 +156,47 @@ process.
   has a `quota` column).
 - Native netlink backend to drop the `tc` binary dependency.
 - Signed release artifacts and an `update.json` update channel.
+
+## Upload limits: ingress policing (v1.2.0)
+
+The download path is a classful qdisc on the hotspot interface's egress. Upload
+from a connected device arrives on that same interface's **ingress**, and the
+kernel has no queueing discipline for inbound traffic: there is nothing to
+schedule. The only honest options are policing (drop above a rate) or an IFB
+device (redirect ingress to a virtual interface and shape there).
+
+v1.2.0 implements policing, because it needs no extra kernel modules:
+
+```
+tc qdisc add dev <if> handle ffff: ingress
+tc filter add dev <if> parent ffff: protocol ip prio 999 u32 match u32 0 0 \
+    police rate <kbps>kbit burst <bytes> drop flowid :1
+tc filter add dev <if> parent ffff: protocol ip prio <10..99> u32 \
+    match ip src <device>/32 police rate <kbps>kbit burst <bytes> drop flowid :1
+```
+
+Decisions that follow from it:
+
+- **Slot numbering.** The catch-all filter uses prio 999 so per-device filters
+  (10-99) are always evaluated first; a device's own cap wins over the global
+  one. Slots are allocated from `data/qos.devices.up` and never collide.
+- **Ownership.** The ingress qdisc has a fixed kernel handle (`ffff:`), so it
+  cannot be told apart by handle. Ownership is the recorded interface in
+  `data/qos.owner.up`; `clear-global-up` removes the qdisc only for that
+  interface, and `cleanup` removes it as part of the module's own state.
+- **Verification.** After every change the filter list is read back and must
+  show both the slot and the rate, exactly like the egress side.
+- **Capability gate.** The `police` action and `u32` match exist only in
+  iproute2. On a device with BusyBox `tc` the engine refuses with a diagnostic
+  naming the missing capability instead of installing nothing.
+- **Reconcile.** Upload policy is reconciled independently of the download
+  policy, because a user may cap only one direction. Reconcile only acts on
+  drift, so a matching policy costs no `tc` calls and no flash writes.
+- **Drops are counted by the kernel.** `tc -s filter show dev <if> parent ffff:`
+  reports dropped packets and bytes per slot, which is the raw material for
+  per-device upload accounting in a later version.
+
+IFB-based shaping is the upgrade path if drop-on-excess turns out to be too
+harsh on a device: it needs `modprobe ifb` (or a built-in `ifb` driver) and a
+redirect filter, and it would reuse the same slot allocation and ownership
+records.

@@ -27,6 +27,7 @@
     <div class="grid">
       <div class="card"><div class="label">Hotspot interface</div><div id="iface" class="metric">—</div></div>
       <div class="card"><div class="label">Global limit</div><div id="limit" class="metric">—</div></div>
+      <div class="card"><div class="label">Upload limit</div><div id="upLimit" class="metric">—</div></div>
       <div class="card"><div class="label">Mode</div><div id="mode" class="metric">—</div></div>
       <div class="card"><div class="label">Connected devices</div><div id="deviceCount" class="metric">—</div></div>
       <div class="card"><div class="label">Root qdisc</div><div id="rootQdisc" class="metric small">—</div></div>
@@ -45,6 +46,16 @@
         <button id="apply" class="primary" type="button">Apply</button>
         <button id="clearGlobal" class="danger" type="button">Clear</button>
       </div>
+      <div class="row">
+        <label for="upRate">Upload</label>
+        <input id="upRate" inputmode="numeric" placeholder="512 or 1M">
+        <button type="button" data-up-rate="256">256 kps</button>
+        <button type="button" data-up-rate="512">512 kps</button>
+        <button type="button" data-up-rate="1024">1 Mbps</button>
+        <button id="applyUp" class="primary" type="button">Apply upload</button>
+        <button id="clearUp" class="danger" type="button">Clear upload</button>
+      </div>
+      <p class="hint">Upload is policed on the ingress of the hotspot interface: traffic above the rate is dropped, not queued, because the kernel cannot schedule inbound traffic. Requires iproute2 tc.</p>
       <p class="hint">A limit is only reported as applied after the backend reads the kernel state back. If the interface already carries a qdisc this module does not own, the engine refuses instead of overwriting it.</p>
     </div>
   </section>

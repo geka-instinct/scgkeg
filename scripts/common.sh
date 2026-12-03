@@ -6,8 +6,27 @@
 # Sourced by every SCGKEG worker. POSIX-sh / BusyBox-ash compatible.
 # Contains no privileged networking actions by itself.
 
+# Resolve the module root without trusting the caller's working directory: a
+# service started by the kernel may run with PWD=/, which would make every
+# derived path wrong. The root is the directory above the script that sourced
+# this file, checked against a real module.prop.
 if [ -z "${SCGKEG_ROOT:-}" ]; then
-    SCGKEG_ROOT=${PWD:-/data/adb/modules/scgkeg}
+    case "$0" in
+        */*) _scgkeg_self_dir=${0%/*} ;;
+        *) _scgkeg_self_dir=. ;;
+    esac
+    SCGKEG_ROOT=${_scgkeg_self_dir%/*}
+    [ -n "$SCGKEG_ROOT" ] || SCGKEG_ROOT=.
+    unset _scgkeg_self_dir
+fi
+if [ ! -f "$SCGKEG_ROOT/module.prop" ]; then
+    for _scgkeg_candidate in /data/adb/modules/scgkeg /data/adb/modules_update/scgkeg; do
+        if [ -f "$_scgkeg_candidate/module.prop" ]; then
+            SCGKEG_ROOT=$_scgkeg_candidate
+            break
+        fi
+    done
+    unset _scgkeg_candidate
 fi
 
 SCGKEG_STATE_DIR="${SCGKEG_STATE_DIR:-/data/adb/ksu/scgkeg}"
@@ -28,6 +47,14 @@ SCGKEG_ROOT_HANDLE="${SCGKEG_ROOT_HANDLE:-1:}"
 SCGKEG_GLOBAL_CLASS="${SCGKEG_GLOBAL_CLASS:-10}"
 SCGKEG_DEVICE_MINOR_BASE="${SCGKEG_DEVICE_MINOR_BASE:-100}"
 SCGKEG_DEVICE_MINOR_MAX="${SCGKEG_DEVICE_MINOR_MAX:-999}"
+
+# Upload (client -> internet) limits use ingress policing on the hotspot
+# interface. The ingress qdisc handle is fixed by the kernel; the catch-all
+# filter runs last so per-device filters are evaluated first.
+SCGKEG_INGRESS_HANDLE="${SCGKEG_INGRESS_HANDLE:-ffff:}"
+SCGKEG_INGRESS_PRIO_MIN="${SCGKEG_INGRESS_PRIO_MIN:-10}"
+SCGKEG_INGRESS_PRIO_MAX="${SCGKEG_INGRESS_PRIO_MAX:-99}"
+SCGKEG_INGRESS_GLOBAL_PRIO="${SCGKEG_INGRESS_GLOBAL_PRIO:-999}"
 
 # Root qdiscs that belong to the kernel/Android by default. Replacing one of
 # these is normal and safe; replacing anything else is treated as foreign.

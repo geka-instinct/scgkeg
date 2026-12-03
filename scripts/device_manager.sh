@@ -20,7 +20,12 @@ case "$0" in
     */*) MODDIR=${0%/*} ;;
     *) MODDIR=. ;;
 esac
-ROOTDIR=${MODDIR%/*}
+# ${MODDIR%/*} leaves a bare "scripts" unchanged when the script is invoked
+# with a relative path, so handle both shapes explicitly.
+case "$MODDIR" in
+    */*) ROOTDIR=${MODDIR%/*} ;;
+    *) ROOTDIR=. ;;
+esac
 [ -n "$ROOTDIR" ] || ROOTDIR=.
 SCGKEG_ROOT="$ROOTDIR"
 export SCGKEG_ROOT

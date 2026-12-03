@@ -68,4 +68,41 @@ run_script qos_engine.sh clear-global >/dev/null 2>&1
 [ -f "$STATE/data/qos.owner" ] && fail "ownership record survived clear" || pass "ownership record removed"
 [ -f "$STATE/data/global.conf" ] && fail "policy survived clear" || pass "policy removed"
 
+# --- upload (ingress) policing -------------------------------------------
+rm -f "$TC_STATE/qdisc.wlan1" "$TC_STATE/ingress.wlan1" "$TC_STATE/ingressfilters.wlan1" \
+      "$STATE/data/qos.owner" "$STATE/data/global.conf"
+out=$(run_script qos_engine.sh apply-global-up 512 wlan1 2>&1) && pass "global upload limit applied" || fail "global upload limit failed: $out"
+assert_contains "$(cat "$TC_STATE/ingress.wlan1" 2>/dev/null)" "ingress" "ingress qdisc installed"
+up=$(cat "$TC_STATE/ingressfilters.wlan1" 2>/dev/null)
+assert_contains "$up" "police rate 512Kbit" "catch-all police filter carries the rate"
+assert_contains "$up" "pref 999" "catch-all filter runs after per-device slots"
+assert_contains "$(cat "$STATE/data/qos.owner.up")" "kind=ingress" "upload ownership recorded"
+assert_eq "$(sed -n 's/^LIMIT_KPS=//p' "$STATE/data/global.up.conf")" "512" "upload policy saved"
+
+run_script qos_engine.sh apply-device-up 192.168.43.5 128 wlan1 >/dev/null 2>&1 && pass "device upload limit applied" || fail "device upload limit failed"
+up=$(cat "$TC_STATE/ingressfilters.wlan1")
+assert_contains "$up" "match ip src 192.168.43.5/32" "device upload filter matches the source address"
+assert_contains "$up" "pref 10" "first upload slot is 10"
+run_script qos_engine.sh apply-device-up 192.168.43.6 64 wlan1 >/dev/null 2>&1
+assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "pref 11" "second upload slot is distinct"
+assert_eq "$(wc -l < "$STATE/data/qos.devices.up" | tr -d ' ')" "2" "both upload records saved"
+
+before=$(calls)
+run_script qos_engine.sh reconcile >/dev/null 2>&1
+assert_eq "$(calls)" "$before" "reconcile leaves a matching upload policy alone"
+
+run_script qos_engine.sh remove-device-up 192.168.43.5 >/dev/null 2>&1 && pass "remove-device-up succeeds" || fail "remove-device-up reported failure on success"
+assert_not_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "192.168.43.5" "device upload filter removed"
+assert_eq "$(wc -l < "$STATE/data/qos.devices.up" | tr -d ' ')" "1" "upload record removed"
+
+out=$(SCGKEG_TC_HTB_OVERRIDE=0 "$TEST_SH" "$PROJECT_ROOT/scripts/qos_engine.sh" apply-global-up 512 wlan1 2>&1) \
+    && fail "upload limit claimed success on busybox tc" || pass "busybox tc refuses upload limits"
+assert_contains "$out" "iproute2" "upload refusal names the missing capability"
+
+run_script qos_engine.sh apply-global-up not-a-rate wlan1 >/dev/null 2>&1 && fail "invalid upload rate accepted" || pass "invalid upload rate refused"
+
+run_script qos_engine.sh cleanup >/dev/null 2>&1
+[ -f "$TC_STATE/ingress.wlan1" ] && fail "ingress qdisc survived cleanup" || pass "ingress qdisc removed by cleanup"
+[ -f "$STATE/data/qos.owner.up" ] && fail "upload ownership survived cleanup" || pass "upload ownership removed"
+
 finish

@@ -161,6 +161,15 @@ export const api = {
   async clearGlobal() {
     return run("qos_engine.sh", ["clear-global"]);
   },
+  async applyGlobalUpload(rate, iface = "") {
+    const args = ["apply-global-up", assertRate(rate)];
+    const validated = assertInterface(iface);
+    if (validated) args.push(validated);
+    return run("qos_engine.sh", args);
+  },
+  async clearGlobalUpload() {
+    return run("qos_engine.sh", ["clear-global-up"]);
+  },
   async devices({ refresh = false } = {}) {
     if (refresh) await run("device_manager.sh", ["refresh"]);
     return parseRecords(await run("device_manager.sh", ["list"]));

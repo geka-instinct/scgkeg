@@ -12,12 +12,12 @@ inside KernelSU Manager.
 
 ## Status
 
-v1.1.0 is the first version whose logic actually holds together: the global
-limit applies, per-device limits work when the device has iproute2 `tc`, and
-every change is verified against kernel state before it is reported as applied.
+v1.2.0 shapes download and polices upload: a global limit, a per-device limit,
+and an upload cap for the hotspot or for one client. Every change is read back
+from kernel state before it is reported as applied.
 
 It has **not** been run on a real rooted device yet. The shell logic is covered
-by 86 off-device assertions against mocked `ip`/`tc`, and the tc command
+by 121 off-device assertions against mocked `ip`/`tc`, and the tc command
 sequences follow iproute2 syntax, but vendor kernels, SELinux contexts and
 Android's own tethering qdiscs can still surprise you. Run `doctor` first.
 
@@ -37,7 +37,7 @@ per-device limits. Drop a static iproute2 `tc` into `bin/tc` to enable the rest.
 
 ## Install
 
-1. Download `scgkeg-v1.1.0.zip` from Releases (or build it: `./build.sh`).
+1. Download `scgkeg-v1.2.0.zip` from Releases (or build it: `./build.sh`).
 2. KernelSU Manager → Modules → Install from storage → pick the zip.
 3. Reboot.
 4. Open the module's WebUI from the module card, or run the diagnostic first:
@@ -62,6 +62,10 @@ su -c 'sh /data/adb/modules/scgkeg/scripts/qos_engine.sh apply-global 1M'
 # 256 kbit/s for one client
 su -c 'sh /data/adb/modules/scgkeg/scripts/device_manager.sh apply 192.168.43.5 256'
 
+# 512 kbit/s of upload for the whole hotspot, and 128 kbit/s for one client
+su -c 'sh /data/adb/modules/scgkeg/scripts/qos_engine.sh apply-global-up 512'
+su -c 'sh /data/adb/modules/scgkeg/scripts/qos_engine.sh apply-device-up 192.168.43.5 128'
+
 # what is actually installed right now
 su -c 'sh /data/adb/modules/scgkeg/scripts/qos_engine.sh status'
 
@@ -77,7 +81,7 @@ decimals are allowed (`1.5M` = 1536 kbit/s).
 | Script | Commands |
 |---|---|
 | `hotspot.sh` | `detect`, `list`, `reconcile`, `status` |
-| `qos_engine.sh` | `capabilities`, `apply-global RATE [IFACE]`, `clear-global`, `apply-device IP RATE [IFACE]`, `remove-device IP`, `reconcile`, `cleanup`, `status` |
+| `qos_engine.sh` | `capabilities`, `apply-global RATE [IFACE]`, `clear-global`, `apply-global-up RATE [IFACE]`, `clear-global-up`, `apply-device IP RATE [IFACE]`, `remove-device IP`, `apply-device-up IP RATE [IFACE]`, `remove-device-up IP`, `reconcile`, `cleanup`, `status` |
 | `device_manager.sh` | `refresh`, `list`, `apply IP RATE [IFACE]`, `remove IP`, `clear`, `status` |
 | `analytics.sh` | `sample`, `status`, `history raw\|daily`, `prune` |
 | `database.sh` | `init`, `get FILE KEY`, `set FILE KEY VALUE`, `delete FILE KEY`, `list FILE`, `backup`, `repair`, `migrate` |
@@ -156,9 +160,36 @@ To reset without uninstalling:
 su -c 'sh /data/adb/modules/scgkeg/scripts/qos_engine.sh cleanup'
 ```
 
+## Upload limits
+
+Download is shaped: the hotspot interface's egress queues packets and schedules
+them, so a limit slows traffic down. Upload from a connected device arrives on
+that interface's ingress, where the kernel cannot queue, so it is **policed**:
+packets above the rate are dropped. That keeps the cap real, but a policed
+connection loses the excess instead of buffering it, which is what TCP expects
+anyway. Policing needs iproute2 `tc` (the `police` action and `u32` match);
+BusyBox cannot do it and the engine says so.
+
+```sh
+# catch-all upload cap, evaluated after the per-device filters
+su -c 'sh /data/adb/modules/scgkeg/scripts/qos_engine.sh apply-global-up 512'
+# one device, matched on source address
+su -c 'sh /data/adb/modules/scgkeg/scripts/qos_engine.sh apply-device-up 192.168.43.5 128'
+su -c 'sh /data/adb/modules/scgkeg/scripts/qos_engine.sh status'
+su -c 'sh /data/adb/modules/scgkeg/scripts/qos_engine.sh clear-global-up'
+```
+
+## Updates
+
+`module.prop` carries `updateJson`, which points at `update.json` in this repo,
+so KernelSU Manager can offer the next release itself. `./build.sh --zip-url URL`
+regenerates `update.json` from `module.prop`, so the version, the versionCode
+and the download URL cannot drift apart.
+
 ## Limitations
 
 - Per-device limits need iproute2 `tc` and match IPv4 destinations only.
+- Upload limits are policing (drop), not shaping, and match IPv4 sources only.
 - Analytics are interface totals. Per-device byte counts would need
   `tc -s class show` parsing or nftables accounting; not implemented.
 - Global and per-device limits share one HTB root; changing the global limit
