@@ -125,6 +125,25 @@ check_policy() {
     if [ -n "$saved_iface" ] && [ "$saved_iface" != "$iface" ]; then
         warn policy "saved policy targets $saved_iface but the hotspot is on $iface; the service moves it on the next cycle"
     fi
+
+    # The record and the live filter table must agree: the device list used to
+    # say one thing while tc held another.
+    devices_file="$SCGKEG_DATA_DIR/qos.devices"
+    [ -f "$devices_file" ] || return
+    recorded=$("$SCGKEG_AWK" 'NF { n++ } END { print n + 0 }' "$devices_file" 2>/dev/null)
+    [ "${recorded:-0}" -gt 0 ] || return
+    if scgkeg_tc_ready && [ "$(scgkeg_root_qdisc_kind "$iface" 2>/dev/null || true)" = "htb" ]; then
+        live=$(scgkeg_tc filter show dev "$iface" parent "$SCGKEG_ROOT_HANDLE" 2>/dev/null | \
+            scgkeg_strip_noise | "$SCGKEG_GREP" -c 'flowid' 2>/dev/null)
+        [ -n "$live" ] || live=0
+        if [ "$live" -eq "$recorded" ]; then
+            ok devices "recorded and live: $recorded"
+        else
+            warn devices "$recorded recorded, $live live on $iface; the next cycle repairs it"
+        fi
+    else
+        warn devices "$recorded recorded, no SCGKEG htb root on $iface yet"
+    fi
 }
 
 check_state() {

@@ -1,0 +1,13 @@
+#!/bin/sh
+# Test double for iw. IP_FIXTURE/iw.<iface> holds the "iw dev IF info" output,
+# so a test can say whether the link is in AP mode.
+fixture="${IP_FIXTURE:?IP_FIXTURE not set}"
+case "$*" in
+  "dev "*" info")
+    iface=$2
+    cat "$fixture/iw.$iface" 2>/dev/null || exit 1
+    ;;
+  *)
+    exit 1
+    ;;
+esac

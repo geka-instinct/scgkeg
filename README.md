@@ -171,6 +171,8 @@ diagnostic bundle above contains its full output.
 | `no traffic-control binary found` | no iproute2 `tc` and no BusyBox `tc` applet | put a static `tc` in `bin/tc` |
 | `ip is missing or not executable` | the module could not resolve an absolute `ip` | `command -v ip`; put a static `ip` in `bin/` if it is genuinely absent |
 | `Exclusivity flag on, cannot modify` | an `mq` root qdisc is in the way | update to v1.2.2 or later; the engine now clears it first |
+| Limit applied to the wrong Wi-Fi interface | name/address-order guess | v1.2.3 scores candidates on evidence; run `sh scripts/hotspot.sh explain` or read the diagnostic bundle |
+| Limit disappeared after a Wi-Fi reset | live qdisc no longer matched the record | v1.2.3 re-checks the live state every cycle and restores it |
 | `File exists` when adding an ingress qdisc | netd already put a `clsact` qdisc on the interface | same: v1.2.2 attaches to the existing `clsact` instead |
 | the phone's own Wi-Fi slows down instead of the clients | detection picked the station interface | `hotspot.sh status` shows which interface was chosen; pin `iface=` in `config/settings.conf` |
 | `per-device shaping needs iproute2 tc` | BusyBox tc only | same |

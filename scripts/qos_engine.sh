@@ -172,23 +172,31 @@ root_replaceable() {
     return 1
 }
 
-state_matches() {
-    iface="$1"
-    kbps="$2"
-    kind=$(scgkeg_root_qdisc_kind "$iface" 2>/dev/null || true)
+# The live state matches the saved policy: root kind, total cap and default
+# class all carry the requested rate. Rates are compared as numbers, so the
+# unit tc chooses to print cannot turn a correct setup into a failure.
+global_state_ok() {
+    gs_iface="$1"
+    gs_kbps="$2"
+    scgkeg_valid_uint "$gs_kbps" || return 1
+    kind=$(scgkeg_root_qdisc_kind "$gs_iface" 2>/dev/null || true)
     case "$kind" in
         htb)
-            scgkeg_tc class show dev "$iface" 2>/dev/null | \
-                "$SCGKEG_GREP" -qi "1:$SCGKEG_GLOBAL_CLASS .*rate ${kbps}Kbit" && return 0
-            return 1
+            scgkeg_class_rate_ok "$gs_iface" "1:$SCGKEG_TOTAL_CLASS" "$gs_kbps" || return 1
+            scgkeg_class_rate_ok "$gs_iface" "1:$SCGKEG_GLOBAL_CLASS" "$gs_kbps" || return 1
+            return 0
             ;;
         tbf)
-            scgkeg_tc qdisc show dev "$iface" 2>/dev/null | \
-                "$SCGKEG_GREP" -qi "qdisc tbf .*rate ${kbps}Kbit" && return 0
-            return 1
+            scgkeg_qdisc_rate_ok "$gs_iface" "$gs_kbps"
+            return $?
             ;;
     esac
     return 1
+}
+
+# Kept for callers that still ask the old question.
+state_matches() {
+    global_state_ok "$@"
 }
 
 # Android puts a multiqueue root (mq/mqprio) on Wi-Fi interfaces, and the
@@ -212,13 +220,14 @@ apply_root_htb() {
         # cannot modify". Remove it first; netd recreates one if it still wants
         # one, and the module's own root is what carries the policy.
         clear_exclusive_root "$iface"
+        r2q=$(scgkeg_r2q_for "$kbps")
         if ! scgkeg_tc qdisc replace dev "$iface" root handle "$SCGKEG_ROOT_HANDLE" htb \
-            default "$SCGKEG_GLOBAL_CLASS" 2>"$ERROR_FILE"; then
+            default "$SCGKEG_GLOBAL_CLASS" r2q "$r2q" 2>"$ERROR_FILE"; then
             # Second attempt after clearing the root: some drivers only accept
             # a fresh add once the old root is gone.
             scgkeg_tc qdisc del dev "$iface" root 2>/dev/null || true
             scgkeg_tc qdisc add dev "$iface" root handle "$SCGKEG_ROOT_HANDLE" htb \
-                default "$SCGKEG_GLOBAL_CLASS" 2>"$ERROR_FILE" || {
+                default "$SCGKEG_GLOBAL_CLASS" r2q "$r2q" 2>"$ERROR_FILE" || {
                 write_error "failed to install htb root on $iface: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
                 return 1
             }
@@ -229,15 +238,28 @@ apply_root_htb() {
             return 1
         fi
     fi
+
+    # Total cap. Every class hangs off 1:1, so the per-device limits share one
+    # ceiling: two devices at 200 kbit under a 256 kbit total cannot add up to
+    # 400. Without this the global class was a sibling and the sum was unbounded.
     scgkeg_tc class replace dev "$iface" parent "$SCGKEG_ROOT_HANDLE" \
+        classid "1:$SCGKEG_TOTAL_CLASS" htb rate "${kbps}kbit" ceil "${kbps}kbit" \
+        2>"$ERROR_FILE" || {
+        write_error "failed to install the total htb class on $iface: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
+        return 1
+    }
+    scgkeg_tc class replace dev "$iface" parent "1:$SCGKEG_TOTAL_CLASS" \
         classid "1:$SCGKEG_GLOBAL_CLASS" htb rate "${kbps}kbit" ceil "${kbps}kbit" \
         2>"$ERROR_FILE" || {
         write_error "failed to install global htb class on $iface: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
         return 1
     }
-    if ! scgkeg_tc class show dev "$iface" 2>/dev/null | \
-        "$SCGKEG_GREP" -qi "1:$SCGKEG_GLOBAL_CLASS .*rate ${kbps}Kbit"; then
-        write_error "verification failed: global class on $iface does not show ${kbps}kbit"
+    if ! scgkeg_class_rate_ok "$iface" "1:$SCGKEG_TOTAL_CLASS" "$kbps"; then
+        write_error "verification failed: total class 1:$SCGKEG_TOTAL_CLASS on $iface is not ${kbps}kbit"
+        return 1
+    fi
+    if ! scgkeg_class_rate_ok "$iface" "1:$SCGKEG_GLOBAL_CLASS" "$kbps"; then
+        write_error "verification failed: default class 1:$SCGKEG_GLOBAL_CLASS on $iface is not ${kbps}kbit"
         return 1
     fi
     return 0
@@ -253,9 +275,8 @@ apply_root_tbf() {
         write_error "failed to install tbf root on $iface: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
         return 1
     }
-    if ! scgkeg_tc qdisc show dev "$iface" 2>/dev/null | \
-        "$SCGKEG_GREP" -qi "qdisc tbf .*rate ${kbps}Kbit"; then
-        write_error "verification failed: tbf root on $iface does not show ${kbps}kbit"
+    if ! scgkeg_qdisc_rate_ok "$iface" "$kbps"; then
+        write_error "verification failed: tbf root on $iface does not carry ${kbps}kbit"
         return 1
     fi
     return 0
@@ -394,11 +415,26 @@ kind=ingress"
 ingress_global_matches() {
     iface="$1"
     kbps="$2"
-    listing=$(scgkeg_tc filter show dev "$iface" parent "$SCGKEG_INGRESS_HANDLE" 2>/dev/null || true)
+    listing=$(scgkeg_tc filter show dev "$iface" parent "$SCGKEG_INGRESS_HANDLE" 2>/dev/null | scgkeg_strip_noise)
     [ -n "$listing" ] || return 1
-    printf '%s\n' "$listing" | "$SCGKEG_GREP" -Eqi "police rate ${kbps}Kbit" || return 1
     printf '%s\n' "$listing" | "$SCGKEG_GREP" -Eqi "(pref|prio)[[:space:]]+$SCGKEG_INGRESS_GLOBAL_PRIO([[:space:]]|$)" || return 1
-    return 0
+    printf '%s\n' "$listing" | "$SCGKEG_AWK" -v want="$kbps" '
+        BEGIN { ok = 1 }
+        {
+            for (i = 1; i < NF; i++) {
+                if ($i == "rate") {
+                    text = tolower($(i + 1))
+                    value = text
+                    sub(/[^0-9.].*$/, "", value)
+                    mult = 1
+                    if (text ~ /mbit|mbps/) mult = 1000
+                    if (text ~ /gbit|gbps/) mult = 1000000
+                    if (value != "" && (value * mult) + 0.5 >= want - 1 && (value * mult) - 0.5 <= want + 1) { ok = 0 }
+                }
+            }
+        }
+        END { exit ok }
+    '
 }
 
 apply_global_up() {
@@ -590,7 +626,9 @@ apply_device() {
     [ -n "$minor" ] || minor=$(device_alloc_minor) || { write_error "no free device class available"; return 1; }
     classid="1:$minor"
 
-    scgkeg_tc class replace dev "$iface" parent "$SCGKEG_ROOT_HANDLE" classid "$classid" \
+    # The class hangs off the total class, not off the root, so the global rate
+    # stays a real ceiling for the sum of all devices.
+    scgkeg_tc class replace dev "$iface" parent "1:$SCGKEG_TOTAL_CLASS" classid "$classid" \
         htb rate "${kbps}kbit" ceil "${kbps}kbit" 2>"$ERROR_FILE" || {
         write_error "failed to install device class $classid for $address: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
         return 1
@@ -601,9 +639,12 @@ apply_device() {
         write_error "failed to install device filter for $address: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
         return 1
     }
-    if ! scgkeg_tc filter show dev "$iface" parent "$SCGKEG_ROOT_HANDLE" 2>/dev/null | \
-        "$SCGKEG_GREP" -q "$address"; then
-        write_error "verification failed: no filter on $iface matches $address"
+    if ! scgkeg_class_rate_ok "$iface" "$classid" "$kbps"; then
+        write_error "verification failed: class $classid on $iface does not carry ${kbps}kbit"
+        return 1
+    fi
+    if ! scgkeg_filter_has_ip "$iface" "$SCGKEG_ROOT_HANDLE" "$address" "$classid"; then
+        write_error "verification failed: no filter on $iface sends $address to $classid"
         return 1
     fi
 
@@ -629,7 +670,7 @@ reapply_devices() {
     while IFS='|' read -r dip dkbps dclass dif dts; do
         [ -n "$dip" ] || continue
         [ -n "$dclass" ] || continue
-        scgkeg_tc class replace dev "$iface" parent "$SCGKEG_ROOT_HANDLE" classid "$dclass" \
+        scgkeg_tc class replace dev "$iface" parent "1:$SCGKEG_TOTAL_CLASS" classid "$dclass" \
             htb rate "${dkbps}kbit" ceil "${dkbps}kbit" 2>/dev/null || continue
         scgkeg_tc filter replace dev "$iface" parent "$SCGKEG_ROOT_HANDLE" protocol ip \
             prio "${dclass#1:}" u32 match ip dst "$dip"/32 flowid "$dclass" 2>/dev/null || true
@@ -677,6 +718,17 @@ cleanup() {
     return 0
 }
 
+# One device policy is live when its class carries the saved rate and its
+# filter still sends that address to that class.
+device_state_ok() {
+    ds_iface="$1"
+    ds_address="$2"
+    ds_class="$3"
+    ds_kbps="$4"
+    scgkeg_class_rate_ok "$ds_iface" "$ds_class" "$ds_kbps" || return 1
+    scgkeg_filter_has_ip "$ds_iface" "$SCGKEG_ROOT_HANDLE" "$ds_address" "$ds_class"
+}
+
 reconcile() {
     active=$(iface_from_state 2>/dev/null || true)
     [ -n "$active" ] || return 0
@@ -686,12 +738,40 @@ reconcile() {
         rate=$(scgkeg_get_config "$POLICY_FILE" LIMIT_KPS 2>/dev/null || true)
         saved_iface=$(scgkeg_get_config "$POLICY_FILE" IFACE 2>/dev/null || true)
         if [ -n "$rate" ]; then
-            if [ "$active" = "$saved_iface" ] && state_matches "$active" "$rate"; then
+            if [ "$active" = "$saved_iface" ] && global_state_ok "$active" "$rate"; then
                 :    # already correct: no tc churn, no flash writes
             else
-                apply_global "$rate" "$active"
+                before=$(scgkeg_root_qdisc_kind "$active" 2>/dev/null || true)
+                if apply_global "$rate" "$active" >/dev/null 2>&1; then
+                    after=$(scgkeg_root_qdisc_kind "$active" 2>/dev/null || true)
+                    [ "$before" = "$after" ] || \
+                        scgkeg_log "qos repaired: iface=$active root ${before:-none} -> $after rate=${rate}kps"
+                else
+                    scgkeg_log "WARNING: qos repair failed on $active: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
+                fi
             fi
         fi
+    fi
+
+    # Per-device policies are checked every cycle, not only after a fresh
+    # global apply: a driver reset or another tool can drop one class while the
+    # global class survives, and the old reconcile called that success.
+    if [ -f "$DEVICE_FILE" ] && \
+        [ "$(scgkeg_root_qdisc_kind "$active" 2>/dev/null || true)" = "htb" ] && \
+        is_owned_root "$active"; then
+        while IFS='|' read -r dip dkbps dclass dif dts; do
+            [ -n "$dip" ] || continue
+            [ -n "$dclass" ] || continue
+            [ "$dif" = "$active" ] || continue
+            device_state_ok "$active" "$dip" "$dclass" "$dkbps" && continue
+            scgkeg_tc class replace dev "$active" parent "1:$SCGKEG_TOTAL_CLASS" classid "$dclass" \
+                htb rate "${dkbps}kbit" ceil "${dkbps}kbit" 2>/dev/null || continue
+            scgkeg_tc filter replace dev "$active" parent "$SCGKEG_ROOT_HANDLE" protocol ip \
+                prio "${dclass#1:}" u32 match ip dst "$dip"/32 flowid "$dclass" 2>/dev/null || true
+            if device_state_ok "$active" "$dip" "$dclass" "$dkbps"; then
+                scgkeg_log "device policy restored: ip=$dip class=$dclass rate=${dkbps}kps iface=$active"
+            fi
+        done < "$DEVICE_FILE"
     fi
 
     # Upload (ingress) policy: independent of the download limit, because a
@@ -700,7 +780,7 @@ reconcile() {
     up_iface=$(scgkeg_get_config "$POLICY_UP_FILE" IFACE 2>/dev/null || true)
     if [ -n "$up_rate" ] && [ "$up_iface" = "$active" ]; then
         if ! ingress_global_matches "$active" "$up_rate"; then
-            apply_global_up "$up_rate" "$active"
+            apply_global_up "$up_rate" "$active" >/dev/null 2>&1 || true
         fi
     fi
     return 0
@@ -716,6 +796,14 @@ status() {
     if [ -n "$active" ] && scgkeg_iface_exists "$active" && scgkeg_tc_ready; then
         printf 'Root qdisc: %s\n' "$(scgkeg_root_qdisc_kind "$active" 2>/dev/null || printf unknown)"
         if is_owned_root "$active"; then printf 'Owned: yes\n'; else printf 'Owned: no\n'; fi
+        printf 'Owner record: %s/%s\n' \
+            "$(scgkeg_get_config "$OWNER_FILE" iface 2>/dev/null || printf '<none>')" \
+            "$(scgkeg_get_config "$OWNER_FILE" kind 2>/dev/null || printf '<none>')"
+        if ! global_state_ok "$active" "$(scgkeg_get_config "$POLICY_FILE" LIMIT_KPS 2>/dev/null || printf 0)"; then
+            printf 'Live state: differs from the saved policy (the next cycle repairs it)\n'
+        else
+            printf 'Live state: matches the saved policy\n'
+        fi
         printf 'Verified state:\n'
         scgkeg_tc qdisc show dev "$active" 2>/dev/null | "$SCGKEG_SED" -n '1,6p'
         scgkeg_tc class show dev "$active" 2>/dev/null | "$SCGKEG_SED" -n '1,20p'
@@ -745,9 +833,37 @@ status() {
         upload_count=0
     fi
     printf 'Device upload policies: %s\n' "${upload_count:-0}"
+    # Roots on other interfaces that are neither kernel defaults nor ours are
+    # listed and never touched: the phone may carry another tool's shaping.
+    foreign=$(
+        "$SCGKEG_IP" -o link show 2>/dev/null | "$SCGKEG_AWK" -F': ' '
+            { name = $2; sub(/@.*/, "", name); if (name != "" && name != "lo") print name }' |
+        while read -r other; do
+            [ -n "$other" ] || continue
+            [ "$other" = "$active" ] && continue
+            other_kind=$(scgkeg_root_qdisc_kind "$other" 2>/dev/null || true)
+            [ -n "$other_kind" ] || continue
+            scgkeg_is_default_qdisc "$other_kind" && continue
+            printf '%s(%s) ' "$other" "$other_kind"
+        done
+    )
+    if [ -n "$foreign" ]; then printf 'Foreign roots (not touched): %s\n' "$foreign"; fi
     if [ -f "$ERROR_FILE" ]; then printf 'Last error: '; "$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null; fi
     return 0
 }
+
+# Every command that changes tc state or the state files takes the shared
+# lock first: the supervisor, the WebUI bridge and a hand-run command can
+# otherwise read-modify-write the same files at once.
+case "${1:-status}" in
+    apply-global|clear-global|apply-device|remove-device|apply-global-up|clear-global-up|apply-device-up|remove-device-up|cleanup|reconcile)
+        if ! scgkeg_lock_take; then
+            write_error "another SCGKEG operation is holding the state lock"
+            exit 1
+        fi
+        trap 'scgkeg_lock_release' EXIT INT TERM HUP
+        ;;
+esac
 
 case "${1:-status}" in
     capabilities) capabilities ;;

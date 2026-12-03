@@ -142,6 +142,7 @@ DIAG_TMP="$OUT_FILE.part"
     printf 'SCGKEG diagnostic bundle\n'
     printf 'Generated: %s\n' "$("$SCGKEG_DATE" '+%Y-%m-%d %H:%M:%S %z' 2>/dev/null)"
     printf 'Module version: %s (versionCode %s)\n' "$(diag_module_prop version)" "$(diag_module_prop versionCode)"
+    printf 'Run ID: %s\n' "$STAMP"
     printf 'Module root: %s\n' "$SCGKEG_ROOT"
     printf 'State dir: %s\n' "$SCGKEG_STATE_DIR"
     printf '\nThis file contains the IP and MAC addresses of hotspot clients,\n'
@@ -196,6 +197,9 @@ if [ -d "$SCGKEG_DATA_DIR" ]; then
 fi
 
 diag_section "Saved settings"
+# The path is printed with the contents: a previous bundle said "(no
+# settings.conf)" because it looked in data/ instead of config/.
+printf 'File: %s\n' "$SCGKEG_CONFIG_DIR/settings.conf" >> "$DIAG_TMP"
 if [ -f "$SCGKEG_CONFIG_DIR/settings.conf" ]; then
     "$SCGKEG_CAT" "$SCGKEG_CONFIG_DIR/settings.conf" >> "$DIAG_TMP" 2>/dev/null
 else
@@ -212,6 +216,10 @@ diag_try "ip route" "$SCGKEG_IP" route show
 diag_try "ip route get 1.1.1.1" "$SCGKEG_IP" route get 1.1.1.1
 diag_try "ip route table all" "$SCGKEG_IP" route show table all
 diag_try "hotspot status" "$SCGKEG_SH" "$SCGKEG_ROOT/scripts/hotspot.sh" status
+diag_try "hotspot evidence" "$SCGKEG_SH" "$SCGKEG_ROOT/scripts/hotspot.sh" explain
+if scgkeg_cmd_usable "$SCGKEG_IW"; then
+    diag_try "iw dev" "$SCGKEG_IW" dev
+fi
 
 # ---------------------------------------------------------------------------
 # 5. traffic control state, every interface
@@ -302,7 +310,7 @@ if ! "$SCGKEG_MV" -f "$DIAG_TMP" "$OUT_FILE" 2>/dev/null; then
 fi
 "$SCGKEG_CHMOD" 0644 "$OUT_FILE" 2>/dev/null || true
 
-scgkeg_log "diagnostic bundle exported to $OUT_FILE"
+scgkeg_log "diagnostic bundle exported (run $STAMP) to $OUT_FILE"
 
 printf 'SCGKEG diagnostic bundle written to:\n%s\n' "$OUT_FILE"
 printf 'Send that file for diagnosis. It contains hotspot client IP and MAC addresses.\n'

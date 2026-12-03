@@ -16,6 +16,7 @@ if [ $# -ge 2 ]; then shift 2; else shift $#; fi
 dev=""; handle=""; classid=""; parent=""; rate=""; burst=""; prio=""; dst=""; src=""; kind=""
 ingress=0
 case "$raw" in *' ingress'*) ingress=1 ;; esac
+case "$raw" in '-p '*|*' -p '*) pretty=1 ;; *) pretty=0 ;; esac
 case "$raw" in *'u32 0 0'*) all_match=1 ;; *) all_match=0 ;; esac
 
 while [ $# -gt 0 ]; do
@@ -52,6 +53,8 @@ case "$obj:$action" in
     qdisc:show)
         if [ -z "$dev" ]; then printf 'qdisc noqueue 0: root\n'; exit 0; fi
         if [ -f "$state/qdisc.$dev" ]; then cat "$state/qdisc.$dev"; else printf 'qdisc fq_codel 0: root refcnt 2 limit 10240p\n'; fi
+        # Some iproute2 builds print these between records on a 4.14 kernel.
+        [ -f "$state/noise" ] && printf '!!!Deficit -4, rta_len=48\n'
         [ -f "$state/ingress.$dev" ] && cat "$state/ingress.$dev"
         exit 0
         ;;
@@ -95,7 +98,15 @@ case "$obj:$action" in
         else
             : > "$tmp"
         fi
-        printf 'class htb %s root rate %s ceil %s\n' "$classid" "$(normalise_rate "$rate")" "$(normalise_rate "$rate")" >> "$tmp"
+        # Real tc marks the class under the root as "root" and prints the
+        # parent for every other class.
+        if [ "$classid" = "1:1" ] || [ -z "$parent" ]; then
+            where="root"
+        else
+            where="parent $parent"
+        fi
+        printf 'class htb %s %s rate %s ceil %s\n' "$classid" "$where" \
+            "$(normalise_rate "$rate")" "$(normalise_rate "$rate")" >> "$tmp"
         mv "$tmp" "$state/classes.$dev"
         exit 0
         ;;
@@ -134,7 +145,14 @@ case "$obj:$action" in
         else
             : > "$tmp"
         fi
-        printf 'filter parent %s protocol ip pref %s u32 match ip dst %s flowid 1:%s\n' "$parent" "$prio" "$dst" "$prio" >> "$tmp"
+        # Real tc prints a u32 match as hex unless pretty mode (-p) is on.
+        addr=${dst%%/*}
+        if [ "$pretty" = "1" ]; then
+            match="match ip dst $addr/32"
+        else
+            match="match $(printf '%02x%02x%02x%02x' $(printf '%s' "$addr" | tr '.' ' '))/ffffffff"
+        fi
+        printf 'filter parent %s protocol ip pref %s u32 %s flowid 1:%s\n' "$parent" "$prio" "$match" "$prio" >> "$tmp"
         mv "$tmp" "$state/filters.$dev"
         exit 0
         ;;

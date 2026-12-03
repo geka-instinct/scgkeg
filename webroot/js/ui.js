@@ -90,7 +90,11 @@ async function refreshDashboard() {
     stampUpdated();
   } catch (error) {
     const state = $("serviceState");
-    if (state) state.innerHTML = '<span class="dot bad"></span>Bridge error';
+    if (state) {
+      const dot = document.createElement("span");
+      dot.className = "dot bad";
+      state.replaceChildren(dot, document.createTextNode("Bridge error"));
+    }
     notice(error.message, "error");
   }
 }
@@ -150,15 +154,26 @@ function deviceRow(row) {
   return tr;
 }
 
+// Table placeholders are built as nodes with textContent: device names and
+// bridge messages are data, and data never becomes markup.
+function tableMessage(text) {
+  const tr = document.createElement("tr");
+  const td = document.createElement("td");
+  td.colSpan = 7;
+  td.textContent = text;
+  tr.appendChild(td);
+  return tr;
+}
+
 async function refreshDevices() {
   const body = $("deviceRows");
-  if (body) body.innerHTML = '<tr><td colspan="7">Loading…</td></tr>';
+  if (body) body.replaceChildren(tableMessage("Loading…"));
   try {
     const rows = await api.devices({ refresh: true });
     if (!body) return;
     body.replaceChildren();
     if (rows.length < 2) {
-      body.innerHTML = '<tr><td colspan="7">No devices seen yet. Connect a phone to the hotspot and refresh.</td></tr>';
+      body.replaceChildren(tableMessage("No devices seen yet. Connect a phone to the hotspot and refresh."));
       return;
     }
     rows.slice(1).forEach(row => body.appendChild(deviceRow(row)));

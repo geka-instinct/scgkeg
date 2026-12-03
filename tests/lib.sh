@@ -4,6 +4,7 @@
 
 TEST_SH=${TEST_SH:-/bin/sh}
 PROJECT_ROOT=$(cd "$(dirname "$0")/.." && pwd)
+export PROJECT_ROOT
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/scgkeg-test.XXXXXX")
 STATE="$TMP/state"
 BIN="$TMP/bin"
@@ -11,7 +12,7 @@ FIXTURE="$TMP/fixture"
 NET="$TMP/net"
 
 mkdir -p "$BIN" "$FIXTURE" "$STATE" "$NET"
-for mock in ip tc id getprop uname logcat dmesg ksud; do
+for mock in ip tc iw id getprop uname logcat dmesg ksud; do
     [ -f "$PROJECT_ROOT/tests/mocks/$mock" ] || continue
     cp "$PROJECT_ROOT/tests/mocks/$mock" "$BIN/"
     chmod 0755 "$BIN/$mock"
@@ -26,6 +27,7 @@ export SCGKEG_RUN_DIR="$STATE/run"
 export SCGKEG_LOG_DIR="$STATE/log"
 export SCGKEG_LOG_FILE="$STATE/log/test.log"
 export SCGKEG_IP="$BIN/ip"
+export SCGKEG_IW="$BIN/iw"
 export SCGKEG_TC="$BIN/tc"
 export SCGKEG_ID="$BIN/id"
 export SCGKEG_SYS_CLASS_NET="$NET"

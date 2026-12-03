@@ -69,7 +69,8 @@ refresh() {
     [ -f "$HOTSPOT" ] || { scgkeg_error "hotspot.sh is missing"; return 1; }
     # The supervisor reconciles just before it calls us; a second pass here is
     # harmless because reconcile is silent while nothing changes.
-    scgkeg_run "$HOTSPOT" reconcile >/dev/null 2>&1 || scgkeg_warn "hotspot discovery did not find an active interface"
+    scgkeg_run "$HOTSPOT" reconcile >/dev/null 2>&1 || \
+        { [ -f "$CLIENTS_FILE" ] || scgkeg_warn "hotspot discovery did not find an active interface"; }
     : > "$TMP_FILE" || return 1
     now=$(scgkeg_now)
 
@@ -87,9 +88,11 @@ refresh() {
     fi
 
     if [ -f "$DEVICES_FILE" ]; then
+        # shellcheck disable=SC2034 # fields are positional
         while IFS='|' read -r oid oip omac ostate oiface opolicy oquota olast; do
             [ -n "$oid" ] || continue
-            "$SCGKEG_GREP" -q "^${oid}|" "$TMP_FILE" 2>/dev/null && continue
+            # Fixed string: an identifier can contain regex characters.
+            "$SCGKEG_GREP" -qF "$oid|" "$TMP_FILE" 2>/dev/null && continue
             printf '%s|%s|%s|offline|%s|%s|%s|%s\n' \
                 "$oid" "$oip" "$omac" "$oiface" "$(policy_for "$oip")" "${oquota:--}" "$olast" >> "$TMP_FILE"
         done < "$DEVICES_FILE"
@@ -138,6 +141,7 @@ remove_policy() {
 
 clear_policies() {
     [ -f "$QOS_DEVICES" ] || return 0
+    # shellcheck disable=SC2034 # fields are positional
     while IFS='|' read -r dip dkbps dclass dif dts; do
         [ -n "$dip" ] || continue
         scgkeg_run "$QOS" remove-device "$dip" >/dev/null 2>&1 || true

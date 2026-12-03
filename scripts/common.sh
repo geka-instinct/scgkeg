@@ -44,6 +44,7 @@ KSU_BUSYBOX="${KSU_BUSYBOX:-/data/adb/ksu/bin/busybox}"
 # Root handle used by SCGKEG on the hotspot interface. Everything this module
 # installs lives under this handle, which is what makes ownership verifiable.
 SCGKEG_ROOT_HANDLE="${SCGKEG_ROOT_HANDLE:-1:}"
+SCGKEG_TOTAL_CLASS="${SCGKEG_TOTAL_CLASS:-1}"
 SCGKEG_GLOBAL_CLASS="${SCGKEG_GLOBAL_CLASS:-10}"
 SCGKEG_DEVICE_MINOR_BASE="${SCGKEG_DEVICE_MINOR_BASE:-100}"
 SCGKEG_DEVICE_MINOR_MAX="${SCGKEG_DEVICE_MINOR_MAX:-999}"
@@ -55,6 +56,10 @@ SCGKEG_INGRESS_HANDLE="${SCGKEG_INGRESS_HANDLE:-ffff:}"
 SCGKEG_INGRESS_PRIO_MIN="${SCGKEG_INGRESS_PRIO_MIN:-10}"
 SCGKEG_INGRESS_PRIO_MAX="${SCGKEG_INGRESS_PRIO_MAX:-99}"
 SCGKEG_INGRESS_GLOBAL_PRIO="${SCGKEG_INGRESS_GLOBAL_PRIO:-999}"
+
+# A single empty discovery cycle is normal right after boot: the access point
+# starts a few seconds later. The last good interface is kept this many cycles.
+SCGKEG_AP_GRACE_CYCLES="${SCGKEG_AP_GRACE_CYCLES:-3}"
 
 # Root qdiscs that belong to the kernel/Android by default. Replacing one of
 # these is normal and safe; replacing anything else is treated as foreign.
@@ -99,6 +104,12 @@ SCGKEG_TAIL="${SCGKEG_TAIL:-$(find_cmd tail /system/bin/tail)}"
 SCGKEG_WC="${SCGKEG_WC:-$(find_cmd wc /system/bin/wc)}"
 SCGKEG_CHMOD="${SCGKEG_CHMOD:-$(find_cmd chmod /system/bin/chmod)}"
 SCGKEG_CMP="${SCGKEG_CMP:-$(find_cmd cmp /system/bin/cmp)}"
+SCGKEG_KILL="${SCGKEG_KILL:-$(find_cmd kill /system/bin/kill)}"
+# kill is a shell builtin on some systems, so the path lookup can come back
+# with something that does not exist. Fall back to the builtin name.
+# shellcheck disable=SC2209 # kill is the fallback command name
+scgkeg_cmd_usable "$SCGKEG_KILL" || SCGKEG_KILL=kill
+SCGKEG_IW="${SCGKEG_IW:-$(find_cmd iw /system/bin/iw)}"
 
 scgkeg_init_state() {
     "$SCGKEG_MKDIR" -p "$SCGKEG_CONFIG_DIR" "$SCGKEG_DATA_DIR" \
@@ -282,11 +293,13 @@ scgkeg_tc_resolve() {
 
     [ -n "$SCGKEG_TC_CMD" ] || return 1
 
+    # shellcheck disable=SC2034 # read by qos_engine.sh
     case "$SCGKEG_TC_CMD" in
         *busybox*) SCGKEG_TC_KIND=busybox; SCGKEG_TC_HTB=0 ;;
         *) SCGKEG_TC_KIND=iproute2; SCGKEG_TC_HTB=1 ;;
     esac
     [ "${SCGKEG_TC_HTB_OVERRIDE:-}" = "1" ] && SCGKEG_TC_HTB=1
+    # shellcheck disable=SC2034 # read by qos_engine.sh
     [ "${SCGKEG_TC_HTB_OVERRIDE:-}" = "0" ] && SCGKEG_TC_HTB=0
     return 0
 }
@@ -336,5 +349,177 @@ scgkeg_burst_bytes() {
     [ "$burst" -gt 2000000 ] && burst=2000000
     printf '%s\n' "$burst"
 }
+
+# --- Verification helpers ------------------------------------------------
+# tc output carries lines that are not qdisc/class/filter records: some
+# iproute2 builds print "!!!Deficit ..." between records when the kernel dump
+# does not line up. Every parser drops them before reading fields.
+scgkeg_strip_noise() {
+    "$SCGKEG_GREP" -v '^!!!' 2>/dev/null || true
+}
+
+# 192.168.1.5 -> c0a80105. tc prints a u32 match as hex unless pretty mode is
+# on, so a correct filter has to be recognised in both forms.
+scgkeg_ipv4_hex() {
+    address="${1:-}"
+    case "$address" in
+        ''|*[!0-9.]*) return 1 ;;
+    esac
+    # shellcheck disable=SC2046 # intentional split of the dotted address
+    set -- $(printf '%s' "$address" | tr '.' ' ')
+    [ $# -eq 4 ] || return 1
+    for octet in "$@"; do
+        scgkeg_valid_uint "$octet" || return 1
+        [ "$octet" -le 255 ] 2>/dev/null || return 1
+    done
+    printf '%02x%02x%02x%02x\n' "$1" "$2" "$3" "$4"
+}
+
+# "256Kbit" / "1Mbit" / "512Kibit" / "300Kbps" / "256" -> kbit/s. tc picks the
+# unit it prints, so verification compares numbers and never the text.
+scgkeg_rate_text_kbit() {
+    text=$(printf '%s' "${1:-}" | tr 'A-Z' 'a-z')
+    [ -n "$text" ] || return 1
+    unit=""
+    case "$text" in
+        *gbit*|*gbps*) unit=g ;;
+        *mbit*|*mbps*) unit=m ;;
+        *kbit*|*kbps*|*kibit*) unit=k ;;
+    esac
+    number=$(printf '%s' "$text" | "$SCGKEG_SED" 's/[^0-9.].*$//')
+    case "$number" in
+        ''|.|*[!0-9.]*|*.*.*) return 1 ;;
+    esac
+    multiplier=1
+    case "$unit" in
+        g) multiplier=1000000 ;;
+        m) multiplier=1000 ;;
+    esac
+    kbps=$("$SCGKEG_AWK" -v n="$number" -v m="$multiplier" \
+        'BEGIN { printf "%d", (n * m) + 0.5 }' 2>/dev/null)
+    scgkeg_valid_uint "$kbps" || return 1
+    printf '%s\n' "$kbps"
+}
+
+scgkeg_rate_text_matches() {
+    parsed=$(scgkeg_rate_text_kbit "${1:-}" 2>/dev/null) || return 1
+    want="${2:-}"
+    scgkeg_valid_uint "$want" || return 1
+    diff=$((parsed - want))
+    [ "$diff" -lt 0 ] && diff=$((-diff))
+    [ "$diff" -le 1 ] 2>/dev/null
+}
+
+# r2q sets the HTB quantum (rate / r2q bytes). Aiming the quantum at one MTU
+# keeps the kernel from logging "quantum of class ... is big".
+scgkeg_r2q_for() {
+    kbps="${1:-0}"
+    scgkeg_valid_uint "$kbps" || { printf '10\n'; return 0; }
+    r2q=$(( (kbps * 1000 / 8) / 1500 ))
+    [ "$r2q" -lt 1 ] && r2q=1
+    [ "$r2q" -gt 1000 ] && r2q=1000
+    printf '%s\n' "$r2q"
+}
+
+# One class record from tc, noise removed.
+scgkeg_class_line() {
+    class_iface="${1:-}"
+    class_id="${2:-}"
+    scgkeg_valid_iface "$class_iface" || return 1
+    scgkeg_tc class show dev "$class_iface" 2>/dev/null | scgkeg_strip_noise | \
+        "$SCGKEG_AWK" -v id="$class_id" '$1 == "class" && $3 == id { print; exit }'
+}
+
+# The rate field of a tc record, in kbit/s.
+scgkeg_rate_field_kbit() {
+    printf '%s\n' "${1:-}" | "$SCGKEG_AWK" '{
+        for (i = 1; i < NF; i++) if ($i == "rate") { print $(i + 1); exit }
+    }'
+}
+
+scgkeg_class_rate_ok() {
+    class_iface="$1"
+    class_id="$2"
+    class_kbps="$3"
+    line=$(scgkeg_class_line "$class_iface" "$class_id" 2>/dev/null) || return 1
+    [ -n "$line" ] || return 1
+    scgkeg_rate_text_matches "$(scgkeg_rate_field_kbit "$line")" "$class_kbps"
+}
+
+scgkeg_qdisc_rate_ok() {
+    qdisc_iface="$1"
+    qdisc_kbps="$2"
+    line=$(scgkeg_tc qdisc show dev "$qdisc_iface" 2>/dev/null | scgkeg_strip_noise | \
+        "$SCGKEG_SED" -n '1p')
+    [ -n "$line" ] || return 1
+    scgkeg_rate_text_matches "$(scgkeg_rate_field_kbit "$line")" "$qdisc_kbps"
+}
+
+# A filter for ADDRESS exists under PARENT, in hex or dotted form. With a
+# CLASSID the matching filter must also point at that class.
+scgkeg_filter_has_ip() {
+    filter_iface="$1"
+    filter_parent="$2"
+    filter_address="$3"
+    filter_class="${4:-}"
+    scgkeg_valid_iface "$filter_iface" || return 1
+    listing=$(scgkeg_tc filter show dev "$filter_iface" parent "$filter_parent" 2>/dev/null | scgkeg_strip_noise)
+    [ -n "$listing" ] || return 1
+    found=0
+    if printf '%s\n' "$listing" | "$SCGKEG_GREP" -qF "$filter_address/32"; then
+        found=1
+    else
+        hex=$(scgkeg_ipv4_hex "$filter_address" 2>/dev/null) || return 1
+        printf '%s\n' "$listing" | "$SCGKEG_GREP" -qi "match $hex/ffffffff" && found=1
+    fi
+    [ "$found" = "1" ] || return 1
+    if [ -n "$filter_class" ]; then
+        printf '%s\n' "$listing" | "$SCGKEG_GREP" -qi "flowid $filter_class" || return 1
+    fi
+    return 0
+}
+
+# --- Single-writer lock --------------------------------------------------
+# The supervisor, the WebUI bridge and a hand-run command all read-modify-write
+# the same state files. One directory lock with stale-owner recovery stops two
+# writers from interleaving. A child process that inherits SCGKEG_LOCK_HELD=1
+# is already covered by its parent's lock.
+scgkeg_lock_take() {
+    lock_timeout="${1:-${SCGKEG_LOCK_TIMEOUT:-20}}"
+    [ "${SCGKEG_LOCK_HELD:-}" = "1" ] && return 0
+    "$SCGKEG_MKDIR" -p "$SCGKEG_RUN_DIR" 2>/dev/null || true
+    lock_waited=0
+    while ! "$SCGKEG_MKDIR" "$SCGKEG_LOCK_DIR" 2>/dev/null; do
+        lock_holder=$("$SCGKEG_CAT" "$SCGKEG_LOCK_DIR/pid" 2>/dev/null | "$SCGKEG_SED" -n '1p')
+        if [ -n "$lock_holder" ] && scgkeg_valid_uint "$lock_holder" && \
+            ! "$SCGKEG_KILL" -0 "$lock_holder" 2>/dev/null; then
+            "$SCGKEG_RM" -rf "$SCGKEG_LOCK_DIR" 2>/dev/null || true
+            scgkeg_log "removed stale state lock held by pid $lock_holder"
+            continue
+        fi
+        if [ "$lock_waited" -ge "$lock_timeout" ]; then
+            scgkeg_log "state lock timeout after ${lock_timeout}s"
+            return 1
+        fi
+        "$SCGKEG_SLEEP" 1
+        lock_waited=$((lock_waited + 1))
+    done
+    printf '%s\n' "$$" > "$SCGKEG_LOCK_DIR/pid" 2>/dev/null || true
+    SCGKEG_LOCK_HELD=1
+    export SCGKEG_LOCK_HELD
+    return 0
+}
+
+scgkeg_lock_release() {
+    [ "${SCGKEG_LOCK_HELD:-}" = "1" ] || return 0
+    lock_holder=$("$SCGKEG_CAT" "$SCGKEG_LOCK_DIR/pid" 2>/dev/null | "$SCGKEG_SED" -n '1p')
+    if [ "$lock_holder" = "$$" ]; then
+        "$SCGKEG_RM" -rf "$SCGKEG_LOCK_DIR" 2>/dev/null || true
+    fi
+    SCGKEG_LOCK_HELD=0
+    export SCGKEG_LOCK_HELD
+    return 0
+}
+
 
 return 0 2>/dev/null || exit 0

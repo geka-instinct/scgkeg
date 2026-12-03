@@ -20,7 +20,11 @@ jobs:
       - name: ShellCheck
         run: |
           sudo apt-get update -qq && sudo apt-get install -y shellcheck
-          shellcheck -s sh -e SC2086,SC1090,SC3043 post-fs-data.sh service.sh uninstall.sh action.sh scripts/*.sh build.sh || true
+          # No `|| true`: a lint failure is a build failure. The exclusions are
+          # deliberate and each one is explained here: SC2086 (word splitting is
+          # intentional when building command strings), SC1090 (scripts source
+          # paths computed at runtime), SC3043 (local is not in POSIX sh).
+          shellcheck -S warning -s sh -e SC2086,SC1090,SC3043 post-fs-data.sh service.sh uninstall.sh action.sh scripts/*.sh build.sh tests/*.sh
       - name: Tests
         run: |
           for t in tests/test_*.sh; do TEST_SH=/bin/sh sh "$t"; done

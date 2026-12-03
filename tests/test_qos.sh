@@ -41,13 +41,13 @@ classes=$(cat "$TC_STATE/classes.wlan1")
 assert_contains "$classes" "1:100" "first device class"
 assert_contains "$classes" "1:101" "second device class is distinct"
 filters=$(cat "$TC_STATE/filters.wlan1")
-assert_contains "$filters" "192.168.43.5/32" "filter for first device"
-assert_contains "$filters" "192.168.43.6/32" "filter for second device"
+assert_contains "$filters" "c0a82b05/ffffffff" "filter for first device (hex, as tc prints it)"
+assert_contains "$filters" "c0a82b06/ffffffff" "filter for second device (hex)"
 assert_eq "$(wc -l < "$STATE/data/qos.devices" | tr -d ' ')" "2" "both device records saved"
 
 run_script qos_engine.sh remove-device 192.168.43.5 >/dev/null 2>&1 && pass "remove-device returns success" || fail "remove-device reported failure on success"
 assert_eq "$(wc -l < "$STATE/data/qos.devices" | tr -d ' ')" "1" "record removed"
-assert_not_contains "$(cat "$TC_STATE/filters.wlan1")" "192.168.43.5/32" "filter removed"
+assert_not_contains "$(cat "$TC_STATE/filters.wlan1")" "c0a82b05/ffffffff" "filter removed"
 
 run_script qos_engine.sh clear-global >/dev/null 2>&1
 rm -f "$TC_STATE/qdisc.wlan1" "$STATE/data/qos.devices"
@@ -146,5 +146,58 @@ rm -f "$TC_STATE/qdisc.wlan1"
 caps=$(PATH="$BIN:$PATH" SCGKEG_IP=ip "$TEST_SH" "$PROJECT_ROOT/scripts/qos_engine.sh" capabilities 2>&1)
 assert_contains "$caps" "ip_available=1" "a bare command name counts as available"
 assert_contains "$caps" "ip_command=ip" "capabilities reports which ip it uses"
+
+
+# --- the total class is a real ceiling --------------------------------
+rm -f "$STATE/data/qos.owner" "$TC_STATE/classes.wlan1" "$TC_STATE/qdisc.wlan1"
+run_script qos_engine.sh apply-global 256 wlan1 >/dev/null 2>&1
+classes=$(cat "$TC_STATE/classes.wlan1")
+assert_contains "$classes" "class htb 1:1 root rate 256Kbit" "total class 1:1 carries the global rate"
+assert_contains "$classes" "class htb 1:10 parent 1:1 rate 256Kbit" "default class hangs off the total class"
+
+run_script qos_engine.sh apply-device 192.168.43.5 200 wlan1 >/dev/null 2>&1
+assert_contains "$(cat "$TC_STATE/classes.wlan1")" "class htb 1:100 parent 1:1 rate 200Kbit" "device class is a child of the total class"
+
+# --- rate text is compared as a number, whatever unit tc prints -------
+rates=$(SCGKEG_STATE_DIR="$STATE" "$TEST_SH" -c '. "$PROJECT_ROOT/scripts/common.sh" >/dev/null 2>&1;
+    for t in 256Kbit 256kbit 1Mbit 512Kbps 256Kibit 300; do
+        printf "%s=%s " "$t" "$(scgkeg_rate_text_kbit "$t" 2>/dev/null || echo bad)"
+    done
+    scgkeg_rate_text_matches 1Mbit 1000 && printf "match-mbit=ok "
+    scgkeg_rate_text_matches 256Kbit 512 || printf "reject-wrong=ok "')
+assert_contains "$rates" "256Kbit=256" "Kbit parses to kbit"
+assert_contains "$rates" "1Mbit=1000" "Mbit is decimal, like tc"
+assert_contains "$rates" "512Kbps=512" "Kbps parses to kbit"
+assert_contains "$rates" "256Kibit=256" "Kibit parses to kbit"
+assert_contains "$rates" "300=300" "a plain number is kbit"
+assert_contains "$rates" "match-mbit=ok" "1Mbit matches 1000 kbit"
+assert_contains "$rates" "reject-wrong=ok" "a different rate does not match"
+
+# --- "!!!Deficit" lines do not break parsing --------------------------
+: > "$TC_STATE/noise"
+out=$(run_script qos_engine.sh status 2>&1)
+assert_contains "$out" "Root qdisc: htb" "root kind is read past the Deficit noise"
+assert_contains "$out" "Live state: matches the saved policy" "noise does not fake a drift"
+out=$(run_script qos_engine.sh reconcile 2>&1)
+assert_contains "$(cat "$TC_STATE/qdisc.wlan1")" "htb" "reconcile leaves a correct root alone"
+rm -f "$TC_STATE/noise"
+
+# --- reconcile restores a device policy that disappeared --------------
+run_script qos_engine.sh apply-device 192.168.43.9 128 wlan1 >/dev/null 2>&1
+grep -v "flowid 1:1[0-9][0-9]$" "$TC_STATE/filters.wlan1" > "$TC_STATE/f.new" 2>/dev/null; mv "$TC_STATE/f.new" "$TC_STATE/filters.wlan1"
+rm -f "$SCGKEG_LOG_FILE"
+run_script qos_engine.sh reconcile >/dev/null 2>&1
+assert_contains "$(cat "$TC_STATE/filters.wlan1")" "c0a82b09/ffffffff" "lost device filter is restored"
+assert_contains "$(cat "$SCGKEG_LOG_FILE")" "device policy restored" "the repair is logged"
+
+# --- one writer at a time --------------------------------------------
+mkdir -p "$STATE/run/state.lock"; printf '%s\n' "$$" > "$STATE/run/state.lock/pid"
+out=$(SCGKEG_LOCK_TIMEOUT=2; export SCGKEG_LOCK_TIMEOUT; run_script qos_engine.sh apply-global 512 wlan1 2>&1) && fail "a live lock did not block the apply" || pass "a live lock blocks a second writer"
+assert_contains "$out" "state lock" "the refusal names the lock"
+rm -rf "$STATE/run/state.lock"
+mkdir -p "$STATE/run/state.lock"; printf '999999\n' > "$STATE/run/state.lock/pid"
+run_script qos_engine.sh apply-global 512 wlan1 >/dev/null 2>&1 && pass "a stale lock is recovered" || fail "a stale lock blocked the apply"
+assert_contains "$(cat "$SCGKEG_LOG_FILE")" "removed stale state lock" "stale recovery is logged"
+[ -d "$STATE/run/state.lock" ] && fail "the lock was left behind" || pass "the lock is released after the command"
 
 finish

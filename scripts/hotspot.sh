@@ -38,6 +38,7 @@ scgkeg_init_state || exit 1
 
 ACTIVE_IFACE_FILE="$SCGKEG_RUN_DIR/active_iface"
 LAST_SNAPSHOT_FILE="$SCGKEG_RUN_DIR/active_snapshot"
+MISS_FILE="$SCGKEG_RUN_DIR/hotspot_miss"
 CLIENTS_FILE="$SCGKEG_DATA_DIR/clients.snapshot"
 DISCOVERY_TMP="$SCGKEG_RUN_DIR/clients.$$"
 
@@ -83,6 +84,37 @@ private_ipv4_ifaces() {
         }'
 }
 
+# The next hop of the upstream link. Used to keep the router out of the client
+# list and out of the access-point evidence.
+upstream_gateway() {
+    gw=$("$SCGKEG_IP" route show table all 2>/dev/null | "$SCGKEG_AWK" '
+        $1 == "default" { for (i = 1; i < NF; i++) if ($i == "via") { print $(i + 1); exit } }')
+    [ -n "$gw" ] || gw=$("$SCGKEG_IP" route get 1.1.1.1 2>/dev/null | "$SCGKEG_AWK" '
+        { for (i = 1; i < NF; i++) if ($i == "via") { print $(i + 1); exit } }')
+    [ -n "$gw" ] && { printf '%s\n' "$gw"; return 0; }
+    return 1
+}
+
+# CIDR networks of one interface, e.g. "192.168.43.1/24".
+iface_networks() {
+    "$SCGKEG_IP" -o -4 addr show dev "${1:-}" 2>/dev/null | "$SCGKEG_AWK" '
+        { for (i = 1; i < NF; i++) if ($i == "inet") print $(i + 1) }'
+}
+
+# The interface's own addresses, without the prefix length.
+iface_addresses() {
+    iface_networks "${1:-}" | "$SCGKEG_SED" 's#/.*##'
+}
+
+# Cellular links are never a hotspot. Shaping one would throttle the phone's
+# own mobile uplink, and some of them carry another tool's htb already.
+is_cellular_iface() {
+    case "${1:-}" in
+        rmnet*|ccmni*|pdp*|wwan*|v4-rmnet*|clat*|dummy*) return 0 ;;
+    esac
+    return 1
+}
+
 is_ap_like() {
     case "${1:-}" in
         wlan*|ap*|softap*|swlan*|tether*|rndis*|br*) return 0 ;;
@@ -94,9 +126,56 @@ is_ap_like() {
 #   1. private-IPv4 interfaces that are not the default route, AP-like first
 #   2. known OEM hotspot names that exist and are not the default route
 #   3. any link name that looks AP-like and is not the default route
+# Associated stations on the interface, minus the upstream gateway (the router
+# is also a neighbour of the station link, and counting it would favour the
+# wrong interface).
+ap_neighbour_count() {
+    count_iface="$1"
+    count_gw=$(upstream_gateway 2>/dev/null || true)
+    "$SCGKEG_IP" neigh show dev "$count_iface" 2>/dev/null | "$SCGKEG_AWK" -v gw="$count_gw" '
+        /lladdr/ {
+            addr = $1
+            if (gw != "" && addr == gw) next
+            if ($NF == "FAILED" || $NF == "INCOMPLETE") next
+            n++
+        }
+        END { print n + 0 }'
+}
+
+# Evidence that this interface is the access point. The kernel knows the link
+# mode; hostapd leaves a control socket; stations show up as neighbours. Names
+# and address order are only a weak tiebreaker, because the station link is
+# also a wlan* interface and often comes first.
+ap_score() {
+    score_iface="$1"
+    score=0
+    if scgkeg_cmd_usable "$SCGKEG_IW" && \
+        "$SCGKEG_IW" dev "$score_iface" info 2>/dev/null | "$SCGKEG_GREP" -q 'type AP'; then
+        score=$((score + 100))
+    fi
+    for sock_dir in /data/vendor/wifi/hostapd/ctrl /data/vendor/wifi/hostapd /data/misc/wifi/hostapd; do
+        if [ -S "$sock_dir/$score_iface" ]; then
+            score=$((score + 80))
+            break
+        fi
+    done
+    score=$((score + $(ap_neighbour_count "$score_iface") * 10))
+    is_ap_like "$score_iface" && score=$((score + 5))
+    [ -d "/sys/class/net/$score_iface/wireless" ] && score=$((score + 5))
+    printf '%s\n' "$score"
+}
+
+# Link names that could be an access point, for interfaces without a private
+# IPv4 address yet.
+ap_like_links() {
+    "$SCGKEG_IP" -o link show 2>/dev/null | "$SCGKEG_AWK" -F': ' '
+        { name = $2; sub(/@.*/, "", name); if (name ~ /^(wlan|ap|softap|swlan|tether|rndis|br)/) print name }'
+}
+
+# Selection: the upstream and any cellular link are excluded first, then every
+# remaining candidate is scored on evidence. An explicit iface= in
+# settings.conf still wins, but nothing requires it.
 select_iface() {
-    # An explicit choice in settings.conf wins over detection: on devices with
-    # several Wi-Fi interfaces no heuristic is always right.
     pinned=$(scgkeg_get_config "$SCGKEG_CONFIG_DIR/settings.conf" iface 2>/dev/null || true)
     if [ -n "$pinned" ] && scgkeg_valid_iface "$pinned" && scgkeg_iface_exists "$pinned"; then
         printf '%s\n' "$pinned"
@@ -105,67 +184,111 @@ select_iface() {
 
     upstream=$(default_route_iface 2>/dev/null || true)
 
-    candidates=$(private_ipv4_ifaces 2>/dev/null || true)
-    for pass in ap any; do
-        for iface in $candidates; do
-            [ -n "$iface" ] || continue
-            [ "$iface" = "$upstream" ] && continue
-            scgkeg_valid_iface "$iface" || continue
-            if [ "$pass" = "ap" ]; then
-                is_ap_like "$iface" || continue
-            fi
-            if scgkeg_iface_exists "$iface"; then
-                printf '%s\n' "$iface"
-                return 0
-            fi
-        done
+    candidates=""
+    for iface in $(private_ipv4_ifaces 2>/dev/null || true) $(ap_like_links 2>/dev/null || true); do
+        [ -n "$iface" ] || continue
+        case " $candidates " in *" $iface "*) continue ;; esac
+        candidates="$candidates $iface"
     done
 
+    best=""
+    best_score=-1
+    for iface in $candidates; do
+        [ "$iface" = "$upstream" ] && continue
+        is_cellular_iface "$iface" && continue
+        scgkeg_iface_exists "$iface" || continue
+        score=$(ap_score "$iface" 2>/dev/null || printf 0)
+        scgkeg_valid_uint "$score" || score=0
+        if [ "$score" -gt "$best_score" ]; then
+            best="$iface"
+            best_score="$score"
+        fi
+    done
+    if [ -n "$best" ]; then
+        printf '%s\n' "$best"
+        return 0
+    fi
+
+    # Nothing scored at all: fall back to the well-known hotspot names, still
+    # excluding the upstream and cellular links.
     for iface in wlan1 ap0 softap0 softap swlan0 tether0 br0 wlan2; do
         [ "$iface" = "$upstream" ] && continue
+        is_cellular_iface "$iface" && continue
         if scgkeg_iface_exists "$iface"; then
             printf '%s\n' "$iface"
             return 0
         fi
     done
-
-    iface=$("$SCGKEG_IP" -o link show 2>/dev/null | "$SCGKEG_AWK" -F': ' '
-        {
-            name = $2
-            sub(/@.*/, "", name)
-            if (name ~ /^(wlan|ap|softap|swlan|tether)/) { print name; exit }
-        }')
-    if [ -n "$iface" ] && [ "$iface" != "$upstream" ] && scgkeg_iface_exists "$iface"; then
-        printf '%s\n' "$iface"
-        return 0
-    fi
     return 1
+}
+
+# Every candidate with its score, for the diagnostic bundle.
+explain() {
+    upstream=$(default_route_iface 2>/dev/null || printf '<none>')
+    printf 'Upstream: %s\n' "$upstream"
+    printf 'Gateway: %s\n' "$(upstream_gateway 2>/dev/null || printf '<none>')"
+    for iface in $(private_ipv4_ifaces 2>/dev/null || true) $(ap_like_links 2>/dev/null || true); do
+        [ -n "$iface" ] || continue
+        if [ "$iface" = "$upstream" ]; then
+            printf '%s: excluded (upstream)\n' "$iface"
+            continue
+        fi
+        if is_cellular_iface "$iface"; then
+            printf '%s: excluded (cellular)\n' "$iface"
+            continue
+        fi
+        printf '%s: score=%s neighbours=%s\n' "$iface" \
+            "$(ap_score "$iface" 2>/dev/null || printf 0)" "$(ap_neighbour_count "$iface" 2>/dev/null || printf 0)"
+    done
+    printf 'Selected: %s\n' "$(select_iface 2>/dev/null || printf '<none>')"
 }
 
 # One record per neighbour: ip|mac|state|iface|family
 # Entries without a usable lladdr (FAILED / INCOMPLETE) are not clients and are
 # dropped instead of being shown as devices.
+# Clients are neighbours of the access point that sit in its own network. The
+# upstream gateway and the interface's own addresses are excluded: on a phone
+# that is both a station and an access point, the router shows up as a
+# neighbour of the station link and used to be listed as a client.
 collect_clients() {
     iface="$1"
     output="$2"
     : > "$output" || return 1
+    gateway=$(upstream_gateway 2>/dev/null || true)
+    own=$(iface_addresses "$iface" 2>/dev/null | tr '\n' ' ')
 
-    "$SCGKEG_IP" neigh show dev "$iface" 2>/dev/null | "$SCGKEG_AWK" -v ifc="$iface" '
-        {
+    # A client is a private address seen on the access point. The upstream
+    # gateway is excluded by address, and the interface's own addresses are
+    # excluded too: on a phone that is both a station and an access point the
+    # router shows up as a neighbour and used to be listed as a client.
+    "$SCGKEG_IP" neigh show dev "$iface" 2>/dev/null | "$SCGKEG_AWK" \
+        -v ifc="$iface" -v own="$own" -v gw="$gateway" '
+        function is_private(a,   o) {
+            split(a, o, "[.]")
+            if (o[1] == "10") return 1
+            if (o[1] == "172" && o[2] + 0 >= 16 && o[2] + 0 <= 31) return 1
+            if (o[1] == "192" && o[2] == "168") return 1
+            if (o[1] == "169" && o[2] == "254") return 1
+            return 0
+        }
+        /lladdr/ {
             addr = $1
             mac = "-"
             state = $NF
-            family = (addr ~ /:/) ? "ipv6" : "ipv4"
             for (i = 2; i < NF; i++) if ($i == "lladdr") mac = $(i + 1)
             if (mac == "-" || mac == "00:00:00:00:00:00") next
             if (state == "FAILED" || state == "INCOMPLETE") next
-            print addr "|" mac "|" state "|" ifc "|" family
+            if (gw != "" && addr == gw) next
+            m = split(own, ownlist, " ")
+            for (i = 1; i <= m; i++) if (addr == ownlist[i]) next
+            if (addr !~ /:/ && !is_private(addr)) next
+            print addr "|" mac "|" state "|" ifc "|" ((addr ~ /:/) ? "ipv6" : "ipv4")
         }' >> "$output" 2>/dev/null || true
 
     # IPv4-only ARP fallback for devices whose neighbour table is empty.
     if [ ! -s "$output" ] && [ -r /proc/net/arp ]; then
-        "$SCGKEG_AWK" -v ifc="$iface" '
-            NR > 1 && $6 == ifc && $4 != "00:00:00:00:00:00" && $4 != "-" {
+        "$SCGKEG_AWK" -v ifc="$iface" -v gw="$gateway" '
+            NR > 1 && $6 == ifc && $4 != "00:00:00:00:00:00" && $4 != "-" && $1 != gw {
                 print $1 "|" $4 "|ARP|" ifc "|ipv4"
             }' /proc/net/arp >> "$output" 2>/dev/null || true
     fi
@@ -178,11 +301,26 @@ collect_clients() {
 }
 
 reconcile() {
-    iface=$(select_iface 2>/dev/null) || {
-        rm -f "$ACTIVE_IFACE_FILE" "$CLIENTS_FILE" 2>/dev/null || true
-        scgkeg_warn "no hotspot interface detected"
-        return 1
-    }
+    if iface=$(select_iface 2>/dev/null); then
+        printf '0\n' > "$MISS_FILE" 2>/dev/null || true
+    else
+        misses=$(scgkeg_trim "$("$SCGKEG_CAT" "$MISS_FILE" 2>/dev/null || printf 0)")
+        scgkeg_valid_uint "$misses" || misses=0
+        misses=$((misses + 1))
+        printf '%s\n' "$misses" > "$MISS_FILE" 2>/dev/null || true
+        # One empty read is normal right after boot. Keep the last choice and
+        # the applied policy for a few cycles instead of clearing everything on
+        # the first miss.
+        if [ "$misses" -le "$SCGKEG_AP_GRACE_CYCLES" ]; then
+            [ "$misses" -eq 1 ] && \
+                scgkeg_log "no access point this cycle; keeping the last choice for up to $SCGKEG_AP_GRACE_CYCLES cycles"
+            return 1
+        else
+            "$SCGKEG_RM" -f "$ACTIVE_IFACE_FILE" "$CLIENTS_FILE" 2>/dev/null || true
+            scgkeg_warn "no hotspot interface detected"
+            return 1
+        fi
+    fi
 
     if ! scgkeg_valid_iface "$iface"; then
         scgkeg_error "interface validation failed"
@@ -195,7 +333,7 @@ reconcile() {
     "$SCGKEG_CHMOD" 0600 "$ACTIVE_IFACE_FILE" 2>/dev/null || true
 
     collect_clients "$iface" "$DISCOVERY_TMP" || {
-        rm -f "$DISCOVERY_TMP" 2>/dev/null || true
+        "$SCGKEG_RM" -f "$DISCOVERY_TMP" 2>/dev/null || true
         return 1
     }
     "$SCGKEG_MV" -f "$DISCOVERY_TMP" "$CLIENTS_FILE" 2>/dev/null || return 1
@@ -220,6 +358,13 @@ show_status() {
     iface=$(select_iface 2>/dev/null || true)
     printf 'Interface: %s\n' "${iface:-<none>}"
     printf 'Upstream (default route): %s\n' "$(default_route_iface 2>/dev/null || printf '<none>')"
+    printf 'Upstream gateway: %s\n' "$(upstream_gateway 2>/dev/null || printf '<none>')"
+    printf 'Candidates: %s\n' "$(
+        for cand in $(private_ipv4_ifaces 2>/dev/null || true); do
+            is_cellular_iface "$cand" && continue
+            printf '%s=%s ' "$cand" "$(ap_score "$cand" 2>/dev/null || printf 0)"
+        done
+    )"
     if [ -n "$iface" ]; then
         printf 'Link: %s\n' "$("$SCGKEG_IP" -o link show dev "$iface" 2>/dev/null | "$SCGKEG_SED" -n '1p')"
         collect_clients "$iface" "$DISCOVERY_TMP" 2>/dev/null || true
@@ -230,6 +375,9 @@ show_status() {
 }
 
 case "${1:-reconcile}" in
+    explain)
+        explain
+        ;;
     detect)
         select_iface || exit 1
         ;;
@@ -246,7 +394,7 @@ case "${1:-reconcile}" in
         show_status
         ;;
     *)
-        printf 'Usage: %s {detect|list|reconcile|status}\n' "$0" >&2
+        printf 'Usage: %s {detect|explain|list|reconcile|status}\n' "$0" >&2
         exit 2
         ;;
 esac

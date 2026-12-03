@@ -1,5 +1,60 @@
 # Changelog
 
+## v1.2.3 — automatic detection, self-repair, one writer at a time
+
+A second review of a v1.2.1 diagnostic bundle found that v1.2.2 fixed the
+command path and the settings path but still chose the interface by name and
+address order, trusted its own record over the live kernel state, and checked
+`tc` output in a format `tc` does not print. Nothing in this release needs a
+manual setting: the interface, the clients, the tool paths and the rates are
+all worked out by the scripts. `iface=` in `settings.conf` still exists as an
+optional override and is never required.
+
+### Fixed
+
+- **Interface chosen by evidence.** Each candidate is scored: kernel link type
+  `AP` (`iw`), a hostapd control socket, and associated stations. The router is
+  not counted as a station. The upstream link and every cellular link
+  (`rmnet*`, `ccmni*`, `pdp*`, `wwan*`, `v4-rmnet*`, `clat*`, `dummy*`) are
+  excluded first. `hotspot.sh explain` prints every candidate with its score.
+- **Foreign roots are reported, never touched.** `qos_engine.sh status` lists
+  roots such as an htb on `rmnet_data1` under `Foreign roots (not touched)`.
+- **Self-repair.** Reconcile compares the live qdisc, classes and every device
+  filter with the saved policy each cycle, restores what is missing and logs
+  `qos repaired:` / `device policy restored:`. `status` shows the owner record
+  next to `Live state: matches / differs`.
+- **Filters verified the way `tc` prints them.** u32 matches are checked in hex
+  and dotted form, by flowid, and `!!!Deficit` noise lines are dropped before
+  parsing.
+- **Rates compared as numbers**, not as the text `Kbit`. `Kbit`, `Mbit`, `Kbps`
+  and `Kibit` all parse.
+- **A real total cap.** A total class `1:1` carries the global rate, the default
+  class `1:10` and every device class are its children, so two devices at
+  200 kbit under a 256 kbit cap cannot add up to 400.
+- **HTB `r2q` set from the rate**, which removes the kernel
+  `quantum of class ... is big` warning.
+- **Cross-process lock.** The supervisor, the WebUI bridge and hand-run commands
+  take one directory lock with stale-PID recovery and a timeout.
+- **Client list.** The upstream gateway, the interface's own addresses and
+  non-private addresses are no longer listed as clients.
+- **Startup race.** One empty discovery cycle keeps the last choice for
+  `SCGKEG_AP_GRACE_CYCLES` (3) cycles before anything is cleared, and the
+  warning is logged once.
+- **Diagnostic bundle** carries one run ID in its filename, header and log line, prints the settings path it read, adds `hotspot
+  explain` and `iw dev`.
+- **Doctor** compares recorded device policies with the live filters.
+- **Analytics** row counts ignore a missing trailing newline.
+- **Device manager** matches identifiers as fixed strings, not regexes.
+- **WebUI** builds its table placeholders with DOM nodes and `textContent`;
+  no `innerHTML` is left.
+- **CI** ShellCheck no longer ends in `|| true` and also covers `tests/*.sh`.
+
+### Tests
+
+The `tc` mock now prints hex u32 matches, the `parent` field, `-p` pretty mode
+and optional `!!!Deficit` noise, and an `iw` mock was added. 220 checks pass.
+They run on a Linux host with mocks; nothing here is verified on a phone.
+
 ## v1.2.2 — first-run fixes from a real device
 
 Everything here comes from one diagnostic bundle exported on a rooted Xiaomi

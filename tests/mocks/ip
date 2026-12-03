@@ -10,6 +10,11 @@ case "$*" in
     cat "$fixture/default" 2>/dev/null
     exit 0
     ;;
+  "-o -4 addr show dev "*)
+    iface=${6:-}
+    grep " $iface" "$fixture/addrs" 2>/dev/null
+    exit 0
+    ;;
   "-o addr show"|"addr show")
     cat "$fixture/addrs" 2>/dev/null
     exit 0

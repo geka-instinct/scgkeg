@@ -83,6 +83,7 @@ add_to_daily() {
     rx_delta="$3"
     tx_delta="$4"
     temp="${DAILY_FILE}.new.$$"
+    # shellcheck disable=SC2034 # set in a loop, kept for clarity
     found=0
     if [ -f "$DAILY_FILE" ]; then
         "$SCGKEG_AWK" -F'|' -v d="$day" -v i="$iface" -v rx="$rx_delta" -v tx="$tx_delta" '
@@ -166,9 +167,19 @@ sample() {
     printf 'Sampled %s\n' "$iface"
 }
 
+# Rows are counted as non-empty lines: a file whose last line has no trailing
+# newline must not report one row fewer than it holds.
+count_rows() {
+    [ -f "$1" ] || { printf '0\n'; return 0; }
+    "$SCGKEG_AWK" 'NF { n++ } END { print n + 0 }' "$1" 2>/dev/null
+}
+
 status() {
     if [ -f "$LAST_FILE" ]; then
         IFS='|' read -r ts iface rx tx < "$LAST_FILE"
+        # The counters are absolute totals since boot; the daily row below is
+        # the sum of the deltas since midnight. They are different quantities,
+        # so they are labelled instead of being printed as if they should match.
         printf 'Interface: %s\nTimestamp: %s\nRX bytes: %s\nTX bytes: %s\n' "$iface" "$ts" "$rx" "$tx"
         now=$(scgkeg_now)
         age=$((now - ts))
@@ -183,8 +194,7 @@ status() {
         printf 'No analytics samples recorded.\n'
     fi
     printf 'Raw samples: %s\nDaily rows: %s\n' \
-        "$("$SCGKEG_WC" -l < "$RAW_FILE" 2>/dev/null | tr -d ' ')" \
-        "$("$SCGKEG_WC" -l < "$DAILY_FILE" 2>/dev/null | tr -d ' ')"
+        "$(count_rows "$RAW_FILE")" "$(count_rows "$DAILY_FILE")"
 }
 
 case "${1:-status}" in

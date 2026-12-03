@@ -76,4 +76,66 @@ run_script device_manager.sh refresh >/dev/null 2>&1
 assert_eq "$(wc -l < "$devices" | tr -d ' ')" "2" "offline device is retained"
 assert_contains "$(cat "$devices")" "offline" "missing device is marked offline"
 
+
+# --- the access point is chosen by evidence, not by name order --------
+cat > "$FIXTURE/addrs" <<'EOF'
+1: lo    inet 127.0.0.1/8 scope host lo
+30: wlan0    inet 192.168.1.8/24 brd 192.168.1.255 scope global wlan0
+32: wlan2    inet 10.249.89.166/24 brd 10.249.89.255 scope global wlan2
+EOF
+cat > "$FIXTURE/links" <<'EOF'
+1: lo: <LOOPBACK,UP>
+30: wlan0: <BROADCAST,UP>
+32: wlan2: <BROADCAST,UP>
+EOF
+: > "$FIXTURE/default"
+printf '1.1.1.1 via 192.168.1.1 dev wlan0 src 192.168.1.8 uid 0\n' > "$FIXTURE/getroute"
+printf 'default via 192.168.1.1 dev wlan0 proto static\n' > "$FIXTURE/routes.all"
+printf 'Interface wlan2\n\ttype AP\n' > "$FIXTURE/iw.wlan2"
+printf '192.168.43.5 dev wlan2 lladdr aa:bb:cc:dd:ee:01 REACHABLE\n192.168.1.1 dev wlan2 lladdr 74:b5:7e:07:ae:48 REACHABLE\n' > "$FIXTURE/neigh.wlan2"
+assert_eq "$(run_script hotspot.sh detect 2>/dev/null)" "wlan2" "the access point wins over the station interface"
+explain=$(run_script hotspot.sh explain 2>&1)
+assert_contains "$explain" "wlan0: excluded (upstream)" "the station link is excluded as upstream"
+assert_contains "$explain" "wlan2: score=" "the access point carries evidence"
+assert_contains "$explain" "neighbours=1" "the router is not counted as a station"
+
+# --- a cellular link is never a hotspot -------------------------------
+cat >> "$FIXTURE/addrs" <<'EOF'
+40: rmnet_data1    inet 10.20.30.40/24 brd 10.20.30.255 scope global rmnet_data1
+EOF
+cat >> "$FIXTURE/links" <<'EOF'
+40: rmnet_data1: <BROADCAST,UP>
+EOF
+mkdir -p "$TC_STATE"
+printf 'qdisc htb 1: dev rmnet_data1 root refcnt 32 r2q 10 default 10\n' > "$TC_STATE/qdisc.rmnet_data1"
+assert_eq "$(run_script hotspot.sh detect 2>/dev/null)" "wlan2" "a cellular link is never selected"
+assert_contains "$(run_script hotspot.sh explain 2>&1)" "rmnet_data1: excluded (cellular)" "the cellular link is named as excluded"
+status=$(run_script qos_engine.sh status 2>&1)
+assert_contains "$status" "Foreign roots (not touched): rmnet_data1(htb)" "a foreign root is reported"
+assert_contains "$(cat "$TC_STATE/qdisc.rmnet_data1")" "htb" "the foreign root is left untouched"
+
+# --- the router and non-private neighbours are not clients ------------
+run_script hotspot.sh reconcile >/dev/null 2>&1
+snapshot=$(cat "$STATE/data/clients.snapshot")
+assert_contains "$snapshot" "192.168.43.5" "the hotspot client is listed"
+assert_not_contains "$snapshot" "192.168.1.1" "the upstream gateway is not a client"
+
+printf '192.168.43.9 dev wlan2 lladdr aa:bb:cc:dd:ee:09 REACHABLE\n8.8.8.8 dev wlan2 lladdr aa:bb:cc:dd:ee:99 REACHABLE\n' >> "$FIXTURE/neigh.wlan2"
+run_script hotspot.sh reconcile >/dev/null 2>&1
+snapshot=$(cat "$STATE/data/clients.snapshot")
+assert_contains "$snapshot" "192.168.43.9" "a second client in the hotspot is listed"
+assert_not_contains "$snapshot" "8.8.8.8" "a public address is not a client"
+
+# --- one empty discovery does not wipe the state ----------------------
+: > "$FIXTURE/addrs"
+: > "$FIXTURE/links"
+: > "$SCGKEG_LOG_FILE"
+run_script hotspot.sh reconcile >/dev/null 2>&1 && fail "an empty cycle reported success" || pass "an empty cycle reports failure"
+assert_contains "$(cat "$SCGKEG_LOG_FILE")" "keeping the last choice" "the empty cycle is logged once"
+[ -f "$STATE/run/active_iface" ] && pass "one empty cycle keeps the last choice" || fail "one empty cycle cleared the state"
+run_script hotspot.sh reconcile >/dev/null 2>&1
+run_script hotspot.sh reconcile >/dev/null 2>&1
+run_script hotspot.sh reconcile >/dev/null 2>&1
+[ -f "$STATE/run/active_iface" ] && fail "the state survived past the grace period" || pass "the state is cleared after the grace period"
+
 finish
