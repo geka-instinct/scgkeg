@@ -172,6 +172,19 @@ assert_contains "$(cat "$TC_STATE/ingress.wlan1")" "clsact" "clsact qdisc still 
 [ -f "$STATE/data/qos.owner.up" ] && fail "upload ownership survived clear-global-up on clsact" || pass "upload ownership removed on shared clsact"
 [ -f "$STATE/data/global.up.conf" ] && fail "upload policy survived clear-global-up on clsact" || pass "upload policy removed on shared clsact"
 
+# --- a foreign filter at prio 999 is not replaced -------------------------
+# `filter replace` at prio 999 would silently destroy whatever filter
+# already sits there. apply-global-up refuses when the slot is taken and
+# the module holds no owner record for this interface saying it is its own.
+printf 'qdisc clsact ffff: parent ffff:fff1\n' > "$TC_STATE/ingress.wlan1"
+rm -f "$STATE/data/qos.owner.up" "$STATE/data/global.up.conf" "$TC_STATE/calls"
+printf 'filter parent ffff: protocol ip pref 999 u32 match u32 0x0 0x0 police rate 100Kbit burst 3000b drop flowid :1\n' > "$TC_STATE/ingressfilters.wlan1"
+out=$(run_script qos_engine.sh apply-global-up 512 wlan1 2>&1) && fail "replaced a foreign filter at prio 999" || pass "foreign filter at prio 999 is not replaced"
+assert_contains "$out" "999" "refusal names the occupied priority"
+assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "100Kbit" "foreign filter left untouched"
+assert_contains "$(cat "$STATE/data/qos.error" 2>/dev/null)" "999" "refusal is recorded in qos.error"
+rm -f "$TC_STATE/ingressfilters.wlan1"
+
 # --- shared clsact: clear must delete every module police filter ---------
 # The bug this guards: the old shared branch logged the filters as gone and
 # deleted the state files without deleting anything, orphaning the global

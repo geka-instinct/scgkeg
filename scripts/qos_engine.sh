@@ -506,6 +506,15 @@ ingress_global_matches() (
     '
 )
 
+# True when a filter already sits at the catch-all priority.
+ingress_global_prio_taken() (
+    iface="$1"
+    scgkeg_valid_iface "$iface" || return 1
+    listing=$(scgkeg_tc filter show dev "$iface" parent "$SCGKEG_INGRESS_HANDLE" 2>/dev/null | scgkeg_strip_noise)
+    [ -n "$listing" ] || return 1
+    printf '%s\n' "$listing" | "$SCGKEG_GREP" -Eqi "(pref|prio)[[:space:]]+$SCGKEG_INGRESS_GLOBAL_PRIO([[:space:]]|$)"
+)
+
 apply_global_up() (
     rate="$1"
     iface="${2:-$(ingress_iface_from_state 2>/dev/null || true)}"
@@ -515,6 +524,18 @@ apply_global_up() (
     require_tc || return 1
     require_ingress_tc || return 1
     ingress_ensure_qdisc "$iface" || return 1
+
+    # A `filter replace` at prio 999 would silently destroy whatever filter
+    # already sits there, so refuse when the slot is taken and the module
+    # holds no owner record for this interface saying it is its own
+    # (a re-apply after a drift may replace its own filter). Per-device
+    # slots (10-99) are allocated from the module's own records only and
+    # are not covered here.
+    if ingress_global_prio_taken "$iface" && \
+        [ "$(scgkeg_get_config "$OWNER_UP_FILE" iface 2>/dev/null || true)" != "$iface" ]; then
+        write_error "prio $SCGKEG_INGRESS_GLOBAL_PRIO on $iface is already used by a filter this module does not own; refusing to replace it"
+        return 1
+    fi
 
     burst=$(scgkeg_police_burst_bytes "$kbps")
     scgkeg_tc filter replace dev "$iface" parent "$SCGKEG_INGRESS_HANDLE" protocol ip \
