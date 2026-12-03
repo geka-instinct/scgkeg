@@ -18,6 +18,10 @@
   single MTU packet still passes, the average over any longer window is
   still the configured rate, and normal rates are unaffected in practice
   (256 kbit/s → 1500 bytes, 1 Mbit/s → 3072 bytes).
+- **Police/TBF burst split.** The 1500-byte floor is for HTB classes only
+  (soft-block). Police filters and the TBF root use a separate
+  `scgkeg_police_burst_bytes()` with a 3000-byte floor, because a bucket
+  below ~2 MTU drops full-size packets on an otherwise idle link.
 - **HTB ceiling and quantum.** The devices-only ceiling was 1 Gbit/s,
   which forced a leaf quantum far above one MTU and the kernel logged
   "quantum of class ... is big" (seen in the v1.3.0 diagnostic). The

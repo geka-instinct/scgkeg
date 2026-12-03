@@ -25,6 +25,14 @@ assert_eq "$(scgkeg_burst_bytes 100)" "1500" "burst floor is one MTU packet"
 assert_eq "$(scgkeg_burst_bytes 1)" "1500" "a 1 kbit/s soft-block cannot burst 24 kbit"
 assert_eq "$(scgkeg_burst_bytes 256)" "1500" "256 kbit/s burst is one MTU packet"
 
+# Police/TBF burst is a separate helper with a 3000-byte floor (see
+# common.sh): the HTB 1500-byte floor would break full-size packets on an
+# idle police/TBF link.
+assert_eq "$(scgkeg_police_burst_bytes 1)" "3000" "police burst floor is 3000 bytes"
+assert_eq "$(scgkeg_police_burst_bytes 100)" "3000" "police burst floor at 100 kbit/s"
+assert_eq "$(scgkeg_police_burst_bytes 256)" "3000" "police burst floor at 256 kbit/s"
+assert_eq "$(scgkeg_police_burst_bytes 1024)" "3072" "police burst scales with rate"
+
 # --- HTB r2q / quantum (v1.3.3-mv1) -------------------------------------------
 # The r2q for a rate aims the leaf quantum at ~1500 bytes (one MTU), and the
 # quantum for the devices-only ceiling must stay inside the kernel's

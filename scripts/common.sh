@@ -397,19 +397,34 @@ scgkeg_epoch_ymd() {
         printf "%04d-%02d-%02d\n", y, m, d }'
 }
 
-# Burst sized for roughly 24 ms of traffic (kbps * 3 bytes), clamped to sane
-# bounds. The floor is one full-size packet (1500 bytes, one MTU), not 3000:
-# a 1 kbit/s soft-block with a 3000-byte burst could pass 24 kbit in a single
-# burst, so a short transfer ran at full speed before the bucket refilled.
-# A 1500-byte floor still lets one MTU-sized packet through — a smaller floor
-# would drop a full-size packet for exceeding the burst alone — while the
-# average rate over any longer window is still the configured rate, because
-# the bucket refills at that rate. Normal rates are unchanged in practice:
-# 256 kbit/s gives 1500 bytes (~47 ms of traffic), 1 Mbit/s gives 3072.
+# Burst for HTB classes, sized for roughly 24 ms of traffic (kbps * 3
+# bytes), clamped to sane bounds. The floor is one full-size packet
+# (1500 bytes, one MTU), not 3000: a 1 kbit/s soft-block with a 3000-byte
+# burst could pass 24 kbit in a single burst, so a short transfer ran at
+# full speed before the bucket refilled. A 1500-byte floor still lets one
+# MTU-sized packet through — a smaller floor would drop a full-size packet
+# for exceeding the burst alone — while the average rate over any longer
+# window is still the configured rate, because the bucket refills at that
+# rate. Normal rates are unchanged in practice: 256 kbit/s gives 1500
+# bytes (~47 ms of traffic), 1 Mbit/s gives 3072. Police filters and the
+# TBF root do NOT use this function — see scgkeg_police_burst_bytes().
 scgkeg_burst_bytes() {
     kbps="${1:-0}"
     burst=$((kbps * 3))
     [ "$burst" -lt 1500 ] && burst=1500
+    [ "$burst" -gt 2000000 ] && burst=2000000
+    printf '%s\n' "$burst"
+}
+
+# Burst for police filters and the TBF root. Same formula (kbps * 3 bytes),
+# but the floor is 3000 bytes, not one MTU: police and TBF drop or delay
+# packets that exceed the burst, so a bucket below ~2 MTU breaks full-size
+# packets on an otherwise idle link. Soft-block is an HTB class, so its
+# burst still comes from scgkeg_burst_bytes() above.
+scgkeg_police_burst_bytes() {
+    kbps="${1:-0}"
+    burst=$((kbps * 3))
+    [ "$burst" -lt 3000 ] && burst=3000
     [ "$burst" -gt 2000000 ] && burst=2000000
     printf '%s\n' "$burst"
 }

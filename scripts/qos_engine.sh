@@ -321,7 +321,7 @@ apply_root_htb() (
 apply_root_tbf() (
     iface="$1"
     kbps="$2"
-    burst=$(scgkeg_burst_bytes "$kbps")
+    burst=$(scgkeg_police_burst_bytes "$kbps")
     clear_exclusive_root "$iface"
     scgkeg_tc qdisc replace dev "$iface" root handle "$SCGKEG_ROOT_HANDLE" tbf \
         rate "${kbps}kbit" burst "$burst" latency 200ms 2>"$ERROR_FILE" || {
@@ -516,7 +516,7 @@ apply_global_up() (
     require_ingress_tc || return 1
     ingress_ensure_qdisc "$iface" || return 1
 
-    burst=$(scgkeg_burst_bytes "$kbps")
+    burst=$(scgkeg_police_burst_bytes "$kbps")
     scgkeg_tc filter replace dev "$iface" parent "$SCGKEG_INGRESS_HANDLE" protocol ip \
         prio "$SCGKEG_INGRESS_GLOBAL_PRIO" u32 match u32 0 0 \
         police rate "${kbps}kbit" burst "$burst" drop 2>"$ERROR_FILE" || {
@@ -596,7 +596,7 @@ apply_device_up() (
 
     prio=$(device_up_prio_for "$address" 2>/dev/null || true)
     [ -n "$prio" ] || prio=$(device_up_alloc_prio) || { write_error "no free upload filter slot available"; return 1; }
-    burst=$(scgkeg_burst_bytes "$kbps")
+    burst=$(scgkeg_police_burst_bytes "$kbps")
 
     scgkeg_tc filter replace dev "$iface" parent "$SCGKEG_INGRESS_HANDLE" protocol ip \
         prio "$prio" u32 match ip src "$address"/32 \
