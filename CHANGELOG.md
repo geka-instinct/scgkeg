@@ -20,7 +20,17 @@ shaped `wlan0` (the phone's own Wi-Fi station, 192.168.1.x) and not `wlan2`
 - **Router record.** The upstream router (192.168.1.1) is dropped from the
   device list if an older version stored it.
 
-Not verified on a phone. 222 checks pass on a Linux host with mocks.
+- **Station exclusion that does not depend on names.** An interface is dropped
+  as the phone's own Wi-Fi when `iw` reports it as `managed`, `monitor` or
+  `P2P-device`, or when the upstream gateway sits inside its subnet. An
+  interface `iw` reports as `AP` or `P2P-GO` is a hotspot whatever its address.
+  An idle AP with no clients is still chosen. `hotspot.sh explain` prints
+  `excluded (station: iw type ...)`.
+- **More tether types.** USB (`rndis*`, `usb*`), Bluetooth PAN (`bnep*`,
+  `bt-pan*`), bridges (`br*`) and Ethernet gadgets are candidates when they
+  have a private address. Names are only a last-resort hint.
+
+Not verified on a phone. 230 checks pass on a Linux host with mocks.
 
 ## v1.2.3 — automatic detection, self-repair, one writer at a time
 

@@ -119,9 +119,49 @@ is_cellular_iface() {
     return 1
 }
 
+# Kernel link mode of a wireless interface: AP, managed (station), P2P-GO,
+# P2P-device, monitor. Empty when `iw` is missing or the link is not wireless.
+iw_type() {
+    scgkeg_cmd_usable "$SCGKEG_IW" || return 1
+    "$SCGKEG_IW" dev "${1:-}" info 2>/dev/null | "$SCGKEG_AWK" '$1 == "type" { print $2; exit }'
+}
+
+# True when the upstream gateway sits inside one of this interface's own
+# subnets. That is the station (or cable) the internet arrives on, whatever it
+# is called, so it can never be the hotspot.
+iface_owns_gateway_subnet() {
+    gw_iface="${1:-}"
+    gw_addr=$(upstream_gateway 2>/dev/null || true)
+    [ -n "$gw_addr" ] || return 1
+    iface_networks "$gw_iface" | "$SCGKEG_AWK" -v gw="$gw_addr" '
+        function ip2n(a,   p) { split(a, p, "."); return ((p[1] * 256 + p[2]) * 256 + p[3]) * 256 + p[4] }
+        {
+            split($1, c, "/"); bits = c[2] + 0
+            if (bits < 1 || bits > 32) next
+            size = 2 ^ (32 - bits)
+            if (int(ip2n(c[1]) / size) == int(ip2n(gw) / size)) found = 1
+        }
+        END { exit found ? 0 : 1 }'
+}
+
+# Station-like interfaces are never the hotspot: a managed or P2P-device link
+# in `iw`, or the interface the upstream gateway lives on.
+is_station_iface() {
+    st_iface="${1:-}"
+    st_type=$(iw_type "$st_iface" 2>/dev/null || true)
+    case "$st_type" in
+        managed|monitor|P2P-device|P2P-client|station) return 0 ;;
+    esac
+    # An interface `iw` calls AP / P2P-GO is the hotspot even if its subnet
+    # looks like the upstream one.
+    case "$st_type" in AP|P2P-GO) return 1 ;; esac
+    iface_owns_gateway_subnet "$st_iface" && return 0
+    return 1
+}
+
 is_ap_like() {
     case "${1:-}" in
-        wlan*|ap*|softap*|swlan*|tether*|rndis*|br*) return 0 ;;
+        wlan*|ap*|softap*|swlan*|tether*|rndis*|usb*|bnep*|bt-pan*|br*|eth*) return 0 ;;
     esac
     return 1
 }
@@ -173,7 +213,7 @@ ap_score() {
 # IPv4 address yet.
 ap_like_links() {
     "$SCGKEG_IP" -o link show 2>/dev/null | "$SCGKEG_AWK" -F': ' '
-        { name = $2; sub(/@.*/, "", name); if (name ~ /^(wlan|ap|softap|swlan|tether|rndis|br)/) print name }'
+        { name = $2; sub(/@.*/, "", name); if (name ~ /^(wlan|ap|softap|swlan|tether|rndis|usb|bnep|bt-pan|br|eth)/) print name }'
 }
 
 # Selection: the upstream and any cellular link are excluded first, then every
@@ -201,6 +241,7 @@ select_iface() {
         [ "$iface" = "$upstream" ] && continue
         is_cellular_iface "$iface" && continue
         scgkeg_iface_exists "$iface" || continue
+        is_station_iface "$iface" && continue
         score=$(ap_score "$iface" 2>/dev/null || printf 0)
         scgkeg_valid_uint "$score" || score=0
         if [ "$score" -gt "$best_score" ]; then
@@ -218,6 +259,7 @@ select_iface() {
     for iface in wlan1 ap0 softap0 softap swlan0 tether0 br0 wlan2; do
         [ "$iface" = "$upstream" ] && continue
         is_cellular_iface "$iface" && continue
+        is_station_iface "$iface" && continue
         if scgkeg_iface_exists "$iface"; then
             printf '%s\n' "$iface"
             return 0
@@ -239,6 +281,10 @@ explain() {
         fi
         if is_cellular_iface "$iface"; then
             printf '%s: excluded (cellular)\n' "$iface"
+            continue
+        fi
+        if is_station_iface "$iface"; then
+            printf '%s: excluded (station: iw type %s)\n' "$iface" "$(iw_type "$iface" 2>/dev/null || printf '-')"
             continue
         fi
         printf '%s: score=%s neighbours=%s\n' "$iface" \

@@ -147,4 +147,79 @@ run_script hotspot.sh reconcile >/dev/null 2>&1
 run_script hotspot.sh reconcile >/dev/null 2>&1
 [ -f "$STATE/run/active_iface" ] && fail "the state survived past the grace period" || pass "the state is cleared after the grace period"
 
+# --- hardening: odd names, USB tether, P2P group owner, no iw ---------
+reset_net() {
+    rm -f "$FIXTURE"/iw.* "$FIXTURE"/neigh.* "$FIXTURE/default" "$FIXTURE/routes.all"
+    : > "$FIXTURE/default"
+    printf '1.1.1.1 via 192.168.1.1 dev %s src 192.168.1.8 uid 0\n' "$1" > "$FIXTURE/getroute"
+    printf 'default via 192.168.1.1 dev %s proto static\n' "$1" > "$FIXTURE/routes.all"
+}
+# Unusual names: the station is "foo0", the access point "bar1". Nothing here
+# looks like wlan/ap, so only kernel evidence can tell them apart.
+cat > "$FIXTURE/addrs" <<'EOF'
+30: foo0    inet 192.168.1.8/24 brd 192.168.1.255 scope global foo0
+32: bar1    inet 10.249.89.166/24 brd 10.249.89.255 scope global bar1
+EOF
+printf '30: foo0: <BROADCAST,UP>\n32: bar1: <BROADCAST,UP>\n' > "$FIXTURE/links"
+reset_net foo0
+printf 'Interface foo0\n\ttype managed\n' > "$FIXTURE/iw.foo0"
+printf 'Interface bar1\n\ttype AP\n' > "$FIXTURE/iw.bar1"
+assert_eq "$(run_script hotspot.sh detect 2>/dev/null)" "bar1" "unusual interface names: iw type decides"
+
+# Same, but the upstream is cellular and iw reports nothing: the interface that
+# owns the gateway's subnet is still the station.
+cat > "$FIXTURE/addrs" <<'EOF'
+30: foo0    inet 192.168.1.8/24 brd 192.168.1.255 scope global foo0
+32: bar1    inet 10.249.89.166/24 brd 10.249.89.255 scope global bar1
+EOF
+reset_net rmnet_data0
+assert_eq "$(run_script hotspot.sh detect 2>/dev/null)" "bar1" "no iw and a cellular default route: the gateway subnet marks the station"
+assert_contains "$(run_script hotspot.sh explain 2>&1)" "foo0: excluded (station" "explain names the station exclusion"
+
+# A managed link is excluded even when the AP is idle and has no stations.
+reset_net foo0
+printf 'Interface foo0\n\ttype managed\n' > "$FIXTURE/iw.foo0"
+printf 'Interface bar1\n\ttype AP\n' > "$FIXTURE/iw.bar1"
+assert_eq "$(run_script hotspot.sh detect 2>/dev/null)" "bar1" "an idle AP with zero clients is still selected"
+
+# Wi-Fi Direct group owner counts as an access point; the P2P device does not.
+cat > "$FIXTURE/addrs" <<'EOF'
+30: wlan0    inet 192.168.1.8/24 brd 192.168.1.255 scope global wlan0
+33: p2p-wlan0-0    inet 192.168.49.1/24 brd 192.168.49.255 scope global p2p-wlan0-0
+EOF
+printf '30: wlan0: <BROADCAST,UP>\n33: p2p-wlan0-0: <BROADCAST,UP>\n' > "$FIXTURE/links"
+reset_net wlan0
+printf 'Interface wlan0\n\ttype managed\n' > "$FIXTURE/iw.wlan0"
+printf 'Interface p2p-wlan0-0\n\ttype P2P-GO\n' > "$FIXTURE/iw.p2p-wlan0-0"
+assert_eq "$(run_script hotspot.sh detect 2>/dev/null)" "p2p-wlan0-0" "a Wi-Fi Direct group owner is a hotspot"
+
+# USB tethering (rndis) while the phone is on Wi-Fi.
+cat > "$FIXTURE/addrs" <<'EOF'
+30: wlan0    inet 192.168.1.8/24 brd 192.168.1.255 scope global wlan0
+35: rndis0    inet 192.168.42.129/24 brd 192.168.42.255 scope global rndis0
+EOF
+printf '30: wlan0: <BROADCAST,UP>\n35: rndis0: <BROADCAST,UP>\n' > "$FIXTURE/links"
+reset_net wlan0
+printf '192.168.42.20 dev rndis0 lladdr aa:bb:cc:00:00:09 REACHABLE\n' > "$FIXTURE/neigh.rndis0"
+assert_eq "$(run_script hotspot.sh detect 2>/dev/null)" "rndis0" "USB tethering is chosen over the station"
+
+# Bluetooth PAN.
+cat > "$FIXTURE/addrs" <<'EOF'
+30: wlan0    inet 192.168.1.8/24 brd 192.168.1.255 scope global wlan0
+36: bt-pan    inet 192.168.44.1/24 brd 192.168.44.255 scope global bt-pan
+EOF
+printf '30: wlan0: <BROADCAST,UP>\n36: bt-pan: <BROADCAST,UP>\n' > "$FIXTURE/links"
+reset_net wlan0
+assert_eq "$(run_script hotspot.sh detect 2>/dev/null)" "bt-pan" "Bluetooth tethering is chosen over the station"
+
+# Bridged hotspot: the bridge carries the address, the AP port has none.
+cat > "$FIXTURE/addrs" <<'EOF'
+30: wlan0    inet 192.168.1.8/24 brd 192.168.1.255 scope global wlan0
+40: br0    inet 192.168.50.1/24 brd 192.168.50.255 scope global br0
+EOF
+printf '30: wlan0: <BROADCAST,UP>\n40: br0: <BROADCAST,UP>\n41: wlan2: <BROADCAST,UP>\n' > "$FIXTURE/links"
+reset_net wlan0
+printf 'Interface wlan0\n\ttype managed\n' > "$FIXTURE/iw.wlan0"
+assert_eq "$(run_script hotspot.sh detect 2>/dev/null)" "br0" "a bridged hotspot is shaped on the bridge that has the address"
+
 finish
