@@ -92,6 +92,36 @@ run_script device_manager.sh refresh >/dev/null 2>&1
 assert_eq "$(wc -l < "$devices" | tr -d ' ')" "2" "offline device is retained"
 assert_contains "$(cat "$devices")" "offline" "missing device is marked offline"
 
+# --- list shows recorded devices even with no timers -------------------
+# Regression (seen on-device 20:38/20:55): `list` printed only its header
+# while a device record existed. list_devices() fed timers.conf to awk as
+# the first file and used the FNR==NR idiom to tell the files apart; with
+# no timers file the first file is empty, so FNR==NR stays true for every
+# device row and each one is swallowed as a "timers" record. The awk array
+# was also named `exp`, which collides with awk's builtin exp() function.
+printf 'mac:aa:bb:cc:dd:ee:01|192.168.43.5|aa:bb:cc:dd:ee:01|online|wlan1|200kps|-|1000\n' > "$devices"
+rm -f "$STATE/data/timers.conf"
+listing=$(run_script device_manager.sh status 2>/dev/null)
+assert_contains "$listing" "192.168.43.5" "list shows the recorded device with no timers file"
+assert_contains "$listing" "200kps" "list shows the installed policy with no timers file"
+assert_contains "$listing" "ID|IP|MAC" "list still prints its header"
+
+# With a timer set, the row is still shown and the TIMER column counts down.
+now=$(date +%s 2>/dev/null || echo 0)
+printf 'device|192.168.43.5|%s|restore\n' "$((now + 7200))" > "$STATE/data/timers.conf"
+listing=$(run_script device_manager.sh status 2>/dev/null)
+assert_contains "$listing" "192.168.43.5" "list shows the device with a timer set"
+case "$listing" in
+    *"1000|1h59m"*|*"1000|2h00m"*) pass "timer column counts down from two hours" ;;
+    *) fail "timer column counts down from two hours (got: $listing)" ;;
+esac
+
+# The full `list` path (refresh, then print) shows the device too.
+listing=$(run_script device_manager.sh list 2>/dev/null)
+assert_contains "$listing" "192.168.43.5" "list shows the device after refresh"
+rm -f "$STATE/data/timers.conf"
+
+
 
 # --- the access point is chosen by evidence, not by name order --------
 cat > "$FIXTURE/addrs" <<'EOF'
