@@ -46,6 +46,9 @@ KSU_BUSYBOX="${KSU_BUSYBOX:-/data/adb/ksu/bin/busybox}"
 SCGKEG_ROOT_HANDLE="${SCGKEG_ROOT_HANDLE:-1:}"
 SCGKEG_TOTAL_CLASS="${SCGKEG_TOTAL_CLASS:-1}"
 SCGKEG_GLOBAL_CLASS="${SCGKEG_GLOBAL_CLASS:-10}"
+# Ceiling of the htb tree when only per-device limits exist: 1 Gbit/s, far above
+# any Wi-Fi link, so devices without a limit are never throttled.
+SCGKEG_UNLIMITED_KBPS="${SCGKEG_UNLIMITED_KBPS:-1000000}"
 SCGKEG_DEVICE_MINOR_BASE="${SCGKEG_DEVICE_MINOR_BASE:-100}"
 SCGKEG_DEVICE_MINOR_MAX="${SCGKEG_DEVICE_MINOR_MAX:-999}"
 

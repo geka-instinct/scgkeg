@@ -1,5 +1,31 @@
 # Changelog
 
+## v1.2.6 — per-device limits on their own, honest status, no interface input
+
+### Added
+
+- **A device limit without a global limit.** The first per-device limit builds
+  the htb tree itself, with a 1 Gbit/s ceiling, so every device without a limit
+  runs at full speed. The policy is recorded as `devices-only`, not as a global
+  limit. Setting a global limit later keeps the device classes; clearing the
+  global limit goes back to `devices-only` while device limits exist. Removing
+  the last device limit, or "Clear all device limits", removes the tree and its
+  ownership record. A foreign root qdisc is still refused.
+
+### Fixed
+
+- **Dashboard "Mode" and "Root qdisc" told different stories.** Mode was read
+  from the saved policy, so it said `global-htb` while the root was `mq`. Mode
+  now reflects the live kernel state (`not applied (root: mq)` when the saved
+  policy is not what is running); the saved value is shown as `Saved mode`.
+  "Global limit" shows `none (per-device limits only)` in devices-only mode.
+- **No interface name is read from any setting.** The `iface=` override is gone
+  from the code and the docs; an old `iface=` line is ignored. Every call
+  detects the interface again, and the stored name is only a fallback for the
+  few startup cycles where detection finds nothing.
+
+Not verified on a phone. 258 checks pass on a Linux host with mocks.
+
 ## v1.2.5 — the move to the hotspot interface actually lands
 
 A v1.2.4 bundle showed the interface fix working (wlan2 selected, wlan0 listed

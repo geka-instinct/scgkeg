@@ -107,16 +107,18 @@ require_tc() {
 }
 
 iface_from_state() (
-    if [ -f "$SCGKEG_RUN_DIR/active_iface" ]; then
-        iface=$(scgkeg_trim "$("$SCGKEG_CAT" "$SCGKEG_RUN_DIR/active_iface" 2>/dev/null)")
+    # Detect first, every time. The stored name is only a fallback for the few
+    # cycles where detection finds nothing (the startup grace period).
+    hotspot="$ROOTDIR/scripts/hotspot.sh"
+    if [ -f "$hotspot" ]; then
+        iface=$(scgkeg_run "$hotspot" detect 2>/dev/null || true)
         if scgkeg_iface_exists "$iface"; then
             printf '%s\n' "$iface"
             return 0
         fi
     fi
-    hotspot="$ROOTDIR/scripts/hotspot.sh"
-    if [ -f "$hotspot" ]; then
-        iface=$(scgkeg_run "$hotspot" detect 2>/dev/null || true)
+    if [ -f "$SCGKEG_RUN_DIR/active_iface" ]; then
+        iface=$(scgkeg_trim "$("$SCGKEG_CAT" "$SCGKEG_RUN_DIR/active_iface" 2>/dev/null)")
         if scgkeg_iface_exists "$iface"; then
             printf '%s\n' "$iface"
             return 0
@@ -313,20 +315,36 @@ apply_global() (
         save_owner "$iface" tbf || { write_error "could not save QoS ownership state"; return 1; }
     fi
 
+    # The unlimited ceiling is the per-device-only tree, not a user limit.
+    [ "$kbps" = "$SCGKEG_UNLIMITED_KBPS" ] && [ "$mode" = "global-htb" ] && mode=devices-only
     scgkeg_atomic_write "$POLICY_FILE" "LIMIT_KPS=$kbps
 LIMIT_KBIT=${kbps}kbit
 IFACE=$iface
 MODE=$mode
 TS=$(scgkeg_now)" || return 1
     clear_error
-    scgkeg_log "global QoS applied: iface=$iface rate=${kbps}kps mode=$mode"
-    printf 'Applied global limit: %skbit/s on %s (%s)\n' "$kbps" "$iface" "$mode"
+    if [ "$mode" = "devices-only" ]; then
+        scgkeg_log "per-device htb tree ready: iface=$iface (no global limit)"
+        printf 'Per-device tree ready on %s (no global limit)\n' "$iface"
+    else
+        scgkeg_log "global QoS applied: iface=$iface rate=${kbps}kps mode=$mode"
+        printf 'Applied global limit: %skbit/s on %s (%s)\n' "$kbps" "$iface" "$mode"
+    fi
     return 0
 )
 
 clear_global() (
     [ -f "$OWNER_FILE" ] || { "$SCGKEG_RM" -f "$POLICY_FILE" 2>/dev/null; return 0; }
     iface=$(owner_iface 2>/dev/null || true)
+    # Per-device limits still need the htb tree: drop only the global cap by
+    # going back to the unlimited ceiling, and keep the device classes.
+    if [ -s "$DEVICE_FILE" ] && [ -n "$iface" ] && is_owned_root "$iface" && \
+        [ "$(scgkeg_root_qdisc_kind "$iface" 2>/dev/null || true)" = "htb" ]; then
+        if apply_global "$SCGKEG_UNLIMITED_KBPS" "$iface" >/dev/null 2>&1; then
+            scgkeg_log "global limit removed on $iface; per-device limits kept"
+            return 0
+        fi
+    fi
     if [ -n "$iface" ] && is_owned_root "$iface" && scgkeg_iface_exists "$iface"; then
         scgkeg_tc qdisc del dev "$iface" root 2>/dev/null || {
             write_error "failed to remove SCGKEG root qdisc from $iface"
@@ -618,8 +636,13 @@ apply_device() (
         return 1
     fi
     if [ "$(scgkeg_root_qdisc_kind "$iface" 2>/dev/null || true)" != "htb" ] || ! is_owned_root "$iface"; then
-        write_error "per-device shaping needs the SCGKEG htb hierarchy on $iface; apply a global limit first"
-        return 1
+        # No global limit yet: build the htb tree with an unlimited ceiling, so
+        # one device can be limited while everyone else runs at full speed.
+        # apply_global keeps the foreign-qdisc refusal and the ownership record.
+        if ! apply_global "$SCGKEG_UNLIMITED_KBPS" "$iface" >/dev/null 2>&1; then
+            write_error "could not create the per-device htb tree on $iface: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
+            return 1
+        fi
     fi
 
     minor=$(device_minor_for "$address" 2>/dev/null || true)
@@ -699,6 +722,12 @@ remove_device() (
         fi
     done < "$DEVICE_FILE"
     "$SCGKEG_MV" -f "$temp" "$DEVICE_FILE" 2>/dev/null || return 1
+    # The last device limit of a per-device-only tree: take the tree down too,
+    # so nothing is left installed that no longer limits anything.
+    if [ ! -s "$DEVICE_FILE" ] && \
+        [ "$(scgkeg_get_config "$POLICY_FILE" MODE 2>/dev/null || true)" = "devices-only" ]; then
+        clear_global >/dev/null 2>&1 || true
+    fi
     return "$found"
 )
 
@@ -712,6 +741,7 @@ cleanup() (
             fi
         done < "$DEVICE_FILE"
     fi
+    "$SCGKEG_RM" -f "$DEVICE_FILE" 2>/dev/null || true
     clear_global
     clear_global_up
     "$SCGKEG_RM" -f "$DEVICE_FILE" "$ERROR_FILE" 2>/dev/null || true
@@ -791,8 +821,27 @@ status() (
     active=$(iface_from_state 2>/dev/null || true)
     printf 'Interface: %s\n' "${iface:-<none>}"
     printf 'Active interface: %s\n' "${active:-<none>}"
-    printf 'Saved policy: %s\n' "$(scgkeg_get_config "$POLICY_FILE" LIMIT_KPS 2>/dev/null || printf '<none>')"
-    printf 'Mode: %s\n' "$(scgkeg_get_config "$POLICY_FILE" MODE 2>/dev/null || printf '<none>')"
+    saved_mode=$(scgkeg_get_config "$POLICY_FILE" MODE 2>/dev/null || printf '<none>')
+    saved_rate=$(scgkeg_get_config "$POLICY_FILE" LIMIT_KPS 2>/dev/null || printf '<none>')
+    if [ "$saved_mode" = "devices-only" ]; then
+        printf 'Saved policy: none (per-device limits only)\n'
+    else
+        printf 'Saved policy: %s\n' "$saved_rate"
+    fi
+    printf 'Saved mode: %s\n' "$saved_mode"
+    # Mode is what the kernel is doing, not what was once written down.
+    live_mode="none"
+    if [ -n "$active" ] && scgkeg_iface_exists "$active" && scgkeg_tc_ready; then
+        live_kind=$(scgkeg_root_qdisc_kind "$active" 2>/dev/null || true)
+        if [ "$saved_mode" = "<none>" ]; then
+            live_mode="none"
+        elif is_owned_root "$active" && global_state_ok "$active" "${saved_rate:-0}"; then
+            live_mode="$saved_mode"
+        else
+            live_mode="not applied (root: ${live_kind:-none})"
+        fi
+    fi
+    printf 'Mode: %s\n' "$live_mode"
     if [ -n "$active" ] && scgkeg_iface_exists "$active" && scgkeg_tc_ready; then
         printf 'Root qdisc: %s\n' "$(scgkeg_root_qdisc_kind "$active" 2>/dev/null || printf unknown)"
         if is_owned_root "$active"; then printf 'Owned: yes\n'; else printf 'Owned: no\n'; fi

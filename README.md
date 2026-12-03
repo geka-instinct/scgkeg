@@ -112,8 +112,10 @@ because replacing another tool's qdisc can break it silently.
 **Interface choice.** The hotspot interface is the one the phone's own traffic
 does *not* leave through. Android keeps no default route in the main table, so
 detection asks the kernel directly (`ip route get 1.1.1.1`, then
-`ip route show table all`) and only falls back to guessing from addresses. If
-you know the interface, pin it with `iface=wlan2` in `config/settings.conf`.
+`ip route show table all`), then scores the remaining candidates on kernel
+evidence (`iw` link type, hostapd socket, associated stations, the gateway's
+subnet). Nothing is configured: no interface name is stored as an input, and the
+choice is made again on every cycle.
 
 **Multiqueue roots.** Wi-Fi interfaces usually carry an `mq` root qdisc, which
 the kernel refuses to modify in place (`Exclusivity flag on, cannot modify`).
@@ -174,10 +176,9 @@ diagnostic bundle above contains its full output.
 | Limit applied to the wrong Wi-Fi interface | name/address-order guess | v1.2.3 scores candidates on evidence; run `sh scripts/hotspot.sh explain` or read the diagnostic bundle |
 | Limit disappeared after a Wi-Fi reset | live qdisc no longer matched the record | v1.2.3 re-checks the live state every cycle and restores it |
 | `File exists` when adding an ingress qdisc | netd already put a `clsact` qdisc on the interface | same: v1.2.2 attaches to the existing `clsact` instead |
-| the phone's own Wi-Fi slows down instead of the clients | detection picked the station interface | `hotspot.sh status` shows which interface was chosen; pin `iface=` in `config/settings.conf` |
+| the phone's own Wi-Fi slows down instead of the clients | detection picked the station interface | `hotspot.sh explain` shows every candidate and why it was kept or dropped; send the diagnostic bundle |
 | `per-device shaping needs iproute2 tc` | BusyBox tc only | same |
 | `refusing to replace foreign root qdisc` | another tool owns the root qdisc | inspect with `tc qdisc show dev <iface>`; set `allow_replace_foreign=1` in `config/settings.conf` only if you know it is safe |
-| `per-device shaping needs the SCGKEG htb hierarchy` | no global limit applied yet | apply a global limit first |
 | limit shows as applied but speed is unchanged | shaped the wrong interface, or the traffic egresses elsewhere | `hotspot.sh status`, then check `qos_engine.sh status` shows the same interface |
 | nothing at all happens | module disabled or service not running | check `log/service.log`, then `ls /data/adb/ksu/scgkeg/run` |
 

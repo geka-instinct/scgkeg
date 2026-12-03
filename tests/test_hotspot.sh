@@ -49,9 +49,11 @@ iface=$(run_script hotspot.sh detect 2>/dev/null)
 assert_eq "$iface" "wlan2" "the AP is still selected when ip ignores the default selector"
 : > "$FIXTURE/default"
 
-printf 'iface=wlan2\n' > "$STATE/config/settings.conf"
+# An old iface= line in settings.conf is ignored: nothing reads an interface name.
+printf 'iface=wlan0\n' > "$STATE/config/settings.conf"
 iface=$(run_script hotspot.sh detect 2>/dev/null)
-assert_eq "$iface" "wlan2" "settings.conf iface pins the interface"
+assert_eq "$iface" "wlan2" "a leftover iface= setting is ignored, the interface is detected"
+rm -f "$STATE/config/settings.conf"
 rm -f "$STATE/config/settings.conf"
 
 # A steady cycle must not write the same summary line every 30 s.

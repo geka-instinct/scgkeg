@@ -46,12 +46,12 @@ RETENTION_DAILY=2592000
 PRUNE_INTERVAL=3600
 
 iface_from_state() {
-    if [ -f "$SCGKEG_RUN_DIR/active_iface" ]; then
-        iface=$(scgkeg_trim "$("$SCGKEG_CAT" "$SCGKEG_RUN_DIR/active_iface" 2>/dev/null)")
-        scgkeg_iface_exists "$iface" && { printf '%s\n' "$iface"; return 0; }
-    fi
     if [ -f "$HOTSPOT" ]; then
         iface=$(scgkeg_run "$HOTSPOT" detect 2>/dev/null || true)
+        scgkeg_iface_exists "$iface" && { printf '%s\n' "$iface"; return 0; }
+    fi
+    if [ -f "$SCGKEG_RUN_DIR/active_iface" ]; then
+        iface=$(scgkeg_trim "$("$SCGKEG_CAT" "$SCGKEG_RUN_DIR/active_iface" 2>/dev/null)")
         scgkeg_iface_exists "$iface" && { printf '%s\n' "$iface"; return 0; }
     fi
     return 1

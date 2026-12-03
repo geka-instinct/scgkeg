@@ -51,8 +51,42 @@ assert_not_contains "$(cat "$TC_STATE/filters.wlan1")" "c0a82b05/ffffffff" "filt
 
 run_script qos_engine.sh clear-global >/dev/null 2>&1
 rm -f "$TC_STATE/qdisc.wlan1" "$STATE/data/qos.devices"
-out=$(run_script qos_engine.sh apply-device 192.168.43.5 256 wlan1 2>&1) && fail "device shaping applied without a hierarchy" || pass "device shaping refused without a hierarchy"
-assert_contains "$out" "global limit" "refusal explains the requirement"
+out=$(run_script qos_engine.sh apply-device 192.168.43.5 256 wlan1 2>&1) && pass "a device limit works with no global limit" || fail "standalone device limit failed: $out"
+assert_contains "$(cat "$TC_STATE/qdisc.wlan1")" "htb" "the htb tree was created on its own"
+assert_contains "$(cat "$TC_STATE/classes.wlan1")" "1Gbit" "the ceiling is far above any Wi-Fi rate, so other devices are not throttled"
+assert_contains "$(cat "$TC_STATE/classes.wlan1")" "256Kbit" "the device class carries its limit"
+assert_eq "$(sed -n 's/^MODE=//p' "$STATE/data/global.conf")" "devices-only" "the policy says per-device only, not a global limit"
+st=$(run_script qos_engine.sh status 2>&1)
+assert_contains "$st" "Saved policy: none (per-device limits only)" "status shows no global limit"
+assert_contains "$st" "Mode: devices-only" "status mode matches the live tree"
+run_script qos_engine.sh reconcile >/dev/null 2>&1
+assert_contains "$(cat "$STATE/log/scgkeg.log" 2>/dev/null; cat "$SCGKEG_LOG_FILE" 2>/dev/null)" "per-device htb tree ready" "the tree creation is logged"
+
+# A global limit later still works, and keeps the device class.
+run_script qos_engine.sh apply-global 512 wlan1 >/dev/null 2>&1 && pass "global limit on top of per-device works" || fail "global limit after devices failed"
+assert_contains "$(cat "$TC_STATE/classes.wlan1")" "512Kbit" "global rate installed"
+assert_contains "$(cat "$TC_STATE/classes.wlan1")" "256Kbit" "device class survived"
+assert_eq "$(sed -n 's/^MODE=//p' "$STATE/data/global.conf")" "global-htb" "mode switched to global-htb"
+# Clearing the global limit keeps the device limit.
+run_script qos_engine.sh clear-global >/dev/null 2>&1
+assert_contains "$(cat "$TC_STATE/qdisc.wlan1" 2>/dev/null)" "htb" "the tree stays while a device limit exists"
+assert_contains "$(cat "$TC_STATE/classes.wlan1")" "256Kbit" "device limit kept after clearing the global one"
+assert_eq "$(sed -n 's/^MODE=//p' "$STATE/data/global.conf")" "devices-only" "back to per-device only"
+# Removing the last device limit takes the tree down.
+run_script qos_engine.sh remove-device 192.168.43.5 >/dev/null 2>&1
+[ -f "$TC_STATE/qdisc.wlan1" ] && fail "the tree was left installed with no limits" || pass "removing the last device limit removes the tree"
+[ -f "$STATE/data/qos.owner" ] && fail "ownership record left behind" || pass "ownership record removed with the tree"
+# Clear all (device_manager) tears down too.
+run_script qos_engine.sh apply-device 192.168.43.5 256 wlan1 >/dev/null 2>&1
+run_script qos_engine.sh apply-device 192.168.43.6 128 wlan1 >/dev/null 2>&1
+run_script device_manager.sh clear >/dev/null 2>&1
+[ -f "$TC_STATE/qdisc.wlan1" ] && fail "clear all left the tree" || pass "clear all device limits tears the tree down"
+# A foreign root is still refused.
+printf 'qdisc netem 8001: root refcnt 2 limit 1000 delay 100ms\n' > "$TC_STATE/qdisc.wlan1"
+rm -f "$STATE/data/qos.owner" "$STATE/data/global.conf" "$STATE/data/qos.devices"
+run_script qos_engine.sh apply-device 192.168.43.5 256 wlan1 >/dev/null 2>&1 && fail "foreign root replaced by a device limit" || pass "a foreign root is still refused"
+assert_contains "$(cat "$TC_STATE/qdisc.wlan1")" "netem" "foreign qdisc untouched"
+rm -f "$TC_STATE/qdisc.wlan1"
 
 out=$(SCGKEG_TC_HTB_OVERRIDE=0 "$TEST_SH" "$PROJECT_ROOT/scripts/qos_engine.sh" apply-global 512 wlan1 2>&1) \
     && pass "tbf fallback applied" || fail "tbf fallback failed: $out"
@@ -218,5 +252,14 @@ assert_contains "$out" "on wlan2" "the message names the new interface"
 
 # Upload limit on an interface that has the clsact qdisc, no flowid sent.
 run_script qos_engine.sh apply-global-up 256 wlan2 >/dev/null 2>&1 && pass "upload police installs without a bad flowid" || fail "upload police failed: $(cat "$STATE/data/qos.error" 2>/dev/null)"
+
+# --- status never claims a mode the kernel is not running --------------
+rm -rf "$TC_STATE" "$STATE/data/qos.owner" "$STATE/data/global.conf" "$STATE/data/qos.devices"
+mkdir -p "$TC_STATE"
+printf 'LIMIT_KPS=256\nMODE=global-htb\nIFACE=wlan1\n' > "$STATE/data/global.conf"
+printf 'qdisc mq 0: dev wlan1 root\n' > "$TC_STATE/qdisc.wlan1"
+st=$(run_script qos_engine.sh status 2>&1)
+assert_contains "$st" "Mode: not applied (root: mq)" "an mq root is reported as not applied, not as global-htb"
+assert_contains "$st" "Saved mode: global-htb" "the saved mode is still visible"
 
 finish

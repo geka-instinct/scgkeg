@@ -217,15 +217,9 @@ ap_like_links() {
 }
 
 # Selection: the upstream and any cellular link are excluded first, then every
-# remaining candidate is scored on evidence. An explicit iface= in
-# settings.conf still wins, but nothing requires it.
+# remaining candidate is scored on evidence. No interface name is read from any
+# setting: the choice is made again on every call.
 select_iface() {
-    pinned=$(scgkeg_get_config "$SCGKEG_CONFIG_DIR/settings.conf" iface 2>/dev/null || true)
-    if [ -n "$pinned" ] && scgkeg_valid_iface "$pinned" && scgkeg_iface_exists "$pinned"; then
-        printf '%s\n' "$pinned"
-        return 0
-    fi
-
     upstream=$(default_route_iface 2>/dev/null || true)
 
     candidates=""

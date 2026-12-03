@@ -37,6 +37,7 @@ done
 
 normalise_rate() {
     case "$1" in
+        1000000kbit) printf '1Gbit\n' ;;
         *kbit) printf '%sKbit\n' "$(printf '%s' "$1" | sed 's/[kK]bit$//')" ;;
         *) printf '%s\n' "$1" ;;
     esac

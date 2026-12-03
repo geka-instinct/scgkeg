@@ -79,7 +79,7 @@
           <tbody id="deviceRows"><tr><td colspan="7">Loading…</td></tr></tbody>
         </table>
       </div>
-      <p class="hint">Per-device limits need iproute2 <code>tc</code> with htb support and a global limit first (it creates the htb hierarchy). BusyBox tc cannot do this, and the page says so instead of showing a fake success.</p>
+      <p class="hint">Per-device limits need iproute2 <code>tc</code> with htb support. A global limit is not required: the first device limit builds the htb tree by itself and every other device keeps full speed. BusyBox tc cannot do this, and the page says so instead of showing a fake success.</p>
     </div>
   </section>
 
