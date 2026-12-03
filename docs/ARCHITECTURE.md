@@ -166,15 +166,26 @@ kernel has no queueing discipline for inbound traffic: there is nothing to
 schedule. The only honest options are policing (drop above a rate) or an IFB
 device (redirect ingress to a virtual interface and shape there).
 
-v1.2.0 implements policing, because it needs no extra kernel modules:
+v1.2.0 implements policing, because it needs no extra kernel modules. How
+the ingress hook is addressed depends on what owns it (v1.3.4): Android
+attaches a shared clsact qdisc to the hotspot interface, and on clsact the
+filters take the bare `ingress` selector — `parent ffff:` is rejected with
+EINVAL there (verified on-device: Redmi Note 12 Pro 4G, kernel 4.14.357).
+A plain ingress qdisc the module installed itself keeps `parent ffff:`:
 
 ```
-tc qdisc add dev <if> handle ffff: ingress
-tc filter add dev <if> parent ffff: protocol ip prio 999 u32 match u32 0 0 \
-    police rate <kbps>kbit burst <bytes> drop
-tc filter add dev <if> parent ffff: protocol ip prio <10..99> u32 \
+tc qdisc add dev <if> handle ffff: ingress          # only when no hook exists
+tc filter add dev <if> ingress protocol ip prio 999 u32 match u32 0 0 \
+    police rate <kbps>kbit burst <bytes> drop       # shared clsact hook
+tc filter add dev <if> ingress protocol ip prio <10..99> u32 \
     match ip src <device>/32 police rate <kbps>kbit burst <bytes> drop
 ```
+
+`scgkeg_set_ingress_parent()` resolves the selector per interface, and every
+ingress filter command (install, verify, delete, status, doctor probe,
+diagnostic export) routes through it. Deletes use the matching form:
+`filter del dev <if> ingress pref N` on clsact, `parent ffff: prio N u32`
+on a plain ingress qdisc.
 
 Decisions that follow from it:
 
@@ -193,7 +204,7 @@ Decisions that follow from it:
 - **Reconcile.** Upload policy is reconciled independently of the download
   policy, because a user may cap only one direction. Reconcile only acts on
   drift, so a matching policy costs no `tc` calls and no flash writes.
-- **Drops are counted by the kernel.** `tc -s filter show dev <if> parent ffff:`
+- **Drops are counted by the kernel.** `tc -s filter show dev <if> ingress`
   reports dropped packets and bytes per slot, which is the raw material for
   per-device upload accounting in a later version.
 

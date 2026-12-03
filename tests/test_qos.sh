@@ -202,9 +202,9 @@ run_script qos_engine.sh clear-global-up >/dev/null 2>&1 && pass "clear-global-u
 up_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && up_count=$(grep -c police "$TC_STATE/ingressfilters.wlan1" || true)
 assert_eq "$up_count" "0" "no police filter remains after clear-global-up on shared clsact"
 assert_contains "$(cat "$TC_STATE/ingress.wlan1")" "clsact" "clsact qdisc still present after shared clear"
-grep -q 'filter del dev wlan1 parent ffff: prio 10 u32' "$TC_STATE/calls" && pass "per-device filter prio 10 deleted" || fail "per-device filter prio 10 not deleted"
-grep -q 'filter del dev wlan1 parent ffff: prio 11 u32' "$TC_STATE/calls" && pass "per-device filter prio 11 deleted" || fail "per-device filter prio 11 not deleted"
-grep -q 'filter del dev wlan1 parent ffff: prio 999 u32' "$TC_STATE/calls" && pass "catch-all filter prio 999 deleted" || fail "catch-all filter prio 999 not deleted"
+grep -q 'filter del dev wlan1 ingress pref 10' "$TC_STATE/calls" && pass "per-device filter prio 10 deleted" || fail "per-device filter prio 10 not deleted"
+grep -q 'filter del dev wlan1 ingress pref 11' "$TC_STATE/calls" && pass "per-device filter prio 11 deleted" || fail "per-device filter prio 11 not deleted"
+grep -q 'filter del dev wlan1 ingress pref 999' "$TC_STATE/calls" && pass "catch-all filter prio 999 deleted" || fail "catch-all filter prio 999 not deleted"
 grep -q 'qdisc del dev wlan1 ingress' "$TC_STATE/calls" \
     && fail "shared clear deleted the clsact qdisc" \
     || pass "shared clear did not delete the clsact qdisc"
@@ -223,14 +223,47 @@ run_script qos_engine.sh cleanup >/dev/null 2>&1
 up_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && up_count=$(grep -c police "$TC_STATE/ingressfilters.wlan1" || true)
 assert_eq "$up_count" "0" "no police filter remains after cleanup on shared clsact"
 assert_contains "$(cat "$TC_STATE/ingress.wlan1")" "clsact" "clsact qdisc still present after cleanup"
-grep -q 'filter del dev wlan1 parent ffff: prio 10 u32' "$TC_STATE/calls" && pass "cleanup deletes per-device filter prio 10" || fail "cleanup did not delete per-device filter prio 10"
-grep -q 'filter del dev wlan1 parent ffff: prio 11 u32' "$TC_STATE/calls" && pass "cleanup deletes per-device filter prio 11" || fail "cleanup did not delete per-device filter prio 11"
-grep -q 'filter del dev wlan1 parent ffff: prio 999 u32' "$TC_STATE/calls" && pass "cleanup deletes catch-all filter prio 999" || fail "cleanup did not delete catch-all filter prio 999"
+grep -q 'filter del dev wlan1 ingress pref 10' "$TC_STATE/calls" && pass "cleanup deletes per-device filter prio 10" || fail "cleanup did not delete per-device filter prio 10"
+grep -q 'filter del dev wlan1 ingress pref 11' "$TC_STATE/calls" && pass "cleanup deletes per-device filter prio 11" || fail "cleanup did not delete per-device filter prio 11"
+grep -q 'filter del dev wlan1 ingress pref 999' "$TC_STATE/calls" && pass "cleanup deletes catch-all filter prio 999" || fail "cleanup did not delete catch-all filter prio 999"
 grep -q 'qdisc del dev wlan1 ingress' "$TC_STATE/calls" \
     && fail "cleanup deleted the shared clsact qdisc" \
     || pass "cleanup did not delete the shared clsact qdisc"
 [ -f "$STATE/data/qos.owner.up" ] && fail "upload ownership survived cleanup on shared clsact" || pass "upload ownership removed by cleanup on shared clsact"
 [ -f "$STATE/data/qos.devices.up" ] && fail "device upload records survived cleanup on shared clsact" || pass "device upload records removed by cleanup on shared clsact"
+
+# --- the clsact hook takes the bare `ingress` selector --------------------
+# On-device, `parent ffff:` is rejected with EINVAL on Android's shared
+# clsact (Redmi Note 12 Pro 4G, kernel 4.14.357, tc iproute2-ss171113),
+# while `filter ... ingress ...` installs fine. Every ingress filter
+# command must use the selector that matches the hook; a plain ingress
+# qdisc keeps `parent ffff:`.
+printf 'qdisc clsact ffff: parent ffff:fff1\n' > "$TC_STATE/ingress.wlan1"
+rm -f "$TC_STATE/ingressfilters.wlan1" "$TC_STATE/calls" "$STATE/data/qos.owner.up" "$STATE/data/global.up.conf" "$STATE/data/qos.devices.up"
+run_script qos_engine.sh apply-global-up 512 wlan1 >/dev/null 2>&1 && pass "global upload applies on clsact" || fail "global upload failed on clsact"
+grep -q 'filter replace dev wlan1 ingress protocol ip prio 999' "$TC_STATE/calls" && pass "global upload install uses the ingress selector on clsact" || fail "global upload install did not use the ingress selector on clsact"
+grep -q 'filter replace dev wlan1 parent ffff:' "$TC_STATE/calls" && fail "global upload install used parent ffff: on clsact" || pass "global upload install never uses parent ffff: on clsact"
+run_script qos_engine.sh apply-device-up 192.168.43.5 128 wlan1 >/dev/null 2>&1 && pass "device upload applies on clsact" || fail "device upload failed on clsact"
+grep -q 'filter replace dev wlan1 ingress protocol ip prio 10' "$TC_STATE/calls" && pass "device upload install uses the ingress selector on clsact" || fail "device upload install did not use the ingress selector on clsact"
+grep -q 'filter replace dev wlan1 parent ffff:' "$TC_STATE/calls" && fail "device upload install used parent ffff: on clsact" || pass "device upload install never uses parent ffff: on clsact"
+# Verification reads back through the same selector.
+grep -q 'filter show dev wlan1 ingress' "$TC_STATE/calls" && pass "upload verification reads through the ingress selector" || fail "upload verification did not use the ingress selector"
+
+# A plain ingress qdisc the module installed itself keeps `parent ffff:`.
+printf 'qdisc ingress ffff: parent ffff:fff1\n' > "$TC_STATE/ingress.wlan1"
+rm -f "$TC_STATE/ingressfilters.wlan1" "$TC_STATE/calls" "$STATE/data/qos.owner.up" "$STATE/data/global.up.conf" "$STATE/data/qos.devices.up"
+run_script qos_engine.sh apply-global-up 512 wlan1 >/dev/null 2>&1 && pass "global upload applies on a plain ingress qdisc" || fail "global upload failed on a plain ingress qdisc"
+grep -q 'filter replace dev wlan1 parent ffff: protocol ip prio 999' "$TC_STATE/calls" && pass "plain ingress qdisc keeps parent ffff:" || fail "plain ingress qdisc did not keep parent ffff:"
+grep -q 'filter replace dev wlan1 ingress protocol ip prio 999' "$TC_STATE/calls" && fail "plain ingress qdisc was addressed with the ingress selector" || pass "plain ingress qdisc never uses the ingress selector"
+
+# remove-device-up deletes through the same selector on clsact.
+printf 'qdisc clsact ffff: parent ffff:fff1\n' > "$TC_STATE/ingress.wlan1"
+rm -f "$TC_STATE/ingressfilters.wlan1" "$TC_STATE/calls" "$STATE/data/qos.devices.up"
+run_script qos_engine.sh apply-device-up 192.168.43.5 128 wlan1 >/dev/null 2>&1 && pass "device upload applies before removal" || fail "device upload failed before removal"
+rm -f "$TC_STATE/calls"
+run_script qos_engine.sh remove-device-up 192.168.43.5 >/dev/null 2>&1 && pass "remove-device-up succeeds on clsact" || fail "remove-device-up failed on clsact"
+grep -q 'filter del dev wlan1 ingress pref 10' "$TC_STATE/calls" && pass "remove-device-up deletes via the ingress selector" || fail "remove-device-up did not delete via the ingress selector"
+assert_not_contains "$(cat "$TC_STATE/ingressfilters.wlan1" 2>/dev/null)" "192.168.43.5" "device upload filter gone after remove-device-up"
 
 # tc stderr must not land in a world-readable file.
 if command -v stat >/dev/null 2>&1; then
