@@ -21,7 +21,9 @@ for bad in "" "0" "abc" "10T" "1.2.3M" "-5" "512kk"; do
 done
 
 assert_eq "$(scgkeg_burst_bytes 1024)" "3072" "burst scales with rate"
-assert_eq "$(scgkeg_burst_bytes 100)" "3000" "burst has a floor"
+assert_eq "$(scgkeg_burst_bytes 100)" "1500" "burst floor is one MTU packet"
+assert_eq "$(scgkeg_burst_bytes 1)" "1500" "a 1 kbit/s soft-block cannot burst 24 kbit"
+assert_eq "$(scgkeg_burst_bytes 256)" "1500" "256 kbit/s burst is one MTU packet"
 
 scgkeg_valid_ipv4 192.168.43.5 && pass "valid IPv4 accepted" || fail "valid IPv4 rejected"
 for bad in "" "192.168.43" "192.168.43.5.1" "999.1.1.1" "a.b.c.d"; do

@@ -380,12 +380,19 @@ scgkeg_epoch_ymd() {
         printf "%04d-%02d-%02d\n", y, m, d }'
 }
 
-# Burst sized for roughly 20 ms of traffic, clamped to sane bounds. The old
-# fixed 16 kbit burst throttled anything above a few hundred kbit/s.
+# Burst sized for roughly 24 ms of traffic (kbps * 3 bytes), clamped to sane
+# bounds. The floor is one full-size packet (1500 bytes, one MTU), not 3000:
+# a 1 kbit/s soft-block with a 3000-byte burst could pass 24 kbit in a single
+# burst, so a short transfer ran at full speed before the bucket refilled.
+# A 1500-byte floor still lets one MTU-sized packet through — a smaller floor
+# would drop a full-size packet for exceeding the burst alone — while the
+# average rate over any longer window is still the configured rate, because
+# the bucket refills at that rate. Normal rates are unchanged in practice:
+# 256 kbit/s gives 1500 bytes (~47 ms of traffic), 1 Mbit/s gives 3072.
 scgkeg_burst_bytes() {
     kbps="${1:-0}"
     burst=$((kbps * 3))
-    [ "$burst" -lt 3000 ] && burst=3000
+    [ "$burst" -lt 1500 ] && burst=1500
     [ "$burst" -gt 2000000 ] && burst=2000000
     printf '%s\n' "$burst"
 }
