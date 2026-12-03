@@ -167,6 +167,57 @@ run_script qos_engine.sh clear-global-up >/dev/null 2>&1
 grep -q 'qdisc del dev wlan1 ingress' "$TC_STATE/calls" \
     && fail "clear-global-up deleted Android's clsact" \
     || pass "clear-global-up leaves clsact in place"
+assert_not_contains "$(cat "$TC_STATE/ingressfilters.wlan1" 2>/dev/null)" "police" "clear-global-up deletes the module police filter on shared clsact"
+assert_contains "$(cat "$TC_STATE/ingress.wlan1")" "clsact" "clsact qdisc still present after clear-global-up"
+[ -f "$STATE/data/qos.owner.up" ] && fail "upload ownership survived clear-global-up on clsact" || pass "upload ownership removed on shared clsact"
+[ -f "$STATE/data/global.up.conf" ] && fail "upload policy survived clear-global-up on clsact" || pass "upload policy removed on shared clsact"
+
+# --- shared clsact: clear must delete every module police filter ---------
+# The bug this guards: the old shared branch logged the filters as gone and
+# deleted the state files without deleting anything, orphaning the global
+# (prio 999) and per-device (prio 10-99) police filters in the kernel.
+printf 'qdisc clsact ffff: parent ffff:fff1\n' > "$TC_STATE/ingress.wlan1"
+rm -f "$TC_STATE/ingressfilters.wlan1" "$TC_STATE/calls"
+run_script qos_engine.sh apply-global-up 256 wlan1 >/dev/null 2>&1 && pass "shared-clsact global upload applied" || fail "shared-clsact global upload failed"
+run_script qos_engine.sh apply-device-up 192.168.43.5 128 wlan1 >/dev/null 2>&1 && pass "shared-clsact device upload applied" || fail "shared-clsact device upload failed"
+run_script qos_engine.sh apply-device-up 192.168.43.6 64 wlan1 >/dev/null 2>&1 && pass "shared-clsact second device upload applied" || fail "shared-clsact second device upload failed"
+up_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && up_count=$(grep -c police "$TC_STATE/ingressfilters.wlan1" || true)
+assert_eq "$up_count" "3" "global plus two device police filters installed on clsact"
+
+rm -f "$TC_STATE/calls"
+run_script qos_engine.sh clear-global-up >/dev/null 2>&1 && pass "clear-global-up succeeds on shared clsact" || fail "clear-global-up failed on shared clsact"
+up_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && up_count=$(grep -c police "$TC_STATE/ingressfilters.wlan1" || true)
+assert_eq "$up_count" "0" "no police filter remains after clear-global-up on shared clsact"
+assert_contains "$(cat "$TC_STATE/ingress.wlan1")" "clsact" "clsact qdisc still present after shared clear"
+grep -q 'filter del dev wlan1 parent ffff: prio 10 u32' "$TC_STATE/calls" && pass "per-device filter prio 10 deleted" || fail "per-device filter prio 10 not deleted"
+grep -q 'filter del dev wlan1 parent ffff: prio 11 u32' "$TC_STATE/calls" && pass "per-device filter prio 11 deleted" || fail "per-device filter prio 11 not deleted"
+grep -q 'filter del dev wlan1 parent ffff: prio 999 u32' "$TC_STATE/calls" && pass "catch-all filter prio 999 deleted" || fail "catch-all filter prio 999 not deleted"
+grep -q 'qdisc del dev wlan1 ingress' "$TC_STATE/calls" \
+    && fail "shared clear deleted the clsact qdisc" \
+    || pass "shared clear did not delete the clsact qdisc"
+[ -f "$STATE/data/qos.owner.up" ] && fail "upload ownership survived shared clear" || pass "upload ownership removed by shared clear"
+[ -f "$STATE/data/global.up.conf" ] && fail "upload policy survived shared clear" || pass "upload policy removed by shared clear"
+[ -f "$STATE/data/qos.devices.up" ] && fail "device upload records survived shared clear" || pass "device upload records removed by shared clear"
+
+# Same setup again, then cleanup() must leave no module upload filter either.
+printf 'qdisc clsact ffff: parent ffff:fff1\n' > "$TC_STATE/ingress.wlan1"
+rm -f "$TC_STATE/ingressfilters.wlan1" "$TC_STATE/calls"
+run_script qos_engine.sh apply-global-up 256 wlan1 >/dev/null 2>&1
+run_script qos_engine.sh apply-device-up 192.168.43.5 128 wlan1 >/dev/null 2>&1
+run_script qos_engine.sh apply-device-up 192.168.43.6 64 wlan1 >/dev/null 2>&1
+rm -f "$TC_STATE/calls"
+run_script qos_engine.sh cleanup >/dev/null 2>&1
+up_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && up_count=$(grep -c police "$TC_STATE/ingressfilters.wlan1" || true)
+assert_eq "$up_count" "0" "no police filter remains after cleanup on shared clsact"
+assert_contains "$(cat "$TC_STATE/ingress.wlan1")" "clsact" "clsact qdisc still present after cleanup"
+grep -q 'filter del dev wlan1 parent ffff: prio 10 u32' "$TC_STATE/calls" && pass "cleanup deletes per-device filter prio 10" || fail "cleanup did not delete per-device filter prio 10"
+grep -q 'filter del dev wlan1 parent ffff: prio 11 u32' "$TC_STATE/calls" && pass "cleanup deletes per-device filter prio 11" || fail "cleanup did not delete per-device filter prio 11"
+grep -q 'filter del dev wlan1 parent ffff: prio 999 u32' "$TC_STATE/calls" && pass "cleanup deletes catch-all filter prio 999" || fail "cleanup did not delete catch-all filter prio 999"
+grep -q 'qdisc del dev wlan1 ingress' "$TC_STATE/calls" \
+    && fail "cleanup deleted the shared clsact qdisc" \
+    || pass "cleanup did not delete the shared clsact qdisc"
+[ -f "$STATE/data/qos.owner.up" ] && fail "upload ownership survived cleanup on shared clsact" || pass "upload ownership removed by cleanup on shared clsact"
+[ -f "$STATE/data/qos.devices.up" ] && fail "device upload records survived cleanup on shared clsact" || pass "device upload records removed by cleanup on shared clsact"
 
 # tc stderr must not land in a world-readable file.
 if command -v stat >/dev/null 2>&1; then

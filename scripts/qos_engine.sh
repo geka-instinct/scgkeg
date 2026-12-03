@@ -540,19 +540,104 @@ TS=$(scgkeg_now)" || return 1
     return 0
 )
 
+# True when no filter at a prio this module owns (10-99 per-device, 999
+# catch-all) is left on the ingress hook. Filters at other prios belong to
+# Android or another tool and are left alone.
+ingress_police_filters_gone() (
+    iface="$1"
+    scgkeg_valid_iface "$iface" || return 1
+    listing=$(scgkeg_tc filter show dev "$iface" parent "$SCGKEG_INGRESS_HANDLE" 2>/dev/null | scgkeg_strip_noise)
+    [ -n "$listing" ] || return 0
+    printf '%s\n' "$listing" | "$SCGKEG_GREP" -Eqi "(pref|prio)[[:space:]]+([1-9][0-9]|999)([[:space:]]|$)" && return 1
+    return 0
+)
+
+# Standalone removal of the module's own upload police filters. Reads all
+# upload records (DEVICE_UP_FILE plus the owner interface in $1), deletes
+# the catch-all filter and each per-device filter by its recorded
+# iface/prio, and verifies from `tc filter show` that no SCGKEG police
+# filter remains. It never deletes a qdisc — a shared clsact hook belongs
+# to Android — and it deletes no ownership or state file itself; callers
+# drop the state files only after this returns 0. A filter is only deleted
+# when `filter show` still lists it, so a filter the kernel already
+# dropped (reboot, netd) does not fail the removal. Clear and Uninstall
+# share this one path (clear_global_up() and cleanup() both call it).
+remove_owned_upload_filters() (
+    owner="${1:-}"
+    if [ -f "$DEVICE_UP_FILE" ]; then
+        while IFS='|' read -r dip dkbps dprio dif dts; do
+            [ -n "$dip" ] || continue
+            [ -n "$dif" ] || continue
+            scgkeg_iface_exists "$dif" || continue
+            ingress_present "$dif" || continue
+            listing=$(scgkeg_tc filter show dev "$dif" parent "$SCGKEG_INGRESS_HANDLE" 2>/dev/null | scgkeg_strip_noise)
+            printf '%s\n' "$listing" | "$SCGKEG_GREP" -Eqi "(pref|prio)[[:space:]]+$dprio([[:space:]]|$)" || continue
+            scgkeg_tc filter del dev "$dif" parent "$SCGKEG_INGRESS_HANDLE" prio "$dprio" u32 2>"$ERROR_FILE" || {
+                write_error "failed to delete upload police filter prio $dprio for $dip on $dif: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
+                return 1
+            }
+        done < "$DEVICE_UP_FILE"
+    fi
+    if [ -n "$owner" ] && scgkeg_iface_exists "$owner" && ingress_present "$owner"; then
+        listing=$(scgkeg_tc filter show dev "$owner" parent "$SCGKEG_INGRESS_HANDLE" 2>/dev/null | scgkeg_strip_noise)
+        if printf '%s\n' "$listing" | "$SCGKEG_GREP" -Eqi "(pref|prio)[[:space:]]+$SCGKEG_INGRESS_GLOBAL_PRIO([[:space:]]|$)"; then
+            scgkeg_tc filter del dev "$owner" parent "$SCGKEG_INGRESS_HANDLE" prio "$SCGKEG_INGRESS_GLOBAL_PRIO" u32 2>"$ERROR_FILE" || {
+                write_error "failed to delete upload police filter prio $SCGKEG_INGRESS_GLOBAL_PRIO on $owner: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
+                return 1
+            }
+        fi
+    fi
+    # Verify only after every deletion (device and catch-all): checking
+    # between them would always fail while the catch-all is still installed.
+    # A while loop over a pipe would run in a subshell and swallow the
+    # return, so the interface list goes through a temp file.
+    ifaces_list="${DEVICE_UP_FILE}.ifaces.$$"
+    if [ -f "$DEVICE_UP_FILE" ]; then
+        "$SCGKEG_AWK" -F'|' '!seen[$4]++ && $4 != "" { print $4 }' "$DEVICE_UP_FILE" > "$ifaces_list" 2>/dev/null || : > "$ifaces_list"
+    else
+        : > "$ifaces_list" 2>/dev/null || true
+    fi
+    [ -n "$owner" ] && printf '%s\n' "$owner" >> "$ifaces_list" 2>/dev/null
+    while IFS= read -r dif; do
+        [ -n "$dif" ] || continue
+        scgkeg_iface_exists "$dif" || continue
+        ingress_present "$dif" || continue
+        if ! ingress_police_filters_gone "$dif"; then
+            write_error "upload police filters still present on $dif after removal"
+            "$SCGKEG_RM" -f "$ifaces_list" 2>/dev/null || true
+            return 1
+        fi
+    done < "$ifaces_list"
+    "$SCGKEG_RM" -f "$ifaces_list" 2>/dev/null || true
+    return 0
+)
+
 clear_global_up() (
     iface=$(scgkeg_get_config "$OWNER_UP_FILE" iface 2>/dev/null || true)
     if [ -n "$iface" ] && scgkeg_iface_exists "$iface" && ingress_present "$iface"; then
         if ingress_shared "$iface"; then
             # clsact belongs to Android; removing it would break netd's own
-            # filters. The module's police filters are already gone.
-            scgkeg_log "upload policy removed: iface=$iface (clsact left in place)"
+            # filters, so the qdisc stays — but the module's own police
+            # filters must still be deleted one by one and verified gone
+            # before any state file is touched. Deleting the records first
+            # would orphan the filters in the kernel.
+            if ! remove_owned_upload_filters "$iface"; then
+                return 1
+            fi
+            scgkeg_log "upload policy removed: iface=$iface (clsact left in place, module filters deleted)"
         else
             scgkeg_tc qdisc del dev "$iface" ingress 2>/dev/null || {
                 write_error "failed to remove ingress qdisc from $iface"
                 return 1
             }
             scgkeg_log "upload policy removed: iface=$iface"
+        fi
+    elif [ -z "$iface" ] && [ -f "$DEVICE_UP_FILE" ]; then
+        # No ownership record, but per-device upload records survive: remove
+        # the filters they name, on the interface each record names, without
+        # touching any qdisc (nothing proves which one is ours).
+        if ! remove_owned_upload_filters ""; then
+            return 1
         fi
     fi
     "$SCGKEG_RM" -f "$OWNER_UP_FILE" "$POLICY_UP_FILE" "$DEVICE_UP_FILE" 2>/dev/null || true
@@ -803,7 +888,23 @@ cleanup() (
     fi
     "$SCGKEG_RM" -f "$DEVICE_FILE" 2>/dev/null || true
     clear_global
-    clear_global_up
+    # Upload: Clear and Uninstall share remove_owned_upload_filters() as
+    # the removal path. On a shared clsact hook the filters are removed
+    # here, while DEVICE_UP_FILE still exists, and the upload state files
+    # are dropped only after verification has passed; uninstall.sh keeps
+    # the state and writes cleanup.pending when this fails, so a later
+    # reinstall can retry. On a private ingress qdisc the whole qdisc
+    # (filters included) is removed by clear_global_up().
+    up_iface=$(scgkeg_get_config "$OWNER_UP_FILE" iface 2>/dev/null || true)
+    if [ -n "$up_iface" ] && scgkeg_iface_exists "$up_iface" && ingress_present "$up_iface" && ingress_shared "$up_iface"; then
+        if ! remove_owned_upload_filters "$up_iface"; then
+            write_error "cleanup could not remove the module upload police filters from $up_iface; upload state kept"
+            return 1
+        fi
+        "$SCGKEG_RM" -f "$OWNER_UP_FILE" "$POLICY_UP_FILE" "$DEVICE_UP_FILE" 2>/dev/null || true
+    else
+        clear_global_up
+    fi
     "$SCGKEG_RM" -f "$DEVICE_FILE" "$ERROR_FILE" "$BIND_FILE" "$SCGKEG_DATA_DIR/timers.conf" 2>/dev/null || true
     return 0
 )

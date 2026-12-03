@@ -22,6 +22,20 @@
   (soft-block). Police filters and the TBF root use a separate
   `scgkeg_police_burst_bytes()` with a 3000-byte floor, because a bucket
   below ~2 MTU drops full-size packets on an otherwise idle link.
+- **Shared-clsact upload cleanup no longer orphans police filters.**
+  `clear_global_up()` on Android's shared clsact hook logged the module's
+  police filters as gone and deleted the ownership, policy and device
+  records without deleting anything, so the global (prio 999) and
+  per-device (prio 10-99) upload filters kept dropping packets after a
+  clear or an uninstall. A standalone `remove_owned_upload_filters()`
+  now deletes the module's own filters one by one (per-device first, then
+  the catch-all), verifies from `tc filter show` that none of its prios
+  remain, and never touches the clsact qdisc or any state file itself;
+  `clear_global_up()` and `cleanup()` share it, so Clear and Uninstall
+  take the same removal path, and the state files are deleted only after
+  verification passes. A filter that refuses to go keeps the records and
+  fails the clear (uninstall keeps the state and writes
+  `cleanup.pending` for a later retry).
 - **HTB ceiling and quantum.** The devices-only ceiling was 1 Gbit/s,
   which forced a leaf quantum far above one MTU and the kernel logged
   "quantum of class ... is big" (seen in the v1.3.0 diagnostic). The
