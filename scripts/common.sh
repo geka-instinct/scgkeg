@@ -46,9 +46,24 @@ KSU_BUSYBOX="${KSU_BUSYBOX:-/data/adb/ksu/bin/busybox}"
 SCGKEG_ROOT_HANDLE="${SCGKEG_ROOT_HANDLE:-1:}"
 SCGKEG_TOTAL_CLASS="${SCGKEG_TOTAL_CLASS:-1}"
 SCGKEG_GLOBAL_CLASS="${SCGKEG_GLOBAL_CLASS:-10}"
-# Ceiling of the htb tree when only per-device limits exist: 1 Gbit/s, far above
-# any Wi-Fi link, so devices without a limit are never throttled.
-SCGKEG_UNLIMITED_KBPS="${SCGKEG_UNLIMITED_KBPS:-1000000}"
+# Ceiling of the htb tree when only per-device limits exist: 100 Mbit/s.
+# The old 1 Gbit/s ceiling forced a quantum far above one MTU (rate/r2q),
+# which the kernel logs as "quantum of class ... is big". 100 Mbit/s is
+# still far above the uplink a tethered phone realistically carries (mobile
+# data or the phone's own Wi-Fi), so devices without a limit are not
+# throttled in practice — but it is a real ceiling: on a genuinely faster
+# link an unlimited device in devices-only mode is capped at 100 Mbit/s.
+# A global limit is unaffected (it sets its own rate). See also
+# SCGKEG_HTB_QUANTUM_BYTES and scgkeg_r2q_for().
+SCGKEG_UNLIMITED_KBPS="${SCGKEG_UNLIMITED_KBPS:-100000}"
+# Explicit quantum (bytes) written on every htb class this module installs.
+# The kernel derives a leaf class quantum as rate/r2q and warns when it is
+# under 1000 bytes ("small") or far above one MTU ("big"); one r2q cannot
+# satisfy both a 100 Mbit/s total class and a 200 kbit/s device class at
+# once, so the class quantum is set explicitly to ~1 MTU instead. When a
+# quantum is supplied the kernel uses it verbatim and skips that warning
+# check, so leaf classes stay quiet at any rate.
+SCGKEG_HTB_QUANTUM_BYTES="${SCGKEG_HTB_QUANTUM_BYTES:-1500}"
 SCGKEG_DEVICE_MINOR_BASE="${SCGKEG_DEVICE_MINOR_BASE:-100}"
 SCGKEG_DEVICE_MINOR_MAX="${SCGKEG_DEVICE_MINOR_MAX:-999}"
 
@@ -365,9 +380,11 @@ scgkeg_is_default_qdisc() {
 }
 
 # Calendar day (UTC, YYYY-MM-DD) of an epoch, by arithmetic: Android's toybox
-# date has no portable epoch-to-day option.
+# date has no portable epoch-to-day option. Uses $SCGKEG_AWK (the resolved
+# awk), not a bare `awk`: on a phone the command may only exist through the
+# KernelSU BusyBox shim, and a bare name would miss it.
 scgkeg_epoch_ymd() {
-    awk -v t="${1:-0}" 'BEGIN {
+    "$SCGKEG_AWK" -v t="${1:-0}" 'BEGIN {
         z = int(t / 86400) + 719468
         era = int(z / 146097); doe = z - era * 146097
         yoe = int((doe - int(doe / 1460) + int(doe / 36524) - int(doe / 146096)) / 365)
@@ -380,9 +397,31 @@ scgkeg_epoch_ymd() {
         printf "%04d-%02d-%02d\n", y, m, d }'
 }
 
-# Burst sized for roughly 20 ms of traffic, clamped to sane bounds. The old
-# fixed 16 kbit burst throttled anything above a few hundred kbit/s.
+# Burst for HTB classes, sized for roughly 24 ms of traffic (kbps * 3
+# bytes), clamped to sane bounds. The floor is one full-size packet
+# (1500 bytes, one MTU), not 3000: a 1 kbit/s soft-block with a 3000-byte
+# burst could pass 24 kbit in a single burst, so a short transfer ran at
+# full speed before the bucket refilled. A 1500-byte floor still lets one
+# MTU-sized packet through — a smaller floor would drop a full-size packet
+# for exceeding the burst alone — while the average rate over any longer
+# window is still the configured rate, because the bucket refills at that
+# rate. Normal rates are unchanged in practice: 256 kbit/s gives 1500
+# bytes (~47 ms of traffic), 1 Mbit/s gives 3072. Police filters and the
+# TBF root do NOT use this function — see scgkeg_police_burst_bytes().
 scgkeg_burst_bytes() {
+    kbps="${1:-0}"
+    burst=$((kbps * 3))
+    [ "$burst" -lt 1500 ] && burst=1500
+    [ "$burst" -gt 2000000 ] && burst=2000000
+    printf '%s\n' "$burst"
+}
+
+# Burst for police filters and the TBF root. Same formula (kbps * 3 bytes),
+# but the floor is 3000 bytes, not one MTU: police and TBF drop or delay
+# packets that exceed the burst, so a bucket below ~2 MTU breaks full-size
+# packets on an otherwise idle link. Soft-block is an HTB class, so its
+# burst still comes from scgkeg_burst_bytes() above.
+scgkeg_police_burst_bytes() {
     kbps="${1:-0}"
     burst=$((kbps * 3))
     [ "$burst" -lt 3000 ] && burst=3000
@@ -421,13 +460,33 @@ scgkeg_duration_seconds() {
 }
 
 # Remove the record for one scope/key (a no-op when there is none).
+#
+# Locking: the timer file is shared state. Callers that already hold the
+# state lock (timers.sh dispatch, qos_engine.sh dispatch) inherit
+# SCGKEG_LOCK_HELD=1, so the take below is a no-op for them — including a
+# qos() child and a pipeline subshell, which inherit the flag. A caller with
+# no lock takes one for this single update and releases it again, so the
+# lock is never left behind by this helper itself.
 scgkeg_timer_drop() {
+    _drop_took=0
+    if [ "${SCGKEG_LOCK_HELD:-}" != "1" ]; then
+        scgkeg_lock_take 2>/dev/null || return 1
+        _drop_took=1
+    fi
+    _drop_rc=0
     file=$(scgkeg_timers_file)
-    [ -f "$file" ] || return 0
-    "$SCGKEG_AWK" -F'|' -v s="$1" -v k="$2" '!($1 == s && $2 == k)' "$file" > "$file.new" 2>/dev/null || { "$SCGKEG_RM" -f "$file.new" 2>/dev/null; return 1; }
-    "$SCGKEG_MV" -f "$file.new" "$file" 2>/dev/null || return 1
-    [ -s "$file" ] || "$SCGKEG_RM" -f "$file" 2>/dev/null
-    return 0
+    if [ -f "$file" ]; then
+        if ! "$SCGKEG_AWK" -F'|' -v s="$1" -v k="$2" '!($1 == s && $2 == k)' "$file" > "$file.new" 2>/dev/null; then
+            "$SCGKEG_RM" -f "$file.new" 2>/dev/null
+            _drop_rc=1
+        elif ! "$SCGKEG_MV" -f "$file.new" "$file" 2>/dev/null; then
+            _drop_rc=1
+        else
+            [ -s "$file" ] || "$SCGKEG_RM" -f "$file" 2>/dev/null
+        fi
+    fi
+    [ "$_drop_took" = "1" ] && scgkeg_lock_release
+    return "$_drop_rc"
 }
 
 # A manual change cancels the timer that would later overwrite it. The timer
@@ -438,11 +497,26 @@ scgkeg_timer_cancel_manual() {
 }
 
 # A device limit follows the device: the timer of a moved limit keeps running.
+# Locking is the same as scgkeg_timer_drop: a no-op when the caller already
+# holds the lock, otherwise a take-and-release around this one update.
 scgkeg_timer_rekey() {
+    _rekey_took=0
+    if [ "${SCGKEG_LOCK_HELD:-}" != "1" ]; then
+        scgkeg_lock_take 2>/dev/null || return 1
+        _rekey_took=1
+    fi
+    _rekey_rc=0
     file=$(scgkeg_timers_file)
-    [ -f "$file" ] || return 0
-    "$SCGKEG_AWK" -F'|' -v OFS='|' -v s="$1" -v o="$2" -v n="$3" '$1 == s && $2 == o { $2 = n } { print }' "$file" > "$file.new" 2>/dev/null || { "$SCGKEG_RM" -f "$file.new" 2>/dev/null; return 1; }
-    "$SCGKEG_MV" -f "$file.new" "$file" 2>/dev/null
+    if [ -f "$file" ]; then
+        if ! "$SCGKEG_AWK" -F'|' -v OFS='|' -v s="$1" -v o="$2" -v n="$3" '$1 == s && $2 == o { $2 = n } { print }' "$file" > "$file.new" 2>/dev/null; then
+            "$SCGKEG_RM" -f "$file.new" 2>/dev/null
+            _rekey_rc=1
+        elif ! "$SCGKEG_MV" -f "$file.new" "$file" 2>/dev/null; then
+            _rekey_rc=1
+        fi
+    fi
+    [ "$_rekey_took" = "1" ] && scgkeg_lock_release
+    return "$_rekey_rc"
 }
 
 # --- Verification helpers ------------------------------------------------
@@ -505,15 +579,50 @@ scgkeg_rate_text_matches() {
     [ "$diff" -le 1 ] 2>/dev/null
 }
 
+# Global (non-link-local) IPv6 neighbours from the client snapshot, one
+# "mac|address" per line. Link-local fe80::/10 and ::1 cannot carry internet
+# traffic, so they are not listed. Per-device and global limits match IPv4
+# only, so traffic from these addresses is unshaped: the doctor and the
+# engine status warn about them instead of letting a limit look complete.
+# Full IPv6 shaping is intentionally not implemented here — the tc test
+# double prints every filter as protocol ip and cannot cover a
+# protocol ipv6 / match ip6 dst filter, so an IPv6 filter would ship
+# untested and could break the IPv4 path it shares. See ARCHITECTURE.md.
+scgkeg_ipv6_unshaped() {
+    [ -f "$SCGKEG_DATA_DIR/clients.snapshot" ] || return 0
+    "$SCGKEG_AWK" -F'|' '$5 == "ipv6" && $3 != "FAILED" && $3 != "INCOMPLETE" && tolower($1) !~ /^fe[89ab][0-9a-f]:/ && tolower($1) != "::1" { print tolower($2) "|" $1 }' \
+        "$SCGKEG_DATA_DIR/clients.snapshot" 2>/dev/null || true
+}
+
 # r2q sets the HTB quantum (rate / r2q bytes). Aiming the quantum at one MTU
-# keeps the kernel from logging "quantum of class ... is big".
+# keeps the kernel from logging "quantum of class ... is big". The cap is
+# 10000, not 1000: at the 100 Mbit/s devices-only ceiling the r2q that aims
+# at ~1500 bytes is 8333, and a 1000 cap would leave a 12500-byte quantum.
+# r2q alone still cannot satisfy every class in one tree (a 200 kbit/s leaf
+# under an r2q of 8333 would get a ~3-byte quantum), which is why every class
+# this module installs also carries an explicit quantum (see
+# SCGKEG_HTB_QUANTUM_BYTES); r2q stays the sane default for anything that
+# does not get one.
 scgkeg_r2q_for() {
     kbps="${1:-0}"
     scgkeg_valid_uint "$kbps" || { printf '10\n'; return 0; }
     r2q=$(( (kbps * 1000 / 8) / 1500 ))
     [ "$r2q" -lt 1 ] && r2q=1
-    [ "$r2q" -gt 1000 ] && r2q=1000
+    [ "$r2q" -gt 10000 ] && r2q=10000
     printf '%s\n' "$r2q"
+}
+
+# Leaf quantum in bytes for a class at KBPS under R2Q: rate_bytes / r2q.
+# Used by the tests to judge an r2q choice against the kernel's no-warning
+# band (1000..60000 bytes per the HTB manual; newer kernels only warn above
+# 200000, so the 60000 bound is the stricter one).
+scgkeg_htb_quantum_bytes() {
+    kbps="${1:-0}"
+    r2q="${2:-10}"
+    scgkeg_valid_uint "$kbps" || { printf '0\n'; return 0; }
+    scgkeg_valid_uint "$r2q" || r2q=10
+    [ "$r2q" -lt 1 ] && r2q=1
+    printf '%s\n' $(( (kbps * 1000 / 8) / r2q ))
 }
 
 # One class record from tc, noise removed.

@@ -55,6 +55,31 @@ umask 077
 
 scgkeg_init_state || exit 1
 
+# Per-process cache file for iface_from_state() (see that function). The
+# exit trap below removes it; prune_iface_cache() removes files left by
+# processes that died without running their trap (SIGKILL), keyed on a pid
+# that is no longer alive.
+SCGKEG_IFACE_CACHE_FILE="$SCGKEG_RUN_DIR/iface.$$.cache"
+
+prune_iface_cache() {
+    for cache_file in "$SCGKEG_RUN_DIR"/iface.*.cache; do
+        [ -e "$cache_file" ] || continue
+        [ "$cache_file" = "$SCGKEG_IFACE_CACHE_FILE" ] && continue
+        cache_name=${cache_file##*/iface.}
+        cache_pid=${cache_name%.cache}
+        scgkeg_valid_uint "$cache_pid" || continue
+        "$SCGKEG_KILL" -0 "$cache_pid" 2>/dev/null || \
+            "$SCGKEG_RM" -f "$cache_file" 2>/dev/null || true
+    done
+}
+prune_iface_cache
+
+qos_cleanup_exit() {
+    "$SCGKEG_RM" -f "$SCGKEG_IFACE_CACHE_FILE" 2>/dev/null || true
+    scgkeg_lock_release
+}
+trap 'qos_cleanup_exit' EXIT INT TERM HUP
+
 POLICY_FILE="$SCGKEG_DATA_DIR/global.conf"
 DEVICE_FILE="$SCGKEG_DATA_DIR/qos.devices"
 OWNER_FILE="$SCGKEG_DATA_DIR/qos.owner"
@@ -112,12 +137,30 @@ require_tc() {
 }
 
 iface_from_state() (
+    # One hotspot detect per process. This used to run `hotspot.sh detect`
+    # on every call — and it is called from apply, status, reconcile and
+    # every ingress lookup, so one command could detect half a dozen times.
+    # The result is cached in a file named after this process ($$ is the same
+    # in every subshell of this process), read back with the shell's `read`
+    # builtin (no new process), and removed on exit. A new process
+    # re-detects, so nothing goes stale across cycles. A cached name that no
+    # longer exists is dropped and detection runs again.
+    if [ -f "$SCGKEG_IFACE_CACHE_FILE" ]; then
+        IFS= read -r iface < "$SCGKEG_IFACE_CACHE_FILE" 2>/dev/null || iface=""
+        iface=$(scgkeg_trim "$iface")
+        if scgkeg_iface_exists "$iface"; then
+            printf '%s\n' "$iface"
+            return 0
+        fi
+        "$SCGKEG_RM" -f "$SCGKEG_IFACE_CACHE_FILE" 2>/dev/null || true
+    fi
     # Detect first, every time. The stored name is only a fallback for the few
     # cycles where detection finds nothing (the startup grace period).
     hotspot="$ROOTDIR/scripts/hotspot.sh"
     if [ -f "$hotspot" ]; then
         iface=$(scgkeg_run "$hotspot" detect 2>/dev/null || true)
         if scgkeg_iface_exists "$iface"; then
+            printf '%s\n' "$iface" > "$SCGKEG_IFACE_CACHE_FILE" 2>/dev/null || true
             printf '%s\n' "$iface"
             return 0
         fi
@@ -125,6 +168,7 @@ iface_from_state() (
     if [ -f "$SCGKEG_RUN_DIR/active_iface" ]; then
         iface=$(scgkeg_trim "$("$SCGKEG_CAT" "$SCGKEG_RUN_DIR/active_iface" 2>/dev/null)")
         if scgkeg_iface_exists "$iface"; then
+            printf '%s\n' "$iface" > "$SCGKEG_IFACE_CACHE_FILE" 2>/dev/null || true
             printf '%s\n' "$iface"
             return 0
         fi
@@ -251,12 +295,14 @@ apply_root_htb() (
     # 400. Without this the global class was a sibling and the sum was unbounded.
     scgkeg_tc class replace dev "$iface" parent "$SCGKEG_ROOT_HANDLE" \
         classid "1:$SCGKEG_TOTAL_CLASS" htb rate "${kbps}kbit" ceil "${kbps}kbit" \
+        quantum "$SCGKEG_HTB_QUANTUM_BYTES" \
         2>"$ERROR_FILE" || {
         write_error "failed to install the total htb class on $iface: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
         return 1
     }
     scgkeg_tc class replace dev "$iface" parent "1:$SCGKEG_TOTAL_CLASS" \
         classid "1:$SCGKEG_GLOBAL_CLASS" htb rate "${kbps}kbit" ceil "${kbps}kbit" \
+        quantum "$SCGKEG_HTB_QUANTUM_BYTES" \
         2>"$ERROR_FILE" || {
         write_error "failed to install global htb class on $iface: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
         return 1
@@ -275,7 +321,7 @@ apply_root_htb() (
 apply_root_tbf() (
     iface="$1"
     kbps="$2"
-    burst=$(scgkeg_burst_bytes "$kbps")
+    burst=$(scgkeg_police_burst_bytes "$kbps")
     clear_exclusive_root "$iface"
     scgkeg_tc qdisc replace dev "$iface" root handle "$SCGKEG_ROOT_HANDLE" tbf \
         rate "${kbps}kbit" burst "$burst" latency 200ms 2>"$ERROR_FILE" || {
@@ -460,6 +506,15 @@ ingress_global_matches() (
     '
 )
 
+# True when a filter already sits at the catch-all priority.
+ingress_global_prio_taken() (
+    iface="$1"
+    scgkeg_valid_iface "$iface" || return 1
+    listing=$(scgkeg_tc filter show dev "$iface" parent "$SCGKEG_INGRESS_HANDLE" 2>/dev/null | scgkeg_strip_noise)
+    [ -n "$listing" ] || return 1
+    printf '%s\n' "$listing" | "$SCGKEG_GREP" -Eqi "(pref|prio)[[:space:]]+$SCGKEG_INGRESS_GLOBAL_PRIO([[:space:]]|$)"
+)
+
 apply_global_up() (
     rate="$1"
     iface="${2:-$(ingress_iface_from_state 2>/dev/null || true)}"
@@ -470,7 +525,19 @@ apply_global_up() (
     require_ingress_tc || return 1
     ingress_ensure_qdisc "$iface" || return 1
 
-    burst=$(scgkeg_burst_bytes "$kbps")
+    # A `filter replace` at prio 999 would silently destroy whatever filter
+    # already sits there, so refuse when the slot is taken and the module
+    # holds no owner record for this interface saying it is its own
+    # (a re-apply after a drift may replace its own filter). Per-device
+    # slots (10-99) are allocated from the module's own records only and
+    # are not covered here.
+    if ingress_global_prio_taken "$iface" && \
+        [ "$(scgkeg_get_config "$OWNER_UP_FILE" iface 2>/dev/null || true)" != "$iface" ]; then
+        write_error "prio $SCGKEG_INGRESS_GLOBAL_PRIO on $iface is already used by a filter this module does not own; refusing to replace it"
+        return 1
+    fi
+
+    burst=$(scgkeg_police_burst_bytes "$kbps")
     scgkeg_tc filter replace dev "$iface" parent "$SCGKEG_INGRESS_HANDLE" protocol ip \
         prio "$SCGKEG_INGRESS_GLOBAL_PRIO" u32 match u32 0 0 \
         police rate "${kbps}kbit" burst "$burst" drop 2>"$ERROR_FILE" || {
@@ -494,19 +561,104 @@ TS=$(scgkeg_now)" || return 1
     return 0
 )
 
+# True when no filter at a prio this module owns (10-99 per-device, 999
+# catch-all) is left on the ingress hook. Filters at other prios belong to
+# Android or another tool and are left alone.
+ingress_police_filters_gone() (
+    iface="$1"
+    scgkeg_valid_iface "$iface" || return 1
+    listing=$(scgkeg_tc filter show dev "$iface" parent "$SCGKEG_INGRESS_HANDLE" 2>/dev/null | scgkeg_strip_noise)
+    [ -n "$listing" ] || return 0
+    printf '%s\n' "$listing" | "$SCGKEG_GREP" -Eqi "(pref|prio)[[:space:]]+([1-9][0-9]|999)([[:space:]]|$)" && return 1
+    return 0
+)
+
+# Standalone removal of the module's own upload police filters. Reads all
+# upload records (DEVICE_UP_FILE plus the owner interface in $1), deletes
+# the catch-all filter and each per-device filter by its recorded
+# iface/prio, and verifies from `tc filter show` that no SCGKEG police
+# filter remains. It never deletes a qdisc — a shared clsact hook belongs
+# to Android — and it deletes no ownership or state file itself; callers
+# drop the state files only after this returns 0. A filter is only deleted
+# when `filter show` still lists it, so a filter the kernel already
+# dropped (reboot, netd) does not fail the removal. Clear and Uninstall
+# share this one path (clear_global_up() and cleanup() both call it).
+remove_owned_upload_filters() (
+    owner="${1:-}"
+    if [ -f "$DEVICE_UP_FILE" ]; then
+        while IFS='|' read -r dip dkbps dprio dif dts; do
+            [ -n "$dip" ] || continue
+            [ -n "$dif" ] || continue
+            scgkeg_iface_exists "$dif" || continue
+            ingress_present "$dif" || continue
+            listing=$(scgkeg_tc filter show dev "$dif" parent "$SCGKEG_INGRESS_HANDLE" 2>/dev/null | scgkeg_strip_noise)
+            printf '%s\n' "$listing" | "$SCGKEG_GREP" -Eqi "(pref|prio)[[:space:]]+$dprio([[:space:]]|$)" || continue
+            scgkeg_tc filter del dev "$dif" parent "$SCGKEG_INGRESS_HANDLE" prio "$dprio" u32 2>"$ERROR_FILE" || {
+                write_error "failed to delete upload police filter prio $dprio for $dip on $dif: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
+                return 1
+            }
+        done < "$DEVICE_UP_FILE"
+    fi
+    if [ -n "$owner" ] && scgkeg_iface_exists "$owner" && ingress_present "$owner"; then
+        listing=$(scgkeg_tc filter show dev "$owner" parent "$SCGKEG_INGRESS_HANDLE" 2>/dev/null | scgkeg_strip_noise)
+        if printf '%s\n' "$listing" | "$SCGKEG_GREP" -Eqi "(pref|prio)[[:space:]]+$SCGKEG_INGRESS_GLOBAL_PRIO([[:space:]]|$)"; then
+            scgkeg_tc filter del dev "$owner" parent "$SCGKEG_INGRESS_HANDLE" prio "$SCGKEG_INGRESS_GLOBAL_PRIO" u32 2>"$ERROR_FILE" || {
+                write_error "failed to delete upload police filter prio $SCGKEG_INGRESS_GLOBAL_PRIO on $owner: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
+                return 1
+            }
+        fi
+    fi
+    # Verify only after every deletion (device and catch-all): checking
+    # between them would always fail while the catch-all is still installed.
+    # A while loop over a pipe would run in a subshell and swallow the
+    # return, so the interface list goes through a temp file.
+    ifaces_list="${DEVICE_UP_FILE}.ifaces.$$"
+    if [ -f "$DEVICE_UP_FILE" ]; then
+        "$SCGKEG_AWK" -F'|' '!seen[$4]++ && $4 != "" { print $4 }' "$DEVICE_UP_FILE" > "$ifaces_list" 2>/dev/null || : > "$ifaces_list"
+    else
+        : > "$ifaces_list" 2>/dev/null || true
+    fi
+    [ -n "$owner" ] && printf '%s\n' "$owner" >> "$ifaces_list" 2>/dev/null
+    while IFS= read -r dif; do
+        [ -n "$dif" ] || continue
+        scgkeg_iface_exists "$dif" || continue
+        ingress_present "$dif" || continue
+        if ! ingress_police_filters_gone "$dif"; then
+            write_error "upload police filters still present on $dif after removal"
+            "$SCGKEG_RM" -f "$ifaces_list" 2>/dev/null || true
+            return 1
+        fi
+    done < "$ifaces_list"
+    "$SCGKEG_RM" -f "$ifaces_list" 2>/dev/null || true
+    return 0
+)
+
 clear_global_up() (
     iface=$(scgkeg_get_config "$OWNER_UP_FILE" iface 2>/dev/null || true)
     if [ -n "$iface" ] && scgkeg_iface_exists "$iface" && ingress_present "$iface"; then
         if ingress_shared "$iface"; then
             # clsact belongs to Android; removing it would break netd's own
-            # filters. The module's police filters are already gone.
-            scgkeg_log "upload policy removed: iface=$iface (clsact left in place)"
+            # filters, so the qdisc stays — but the module's own police
+            # filters must still be deleted one by one and verified gone
+            # before any state file is touched. Deleting the records first
+            # would orphan the filters in the kernel.
+            if ! remove_owned_upload_filters "$iface"; then
+                return 1
+            fi
+            scgkeg_log "upload policy removed: iface=$iface (clsact left in place, module filters deleted)"
         else
             scgkeg_tc qdisc del dev "$iface" ingress 2>/dev/null || {
                 write_error "failed to remove ingress qdisc from $iface"
                 return 1
             }
             scgkeg_log "upload policy removed: iface=$iface"
+        fi
+    elif [ -z "$iface" ] && [ -f "$DEVICE_UP_FILE" ]; then
+        # No ownership record, but per-device upload records survive: remove
+        # the filters they name, on the interface each record names, without
+        # touching any qdisc (nothing proves which one is ours).
+        if ! remove_owned_upload_filters ""; then
+            return 1
         fi
     fi
     "$SCGKEG_RM" -f "$OWNER_UP_FILE" "$POLICY_UP_FILE" "$DEVICE_UP_FILE" 2>/dev/null || true
@@ -550,7 +702,7 @@ apply_device_up() (
 
     prio=$(device_up_prio_for "$address" 2>/dev/null || true)
     [ -n "$prio" ] || prio=$(device_up_alloc_prio) || { write_error "no free upload filter slot available"; return 1; }
-    burst=$(scgkeg_burst_bytes "$kbps")
+    burst=$(scgkeg_police_burst_bytes "$kbps")
 
     scgkeg_tc filter replace dev "$iface" parent "$SCGKEG_INGRESS_HANDLE" protocol ip \
         prio "$prio" u32 match ip src "$address"/32 \
@@ -661,10 +813,15 @@ apply_device() (
     # The class hangs off the total class, not off the root, so the global rate
     # stays a real ceiling for the sum of all devices.
     scgkeg_tc class replace dev "$iface" parent "1:$SCGKEG_TOTAL_CLASS" classid "$classid" \
-        htb rate "${kbps}kbit" ceil "${kbps}kbit" 2>"$ERROR_FILE" || {
+        htb rate "${kbps}kbit" ceil "${kbps}kbit" quantum "$SCGKEG_HTB_QUANTUM_BYTES" 2>"$ERROR_FILE" || {
         write_error "failed to install device class $classid for $address: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
         return 1
     }
+    # IPv6 is deliberately not filtered here: the tc mock cannot cover a
+    # protocol ipv6 / match ip6 dst filter (it prints every filter as
+    # protocol ip), so an IPv6 filter would ship untested and could break
+    # the IPv4 path it shares. Detection and warning live in doctor.sh and
+    # in status(); full IPv6 shaping is still open (CHANGELOG).
     scgkeg_tc filter replace dev "$iface" parent "$SCGKEG_ROOT_HANDLE" protocol ip prio "$minor" u32 \
         match ip dst "$address"/32 flowid "$classid" 2>>"$ERROR_FILE" || {
         scgkeg_tc class del dev "$iface" classid "$classid" 2>/dev/null || true
@@ -703,7 +860,7 @@ reapply_devices() (
         [ -n "$dip" ] || continue
         [ -n "$dclass" ] || continue
         scgkeg_tc class replace dev "$iface" parent "1:$SCGKEG_TOTAL_CLASS" classid "$dclass" \
-            htb rate "${dkbps}kbit" ceil "${dkbps}kbit" 2>/dev/null || continue
+            htb rate "${dkbps}kbit" ceil "${dkbps}kbit" quantum "$SCGKEG_HTB_QUANTUM_BYTES" 2>/dev/null || continue
         scgkeg_tc filter replace dev "$iface" parent "$SCGKEG_ROOT_HANDLE" protocol ip \
             prio "${dclass#1:}" u32 match ip dst "$dip"/32 flowid "$dclass" 2>/dev/null || true
     done < "$DEVICE_FILE"
@@ -752,7 +909,23 @@ cleanup() (
     fi
     "$SCGKEG_RM" -f "$DEVICE_FILE" 2>/dev/null || true
     clear_global
-    clear_global_up
+    # Upload: Clear and Uninstall share remove_owned_upload_filters() as
+    # the removal path. On a shared clsact hook the filters are removed
+    # here, while DEVICE_UP_FILE still exists, and the upload state files
+    # are dropped only after verification has passed; uninstall.sh keeps
+    # the state and writes cleanup.pending when this fails, so a later
+    # reinstall can retry. On a private ingress qdisc the whole qdisc
+    # (filters included) is removed by clear_global_up().
+    up_iface=$(scgkeg_get_config "$OWNER_UP_FILE" iface 2>/dev/null || true)
+    if [ -n "$up_iface" ] && scgkeg_iface_exists "$up_iface" && ingress_present "$up_iface" && ingress_shared "$up_iface"; then
+        if ! remove_owned_upload_filters "$up_iface"; then
+            write_error "cleanup could not remove the module upload police filters from $up_iface; upload state kept"
+            return 1
+        fi
+        "$SCGKEG_RM" -f "$OWNER_UP_FILE" "$POLICY_UP_FILE" "$DEVICE_UP_FILE" 2>/dev/null || true
+    else
+        clear_global_up
+    fi
     "$SCGKEG_RM" -f "$DEVICE_FILE" "$ERROR_FILE" "$BIND_FILE" "$SCGKEG_DATA_DIR/timers.conf" 2>/dev/null || true
     return 0
 )
@@ -939,7 +1112,7 @@ reconcile() (
             [ "$dif" = "$active" ] || continue
             device_state_ok "$active" "$dip" "$dclass" "$dkbps" && continue
             scgkeg_tc class replace dev "$active" parent "1:$SCGKEG_TOTAL_CLASS" classid "$dclass" \
-                htb rate "${dkbps}kbit" ceil "${dkbps}kbit" 2>/dev/null || continue
+                htb rate "${dkbps}kbit" ceil "${dkbps}kbit" quantum "$SCGKEG_HTB_QUANTUM_BYTES" 2>/dev/null || continue
             scgkeg_tc filter replace dev "$active" parent "$SCGKEG_ROOT_HANDLE" protocol ip \
                 prio "${dclass#1:}" u32 match ip dst "$dip"/32 flowid "$dclass" 2>/dev/null || true
             if device_state_ok "$active" "$dip" "$dclass" "$dkbps"; then
@@ -1026,6 +1199,16 @@ status() (
         upload_count=0
     fi
     printf 'Device upload policies: %s\n' "${upload_count:-0}"
+    # IPv6 is not shaped: every limit matches IPv4 only. Say so when a
+    # client with a global IPv6 address is connected, instead of letting
+    # the limit look complete.
+    v6=$(scgkeg_ipv6_unshaped 2>/dev/null || true)
+    if [ -n "$v6" ]; then
+        printf 'IPv6: WARNING — %s client(s) with a global IPv6 address; IPv6 traffic is not shaped (IPv4 limits only)\n' "$(printf '%s\n' "$v6" | "$SCGKEG_WC" -l | tr -d ' ')"
+        printf '%s\n' "$v6" | "$SCGKEG_SED" -n 's/^/  unshaped IPv6: /p'
+    else
+        printf 'IPv6: no client with a global IPv6 address seen (limits are IPv4-only)\n'
+    fi
     # Roots on other interfaces that are neither kernel defaults nor ours are
     # listed and never touched: the phone may carry another tool's shaping.
     foreign=$(
@@ -1054,7 +1237,7 @@ case "${1:-status}" in
             write_error "another SCGKEG operation is holding the state lock"
             exit 1
         fi
-        trap 'scgkeg_lock_release' EXIT INT TERM HUP
+        trap 'qos_cleanup_exit' EXIT INT TERM HUP
         ;;
 esac
 

@@ -76,9 +76,12 @@ current_device() {
 }
 
 # The timer file is replaced as a whole; a record for the same scope/key is
-# overwritten so a device never carries two timers.
+# overwritten so a device never carries two timers. The dispatch lock is
+# already held when store() runs; the take below is a no-op then, and only
+# covers a direct call from a context that did not take the lock.
 store() {
     scope="$1"; key="$2"; expires="$3"; action="$4"; previous="$5"
+    scgkeg_lock_take || return 1
     scgkeg_timer_drop "$scope" "$key" || return 1
     {
         [ -f "$TIMERS" ] && "$SCGKEG_CAT" "$TIMERS"
@@ -193,6 +196,20 @@ tick() {
     done
     return 0
 }
+
+case "${1:-list}" in
+    global|device|block|cancel|tick)
+        # Mutating commands take the shared state lock first, exactly like
+        # qos_engine.sh. A qos() child inherits SCGKEG_LOCK_HELD=1, so its own
+        # lock take is a no-op and this cannot deadlock with it. `list` is
+        # read-only and takes no lock.
+        if ! scgkeg_lock_take; then
+            printf 'timers.sh: another SCGKEG operation is holding the state lock\n' >&2
+            exit 1
+        fi
+        trap 'scgkeg_lock_release' EXIT INT TERM HUP
+        ;;
+esac
 
 case "${1:-list}" in
     global) timed_global "${2:-}" "${3:-}" ;;

@@ -71,6 +71,11 @@ write_fixtures
 run_script hotspot.sh reconcile >/dev/null 2>&1
 snapshot="$STATE/data/clients.snapshot"
 assert_eq "$(wc -l < "$snapshot" | tr -d ' ')" "3" "snapshot keeps two IPv4 clients and one IPv6 entry"
+started=$(cat "$STATE/run/hotspot_started" 2>/dev/null)
+case "$started" in
+    ''|*[!0-9]*) fail "hotspot start time not recorded" ;;
+    *) pass "hotspot start time recorded" ;;
+esac
 assert_contains "$(cat "$snapshot")" "aa:bb:cc:dd:ee:01" "reachable client recorded"
 assert_not_contains "$(cat "$snapshot")" "192.168.43.7" "FAILED neighbour is not a client"
 
@@ -86,6 +91,36 @@ EOF
 run_script device_manager.sh refresh >/dev/null 2>&1
 assert_eq "$(wc -l < "$devices" | tr -d ' ')" "2" "offline device is retained"
 assert_contains "$(cat "$devices")" "offline" "missing device is marked offline"
+
+# --- list shows recorded devices even with no timers -------------------
+# Regression (seen on-device 20:38/20:55): `list` printed only its header
+# while a device record existed. list_devices() fed timers.conf to awk as
+# the first file and used the FNR==NR idiom to tell the files apart; with
+# no timers file the first file is empty, so FNR==NR stays true for every
+# device row and each one is swallowed as a "timers" record. The awk array
+# was also named `exp`, which collides with awk's builtin exp() function.
+printf 'mac:aa:bb:cc:dd:ee:01|192.168.43.5|aa:bb:cc:dd:ee:01|online|wlan1|200kps|-|1000\n' > "$devices"
+rm -f "$STATE/data/timers.conf"
+listing=$(run_script device_manager.sh status 2>/dev/null)
+assert_contains "$listing" "192.168.43.5" "list shows the recorded device with no timers file"
+assert_contains "$listing" "200kps" "list shows the installed policy with no timers file"
+assert_contains "$listing" "ID|IP|MAC" "list still prints its header"
+
+# With a timer set, the row is still shown and the TIMER column counts down.
+now=$(date +%s 2>/dev/null || echo 0)
+printf 'device|192.168.43.5|%s|restore\n' "$((now + 7200))" > "$STATE/data/timers.conf"
+listing=$(run_script device_manager.sh status 2>/dev/null)
+assert_contains "$listing" "192.168.43.5" "list shows the device with a timer set"
+case "$listing" in
+    *"1000|1h59m"*|*"1000|2h00m"*) pass "timer column counts down from two hours" ;;
+    *) fail "timer column counts down from two hours (got: $listing)" ;;
+esac
+
+# The full `list` path (refresh, then print) shows the device too.
+listing=$(run_script device_manager.sh list 2>/dev/null)
+assert_contains "$listing" "192.168.43.5" "list shows the device after refresh"
+rm -f "$STATE/data/timers.conf"
+
 
 
 # --- the access point is chosen by evidence, not by name order --------
@@ -223,5 +258,29 @@ printf '30: wlan0: <BROADCAST,UP>\n40: br0: <BROADCAST,UP>\n41: wlan2: <BROADCAS
 reset_net wlan0
 printf 'Interface wlan0\n\ttype managed\n' > "$FIXTURE/iw.wlan0"
 assert_eq "$(run_script hotspot.sh detect 2>/dev/null)" "br0" "a bridged hotspot is shaped on the bridge that has the address"
+
+# --- IPv6 neighbours are recorded with their family ----------------------
+write_fixtures
+printf '2001:db8::5 dev wlan1 lladdr aa:bb:cc:dd:ee:05 REACHABLE\n' >> "$FIXTURE/neigh.wlan1"
+run_script hotspot.sh reconcile >/dev/null 2>&1
+snapshot=$(cat "$STATE/data/clients.snapshot")
+assert_contains "$snapshot" "2001:db8::5|aa:bb:cc:dd:ee:05|REACHABLE|wlan1|ipv6" "a global IPv6 neighbour is recorded with its family"
+
+# --- upstream route lookups are cached per process -----------------------
+# Wrap the ip mock with a counter: one detect used to run `ip route ...`
+# again per candidate. With the per-process cache it is a handful of
+# lookups (show default, show table all, route get as fallback).
+write_fixtures
+mv "$BIN/ip" "$BIN/ip.real"
+{
+    printf '#!/bin/sh\n'
+    printf 'printf "%%s\\n" "$*" >> "%s"\n' "$TMP/ip.calls"
+    printf 'exec "%s/ip.real" "$@"\n' "$BIN"
+} > "$BIN/ip"
+chmod 0755 "$BIN/ip"
+: > "$TMP/ip.calls"
+run_script hotspot.sh detect >/dev/null 2>&1
+n=$(grep -c '^route' "$TMP/ip.calls" 2>/dev/null || true)
+[ "$n" -le 4 ] && pass "one detect runs $n route lookups (upstream cached)" || fail "detect ran $n route lookups; the upstream cache is not working"
 
 finish

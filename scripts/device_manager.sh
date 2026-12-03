@@ -122,18 +122,34 @@ list_devices() {
     timers="$SCGKEG_DATA_DIR/timers.conf"
     [ -f "$timers" ] || timers=/dev/null
     now=$(scgkeg_now)
-    "$SCGKEG_AWK" -F'|' -v OFS='|' -v now="$now" '
-        FNR == NR { if ($1 == "device") exp[$2] = $3; next }
+    # The timer expiries are read in BEGIN, not as a first input file.
+    # The old code fed timers.conf to awk first and told the files apart
+    # with FNR==NR; when the timers file is empty or missing, the first
+    # file contributes no records, so FNR==NR stays true for every device
+    # row and each one is swallowed as a "timers" record — `list` printed
+    # only its header while a record existed (seen on-device 20:38/20:55,
+    # where no timers.conf existed). The array is named `expiry`, not
+    # `exp`: exp() is awk's builtin exponential function, so `exp[...]`
+    # is a syntax error in strict awks and the whole program printed
+    # nothing (its stderr was discarded here).
+    "$SCGKEG_AWK" -F'|' -v OFS='|' -v now="$now" -v timers="$timers" '
+        BEGIN {
+            while ((getline line < timers) > 0) {
+                n = split(line, f, "[|]")
+                if (n >= 3 && f[1] == "device") expiry[f[2]] = f[3]
+            }
+            close(timers)
+        }
         {
             t = "-"
-            if ($2 in exp) {
-                r = exp[$2] - now; if (r < 0) r = 0
+            if ($2 in expiry) {
+                r = expiry[$2] - now; if (r < 0) r = 0
                 if (r >= 3600) t = sprintf("%dh%02dm", r / 3600, (r % 3600) / 60)
                 else if (r >= 60) t = sprintf("%dm%02ds", r / 60, r % 60)
                 else t = r "s"
             }
             print $0, t
-        }' "$timers" "$DEVICES_FILE" 2>/dev/null || true
+        }' "$DEVICES_FILE" 2>/dev/null || true
 }
 
 apply_policy() {

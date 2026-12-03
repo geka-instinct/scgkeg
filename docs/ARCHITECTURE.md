@@ -151,7 +151,8 @@ process.
 
 - Per-device byte accounting: parse `tc -s class show` counters, or use
   nftables sets; never relabel interface totals.
-- IPv6 per-device filters (`protocol ipv6`, `match ip6 dst`).
+- Full IPv6 per-device shaping (`protocol ipv6`, `match ip6 dst`) — see the
+  IPv6 section below; detection and warning only in v1.3.3-mv1.
 - Quota enforcement on top of the accounting counters (the device table already
   has a `quota` column).
 - Native netlink backend to drop the `tc` binary dependency.
@@ -200,3 +201,53 @@ IFB-based shaping is the upgrade path if drop-on-excess turns out to be too
 harsh on a device: it needs `modprobe ifb` (or a built-in `ifb` driver) and a
 redirect filter, and it would reuse the same slot allocation and ownership
 records.
+
+## Hardware offload: what software can and cannot confirm (v1.3.3-mv1)
+
+`scripts/offload.sh` sets `Settings.Global tether_offload_disabled=1` while
+a limit exists, but that is a request to the tethering service, not proof:
+the Qualcomm WLAN/IPA driver can still switch the offload path on when the
+hotspot starts, and no Android API reports whether traffic actually takes
+that path. So nothing in this module ever says offload is "confirmed off".
+
+What it does say, in `offload.sh status`, in `doctor.sh` and in `proof.sh`:
+
+- `Confirmed: no — software cannot confirm; run proof.sh`.
+- When the setting was changed (`data/offload.changed`: epoch plus the
+  dmesg timestamp of the last IPA enable line at that moment) and when the
+  hotspot last started (`run/hotspot_started`, written by `hotspot.sh
+  reconcile` on a new interface).
+- A `restart hotspot` warning when an IPA `enable=1` line appears in dmesg
+  after the guard was set (`offload.sh restart-needed`, exit 0). With no
+  change record — set before v1.3.3-mv1, or set by hand — any IPA line in
+  the log triggers the same warning, because the setting only takes effect
+  when the hotspot next starts.
+
+The Measure verdict (`proof.sh`) is the only confirmation that a limit
+holds: packets counted in the class at or below the limit. A "holding"
+verdict with a stale IPA line and no restart warning is still only as good
+as the window it measured.
+
+## IPv6: detected and warned about, not shaped (v1.3.3-mv1)
+
+Every limit this module installs matches IPv4 only (`protocol ip`,
+`match ip dst` / `match ip src`). A client with a global IPv6 address can
+therefore bypass its limit entirely, and nothing in the UI may pretend
+otherwise.
+
+What v1.3.3-mv1 does instead:
+
+- `hotspot.sh` already records IPv6 neighbours in `clients.snapshot` with
+  a family marker; `scgkeg_ipv6_unshaped()` (common.sh) lists the global
+  ones — link-local `fe80::/10` and `::1` are excluded, they cannot carry
+  internet traffic.
+- `doctor.sh` warns `ipv6-unshaped` when such a client is connected, and
+  `qos_engine.sh status` prints the same warning with the addresses.
+- The WebUI devices hint says IPv6 traffic is not shaped.
+
+What it does not do, deliberately: install an opt-in IPv6 filter. The `tc`
+test double prints every filter as `protocol ip` and cannot distinguish an
+`ip6` match, so a `protocol ipv6` filter would ship with no mock coverage
+and could break the IPv4 path it shares. Full IPv6 shaping needs a mock
+that models `ip6` filters (and a real-device check that the phone's `tc`
+accepts `match ip6 dst`), and stays open.
