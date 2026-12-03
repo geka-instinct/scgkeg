@@ -44,6 +44,15 @@ function statusField(text, field) {
 
 let capabilities = {};
 
+// Every refresh stamps the time the displayed data was fetched, so "is this
+// current?" has an answer on screen instead of a guess.
+function stampUpdated(ok = true) {
+  const element = $("lastUpdated");
+  if (!element) return;
+  const time = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  element.textContent = ok ? `Updated ${time}` : `Refresh failed at ${time}`;
+}
+
 function warnings() {
   const list = [];
   if (capabilities.tc_available === "0") list.push("No tc binary found: bandwidth limits cannot be applied on this device.");
@@ -78,6 +87,7 @@ async function refreshDashboard() {
     if (lastError) warn.push(lastError);
     notice(warn.join(" "), warn.length ? "error" : "");
     $("notice").hidden = warn.length === 0;
+    stampUpdated();
   } catch (error) {
     const state = $("serviceState");
     if (state) state.innerHTML = '<span class="dot bad"></span>Bridge error';
@@ -152,6 +162,7 @@ async function refreshDevices() {
       return;
     }
     rows.slice(1).forEach(row => body.appendChild(deviceRow(row)));
+    stampUpdated();
   } catch (error) {
     if (body) {
       body.replaceChildren();
@@ -187,6 +198,7 @@ async function refreshAnalytics() {
         table.appendChild(tr);
       });
     }
+    stampUpdated();
   } catch (error) {
     notice(error.message, "error");
   }
@@ -199,6 +211,7 @@ async function refreshAdmin() {
     setText("serviceLog", logs);
     const caps = Object.entries(capabilities).map(([key, value]) => `${key}=${value}`).join("\n");
     setText("capsOut", caps);
+    stampUpdated();
   } catch (error) {
     notice(error.message, "error");
   }
@@ -323,6 +336,23 @@ function bind() {
       notice("Diagnostic bundle exported.", "ok");
     } catch (error) {
       setText("diagOut", error.message);
+    } finally {
+      busy(button, false);
+    }
+  });
+  $("refreshAll")?.addEventListener("click", async () => {
+    const button = $("refreshAll");
+    try {
+      busy(button, true);
+      await refreshDashboard();
+      const active = document.querySelector(".tab.active")?.dataset.tab;
+      if (active === "devices") await refreshDevices();
+      else if (active === "analytics") await refreshAnalytics();
+      else if (active === "admin") await refreshAdmin();
+      else stampUpdated();
+    } catch (error) {
+      stampUpdated(false);
+      notice(error.message, "error");
     } finally {
       busy(button, false);
     }

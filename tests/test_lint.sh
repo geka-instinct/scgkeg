@@ -33,6 +33,21 @@ else
     pass "no interpolated innerHTML in the WebUI"
 fi
 
+# The WebUI must let the user force a reload and must say when the data on
+# screen was fetched.
+grep -q 'id="refreshAll"' "$PROJECT_ROOT/webroot/index.html" \
+    && pass "the WebUI has a refresh button" \
+    || fail "index.html has no refresh button"
+grep -q 'id="lastUpdated"' "$PROJECT_ROOT/webroot/index.html" \
+    && pass "the WebUI shows a last-updated stamp" \
+    || fail "index.html has no last-updated element"
+grep -q 'refreshAll' "$PROJECT_ROOT/webroot/js/ui.js" \
+    && pass "the refresh button is wired" \
+    || fail "ui.js does not bind the refresh button"
+grep -q 'stampUpdated' "$PROJECT_ROOT/webroot/js/ui.js" \
+    && pass "refreshes stamp the time" \
+    || fail "ui.js never stamps the refresh time"
+
 # build.sh runs on the developer machine, not on the phone, so it keeps a
 # plain /bin/sh shebang. Everything that ships inside the module must use the
 # Android shell explicitly.

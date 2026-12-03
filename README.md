@@ -116,6 +116,10 @@ is not churned and flash is not rewritten every cycle.
 
 ## WebUI
 
+A Refresh button in the header re-reads the current view on demand, and the
+line beside it says when the data on screen was fetched (`Updated 15:42:07`),
+so you never have to guess whether what you see is current.
+
 Dashboard (interface, limit, mode, devices, ownership), Devices (per-client
 rate controls), Analytics (daily traffic chart), Administration (doctor,
 capabilities, QoS state, log, settings, backup, diagnostic export). The page talks to the scripts

@@ -1,6 +1,6 @@
 # Changelog
 
-## v1.2.1 — diagnostic bundle export
+## v1.2.1 — diagnostic bundle export and WebUI refresh
 
 ### Added
 
@@ -23,6 +23,11 @@
   short doctor summary (doctor output is inside the bundle).
 - **WebUI**: Administration → *Export diagnostic bundle*, which writes the same
   file and shows its path.
+
+- **WebUI Refresh button.** A Refresh control in the header re-reads the
+  current view on demand, and every refresh (boot, tab change, button, or a
+  change you just applied) stamps a "Updated HH:MM:SS" line next to it, so the
+  page always says how old what you are looking at is.
 
 ### Notes
 
