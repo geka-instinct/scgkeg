@@ -41,8 +41,12 @@ while [ $# -gt 0 ]; do
 done
 
 normalise_rate() {
+    # Real tc prints the rate in the largest unit that keeps the number
+    # readable: 100000 kbit/s is "100Mbit", 1000000 kbit/s is "1Gbit".
+    # Anything else stays in kbit/s.
     case "$1" in
         1000000kbit) printf '1Gbit\n' ;;
+        100000kbit) printf '100Mbit\n' ;;
         *kbit) printf '%sKbit\n' "$(printf '%s' "$1" | sed 's/[kK]bit$//')" ;;
         *) printf '%s\n' "$1" ;;
     esac
