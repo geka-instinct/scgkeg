@@ -21,7 +21,7 @@ else
     pass "no here-strings in the POSIX scripts"
 fi
 
-if grep -R -n 'date -d\|date --date' "$PROJECT_ROOT"/scripts "$PROJECT_ROOT"/*.sh >/dev/null 2>&1; then
+if grep -R -n 'date -d\|date --date\|DATE"* -d' "$PROJECT_ROOT"/scripts "$PROJECT_ROOT"/*.sh >/dev/null 2>&1; then
     fail "GNU-style date parsing found in a script that runs on Android"
 else
     pass "no GNU-only date parsing"

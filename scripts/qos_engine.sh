@@ -753,7 +753,7 @@ cleanup() (
     "$SCGKEG_RM" -f "$DEVICE_FILE" 2>/dev/null || true
     clear_global
     clear_global_up
-    "$SCGKEG_RM" -f "$DEVICE_FILE" "$ERROR_FILE" "$BIND_FILE" 2>/dev/null || true
+    "$SCGKEG_RM" -f "$DEVICE_FILE" "$ERROR_FILE" "$BIND_FILE" "$SCGKEG_DATA_DIR/timers.conf" 2>/dev/null || true
     return 0
 )
 

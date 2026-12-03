@@ -20,7 +20,7 @@ Action button (or one button in the WebUI) writes a full diagnostic bundle to
 `/sdcard/Download`.
 
 It has **not** been run on a real rooted device yet. The shell logic is covered
-by 159 off-device assertions against mocked `ip`/`tc`/`getprop`/`logcat`, and
+by hundreds of off-device assertions against mocked `ip`/`tc`/`getprop`/`logcat`, and
 the tc command sequences follow iproute2 syntax, but vendor kernels, SELinux
 contexts and Android's own tethering qdiscs can still surprise you. Run
 `doctor` first.
@@ -41,7 +41,7 @@ per-device limits. Drop a static iproute2 `tc` into `bin/tc` to enable the rest.
 
 ## Install
 
-1. Download `scgkeg-v1.2.1.zip` from Releases (or build it: `./build.sh`).
+1. Download `the latest scgkeg-vX.Y.Z.zip` from Releases (or build it: `./build.sh`).
 2. KernelSU Manager → Modules → Install from storage → pick the zip.
 3. Reboot.
 4. Open the module's WebUI from the module card, or run the diagnostic first:

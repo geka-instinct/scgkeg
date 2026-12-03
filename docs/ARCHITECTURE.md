@@ -170,9 +170,9 @@ v1.2.0 implements policing, because it needs no extra kernel modules:
 ```
 tc qdisc add dev <if> handle ffff: ingress
 tc filter add dev <if> parent ffff: protocol ip prio 999 u32 match u32 0 0 \
-    police rate <kbps>kbit burst <bytes> drop flowid :1
+    police rate <kbps>kbit burst <bytes> drop
 tc filter add dev <if> parent ffff: protocol ip prio <10..99> u32 \
-    match ip src <device>/32 police rate <kbps>kbit burst <bytes> drop flowid :1
+    match ip src <device>/32 police rate <kbps>kbit burst <bytes> drop
 ```
 
 Decisions that follow from it:

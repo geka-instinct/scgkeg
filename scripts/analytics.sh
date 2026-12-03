@@ -110,7 +110,7 @@ prune() {
         [ -f "${RAW_FILE}.new" ] && "$SCGKEG_MV" -f "${RAW_FILE}.new" "$RAW_FILE" 2>/dev/null || true
     fi
     if [ -f "$DAILY_FILE" ]; then
-        cutoff_day=$("$SCGKEG_DATE" -d "@$((now - RETENTION_DAILY))" '+%Y-%m-%d' 2>/dev/null || printf '')
+        cutoff_day=$(scgkeg_epoch_ymd "$((now - RETENTION_DAILY))" 2>/dev/null || printf '')
         if [ -n "$cutoff_day" ]; then
             "$SCGKEG_AWK" -F'|' -v cutoff="$cutoff_day" '$1 >= cutoff' "$DAILY_FILE" \
                 > "${DAILY_FILE}.new" 2>/dev/null || true

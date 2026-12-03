@@ -104,7 +104,9 @@ refresh() {
     fi
     "$SCGKEG_CHMOD" 0600 "$TMP_FILE" 2>/dev/null || true
     changed=1
-    if [ -f "$DEVICES_FILE" ] && "$SCGKEG_CMP" -s "$TMP_FILE" "$DEVICES_FILE" 2>/dev/null; then
+    # last_seen changes every cycle; only a real change is worth a log line.
+    if [ -f "$DEVICES_FILE" ] && \
+        [ "$("$SCGKEG_AWK" -F'|' -v OFS='|' '{ $8 = ""; print }' "$TMP_FILE" 2>/dev/null)" = "$("$SCGKEG_AWK" -F'|' -v OFS='|' '{ $8 = ""; print }' "$DEVICES_FILE" 2>/dev/null)" ]; then
         changed=0
     fi
     "$SCGKEG_MV" -f "$TMP_FILE" "$DEVICES_FILE" 2>/dev/null || return 1

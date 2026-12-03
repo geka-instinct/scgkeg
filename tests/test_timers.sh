@@ -148,5 +148,33 @@ snap '192.168.43.60|aa:bb:cc:dd:ee:01|REACHABLE|wlan1|ipv4'
 run_script qos_engine.sh reconcile >/dev/null 2>&1
 assert_contains "$(cat "$D/qos.devices.up")" "192.168.43.60|200" "upload limit moved"
 assert_contains "$(cat "$D/qos.devices")" "192.168.43.60|256" "download limit moved in the same cycle"
+# --- v1.3.2 review fixes -------------------------------------------------
+ymd() { ( . "$PROJECT_ROOT/scripts/common.sh" >/dev/null 2>&1; scgkeg_epoch_ymd "$1" ); }
+assert_contains "$(ymd 0)" "1970-01-01" "epoch 0 -> 1970-01-01"
+assert_contains "$(ymd 1796316503)" "2026-12-03" "epoch of the review diag -> 2026-12-03"
+assert_contains "$(ymd 951782400)" "2000-02-29" "leap day"
+
+# doctor flags a limit on an address no client uses
+printf '10.69.228.217|200|1:100|wlan1|1\n' > "$D/qos.devices"
+snap '10.28.208.217|aa:bb:cc:dd:ee:01|REACHABLE|wlan1|ipv4'
+doc=$(run_script doctor.sh 2>&1 || true)
+assert_contains "$doc" "limit on an address no client uses" "doctor warns about a dead-address limit"
+printf '10.28.208.217|200|1:100|wlan1|1\n' > "$D/qos.devices"
+doc=$(run_script doctor.sh 2>&1 || true)
+assert_not_contains "$doc" "limit on an address no client uses" "doctor is quiet when the address is live"
+
+# cleanup removes timers and bindings
+printf 'device|10.28.208.217|9999999999|remove|none\n' > "$D/timers.conf"
+run_script qos_engine.sh cleanup >/dev/null 2>&1
+[ -f "$D/timers.conf" ] && fail "cleanup left timers.conf" || pass "cleanup removes timers.conf"
+
+# a refresh that only changes last_seen is not logged again
+run_script device_manager.sh refresh >/dev/null 2>&1
+n1=$(grep -c 'device database refreshed' "$SCGKEG_LOG_FILE" 2>/dev/null || echo 0)
+sleep 2
+run_script device_manager.sh refresh >/dev/null 2>&1
+n2=$(grep -c 'device database refreshed' "$SCGKEG_LOG_FILE" 2>/dev/null || echo 0)
+[ "$n1" = "$n2" ] && pass "unchanged device list is not logged again" || fail "refresh logged although only last_seen moved ($n1 -> $n2)"
+
 
 finish

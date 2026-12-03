@@ -364,6 +364,22 @@ scgkeg_is_default_qdisc() {
     return 1
 }
 
+# Calendar day (UTC, YYYY-MM-DD) of an epoch, by arithmetic: Android's toybox
+# date has no portable epoch-to-day option.
+scgkeg_epoch_ymd() {
+    awk -v t="${1:-0}" 'BEGIN {
+        z = int(t / 86400) + 719468
+        era = int(z / 146097); doe = z - era * 146097
+        yoe = int((doe - int(doe / 1460) + int(doe / 36524) - int(doe / 146096)) / 365)
+        y = yoe + era * 400
+        doy = doe - (365 * yoe + int(yoe / 4) - int(yoe / 100))
+        mp = int((5 * doy + 2) / 153)
+        d = doy - int((153 * mp + 2) / 5) + 1
+        m = mp < 10 ? mp + 3 : mp - 9
+        if (m <= 2) y++
+        printf "%04d-%02d-%02d\n", y, m, d }'
+}
+
 # Burst sized for roughly 20 ms of traffic, clamped to sane bounds. The old
 # fixed 16 kbit burst throttled anything above a few hundred kbit/s.
 scgkeg_burst_bytes() {

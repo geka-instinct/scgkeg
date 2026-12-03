@@ -1,5 +1,31 @@
 # Changelog
 
+## v1.3.2 — doctor that validates, smaller fixes from the v1.3.0 review
+
+### Fixed
+
+- **Doctor** now warns when a recorded limit sits on an address no connected
+  client uses, shows today's ERROR lines from the log (a later success clears
+  `qos.error`, the log keeps them), and checks that a recorded upload limit has
+  an owner. A green doctor no longer means only "the counts match".
+- **Analytics retention** no longer uses `date -d @EPOCH` (not portable to
+  toybox). The cutoff day is computed by arithmetic (`scgkeg_epoch_ymd`).
+- **Device list log spam**: "device database refreshed" was logged every cycle
+  because `last_seen` always changed. It now logs only on a real change, which
+  also stops a needless flash write comparison from looking like churn.
+- `cleanup` also removes `timers.conf`, so a removed limit is never restored by
+  a leftover timer.
+- **Backup/repair** now include `device.bind`, `timers.conf`, `global.up.conf`
+  and `qos.devices.up`.
+- Docs: removed the obsolete `flowid :1` from the police filter syntax in
+  ARCHITECTURE.md; README download name and test count no longer stale.
+
+### Not changed (reviewed, see release notes)
+
+Offload cannot be confirmed from software; the Measure verdict is the check.
+Soft-block burst, HTB ceiling for per-device-only trees, IPv6 and a lock around
+timers.sh need a real-device test before they are touched.
+
 ## v1.3.1 — limit follows the device across a new hotspot subnet
 
 ### Fixed

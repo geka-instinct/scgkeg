@@ -153,6 +153,20 @@ check_policy() {
     [ -f "$devices_file" ] || return
     recorded=$("$SCGKEG_AWK" 'NF { n++ } END { print n + 0 }' "$devices_file" 2>/dev/null)
     [ "${recorded:-0}" -gt 0 ] || return
+    # A filter on an address no connected device uses limits nobody.
+    clients_file="$SCGKEG_DATA_DIR/clients.snapshot"
+    if [ -f "$clients_file" ]; then
+        stale=""
+        while IFS='|' read -r dip rest; do
+            [ -n "$dip" ] || continue
+            "$SCGKEG_AWK" -F'|' -v ip="$dip" '$1 == ip { f = 1 } END { exit !f }' "$clients_file" 2>/dev/null || stale="$stale $dip"
+        done < "$devices_file"
+        if [ -n "$stale" ]; then
+            warn device-address "limit on an address no client uses:$stale (the limit moves to its device once it is bound to a MAC)"
+        else
+            ok device-address "every limited address belongs to a connected client"
+        fi
+    fi
     if scgkeg_tc_ready && [ "$(scgkeg_root_qdisc_kind "$iface" 2>/dev/null || true)" = "htb" ]; then
         live=$(scgkeg_tc filter show dev "$iface" parent "$SCGKEG_ROOT_HANDLE" 2>/dev/null | \
             scgkeg_strip_noise | "$SCGKEG_GREP" -c 'flowid' 2>/dev/null)
@@ -179,6 +193,20 @@ check_state() {
     ok devices "${devices:-0} record(s)"
     size=$("$SCGKEG_WC" -c < "$SCGKEG_LOG_FILE" 2>/dev/null | tr -d ' ')
     ok log "service log ${size:-0} bytes"
+    # Today's errors stay visible even after qos.error was cleared by a later success.
+    today=$(scgkeg_epoch_ymd "$(scgkeg_now)" 2>/dev/null || true)
+    if [ -n "$today" ] && [ -f "$SCGKEG_LOG_FILE" ]; then
+        errs=$("$SCGKEG_GREP" -c "^\[$today [0-9:]*\] ERROR" "$SCGKEG_LOG_FILE" 2>/dev/null)
+        if [ "${errs:-0}" -gt 0 ]; then
+            warn log-errors "$errs error line(s) in today's log (UTC date); last: $("$SCGKEG_GREP" "^\[$today [0-9:]*\] ERROR" "$SCGKEG_LOG_FILE" 2>/dev/null | tail -n 1 | cut -c1-160)"
+        else
+            ok log-errors "none today"
+        fi
+    fi
+    if [ -s "$SCGKEG_DATA_DIR/global.up.conf" ] || [ -s "$SCGKEG_DATA_DIR/qos.devices.up" ]; then
+        up_iface=$(scgkeg_get_config "$SCGKEG_DATA_DIR/qos.owner.up" iface 2>/dev/null || true)
+        [ -n "$up_iface" ] && ok upload "an upload limit is recorded on $up_iface" || warn upload "an upload limit is recorded but no upload owner is saved"
+    fi
 }
 
 check_env() {
