@@ -1,5 +1,96 @@
 # Changelog
 
+## v1.3.3-mv1 — timers lock, soft-block burst, HTB quantum, honest offload, IPv6 warning, efficiency
+
+### Fixed
+
+- **Timers take the state lock.** `timers.sh` took no lock while
+  `qos_engine.sh` did, so a timed limit and a manual change could
+  read-modify-write `timers.conf` at the same time. All mutating timer
+  commands (`global`/`device`/`block`/`cancel`/`tick`) now take the shared
+  lock with a trap release, and `store()` plus `scgkeg_timer_drop()` /
+  `scgkeg_timer_rekey()` take it when the caller holds none. A `qos()`
+  child inherits `SCGKEG_LOCK_HELD=1`, so its own take is a no-op and this
+  cannot deadlock with it. `list` stays read-only and takes no lock.
+- **Soft-block burst.** `scgkeg_burst_bytes()` clamped the burst to a
+  3000-byte floor, so a 1 kbit/s soft-block could pass ~24 kbit in a single
+  burst. The floor is now one full-size packet (1500 bytes, one MTU): a
+  single MTU packet still passes, the average over any longer window is
+  still the configured rate, and normal rates are unaffected in practice
+  (256 kbit/s → 1500 bytes, 1 Mbit/s → 3072 bytes).
+- **HTB ceiling and quantum.** The devices-only ceiling was 1 Gbit/s,
+  which forced a leaf quantum far above one MTU and the kernel logged
+  "quantum of class ... is big" (seen in the v1.3.0 diagnostic). The
+  ceiling is now 100 Mbit/s — still far above the uplink a tethered phone
+  realistically carries — `scgkeg_r2q_for()` can now grow to 10000 and
+  aims the quantum at ~1500 bytes (r2q 8333 at the new ceiling), and every
+  htb class the module installs carries an explicit `quantum 1500`,
+  because one r2q cannot satisfy both a 100 Mbit/s total and a
+  200 kbit/s leaf at once. Trade-off: on a genuinely faster link an
+  unlimited device in devices-only mode is capped at 100 Mbit/s; a global
+  limit is unaffected.
+- **Offload: honest, not false.** Software cannot confirm that tethering
+  hardware offload is off, and nothing in this release claims it can.
+  `offload.sh status` now prints `Confirmed: no — software cannot
+  confirm; run proof.sh`, records when the setting was changed
+  (`data/offload.changed`) and when the hotspot last started
+  (`run/hotspot_started`), and a new `offload.sh restart-needed` fires
+  only when an IPA `enable=1` line appears in dmesg after the guard was
+  set to 1. `proof.sh` and `doctor.sh` both print a `restart hotspot`
+  warning in that case, and the WebUI says the Measure verdict is the
+  only confirmation.
+- **IPv6: detected and warned about, not shaped.** Per-device and global
+  limits match IPv4 only, so a client with a global IPv6 address bypassed
+  its limit silently. `doctor.sh` now warns `ipv6-unshaped` and
+  `qos_engine.sh status` prints the warning with the addresses
+  (link-local `fe80::/10` and `::1` excluded — they cannot carry internet
+  traffic), and the WebUI says IPv6 traffic is not shaped. No IPv6 filter
+  is installed: the `tc` test double cannot cover a `protocol ipv6` /
+  `match ip6 dst` filter, so one would ship untested and could break the
+  IPv4 path it shares. Full IPv6 shaping stays open.
+
+### Changed (efficiency — small, safe, no behaviour change except speed)
+
+- `scgkeg_epoch_ymd()` uses `$SCGKEG_AWK` instead of a bare `awk`.
+- `hotspot.sh` reads the upstream gateway and the default-route interface
+  once per process instead of once per candidate/neighbour/client call.
+- `qos_engine.sh` runs `hotspot.sh detect` once per process (cached in
+  `run/iface.<pid>.cache`, removed on exit) instead of once per
+  `iface_from_state()` call. No timings are claimed: the saving is one
+  `ip route` / one detect per process instead of one per lookup.
+
+### Tests
+
+- New coverage: the timers lock (released, refuses while held, `list`
+  does not block, an inherited lock does not deadlock); the burst floor
+  at 1/100/256 kbit/s; r2q/quantum arithmetic (quantum inside the
+  1000..60000-byte no-warning band for 1..100000 kbit/s) and `r2q 8333` /
+  `quantum 1500` in the tc calls; the honest offload status,
+  `restart-needed` quiet before and firing after a later IPA line, and
+  the doctor warning; the hotspot start time being recorded; IPv6
+  detection in the snapshot, status and doctor (quiet for link-local);
+  `epoch_ymd` honouring `$SCGKEG_AWK`; at most 4 route lookups per
+  detect; the iface cache being removed on exit.
+- The old burst-floor expectation (3000) and the old `1Gbit` ceiling
+  expectation in the tests were updated to the new values.
+- CI (ShellCheck + all `tests/test_*.sh` + module zip build) runs on the
+  pull request.
+
+### Still open / needs a real device (Xiaomi 2209116AG)
+
+- **Offload restart:** that the kernel accepts the setting and that a
+  hotspot restart makes the Measure verdict hold after an IPA line.
+- **IPv6:** full per-device IPv6 shaping needs a `tc` mock that models
+  `ip6` filters and a check that the phone's `tc` accepts
+  `match ip6 dst`.
+- **Soft-block burst on the real phone:** that a 1500-byte burst at
+  1 kbit/s behaves as a ~1 kbit/s average on the device's policer.
+- **HTB `quantum 1500`:** that the phone's `tc` (kernel 4.14) accepts
+  an explicit quantum on every class, and that no quantum warning
+  appears in dmesg for a devices-only tree.
+- **Timers lock under the supervisor:** two writers racing on the real
+  service loop (timer tick vs. a WebUI change in the same second).
+
 ## v1.3.2 — doctor that validates, smaller fixes from the v1.3.0 review
 
 ### Fixed
