@@ -63,7 +63,24 @@ SCGKEG_DEFAULT_QDISCS="noqueue pfifo_fast fq_codel fq pfifo mq mqprio"
 find_cmd() {
     common_cmd="$1"
     common_fallback="$2"
-    command -v "$common_cmd" 2>/dev/null || printf '%s\n' "$common_fallback"
+    common_resolved=$(command -v "$common_cmd" 2>/dev/null || true)
+    case "$common_resolved" in
+        /*) printf '%s\n' "$common_resolved"; return 0 ;;
+    esac
+    # BusyBox ash answers `command -v` with the bare applet name ("ip"), which
+    # is not a path and fails every later -x check. The explicit path wins.
+    printf '%s\n' "$common_fallback"
+}
+
+# A command handle is usable when it is an executable path, or a bare name the
+# shell can still resolve (BusyBox applet). Every -x check goes through this.
+scgkeg_cmd_usable() {
+    candidate=${1:-}
+    [ -n "$candidate" ] || return 1
+    case "$candidate" in
+        */*) [ -x "$candidate" ] && return 0; return 1 ;;
+    esac
+    command -v "$candidate" >/dev/null 2>&1
 }
 
 SCGKEG_DATE="${SCGKEG_DATE:-$(find_cmd date /system/bin/date)}"
@@ -81,6 +98,7 @@ SCGKEG_IP="${SCGKEG_IP:-$(find_cmd ip /system/bin/ip)}"
 SCGKEG_TAIL="${SCGKEG_TAIL:-$(find_cmd tail /system/bin/tail)}"
 SCGKEG_WC="${SCGKEG_WC:-$(find_cmd wc /system/bin/wc)}"
 SCGKEG_CHMOD="${SCGKEG_CHMOD:-$(find_cmd chmod /system/bin/chmod)}"
+SCGKEG_CMP="${SCGKEG_CMP:-$(find_cmd cmp /system/bin/cmp)}"
 
 scgkeg_init_state() {
     "$SCGKEG_MKDIR" -p "$SCGKEG_CONFIG_DIR" "$SCGKEG_DATA_DIR" \

@@ -109,10 +109,23 @@ kernel/Android default (`noqueue`, `pfifo_fast`, `fq_codel`, `fq`, `pfifo`,
 `mq`, `mqprio`) or its own. Anything else is refused rather than overwritten,
 because replacing another tool's qdisc can break it silently.
 
+**Interface choice.** The hotspot interface is the one the phone's own traffic
+does *not* leave through. Android keeps no default route in the main table, so
+detection asks the kernel directly (`ip route get 1.1.1.1`, then
+`ip route show table all`) and only falls back to guessing from addresses. If
+you know the interface, pin it with `iface=wlan2` in `config/settings.conf`.
+
+**Multiqueue roots.** Wi-Fi interfaces usually carry an `mq` root qdisc, which
+the kernel refuses to modify in place (`Exclusivity flag on, cannot modify`).
+The engine deletes it, installs its own root, and verifies the result. Android's
+`clsact` qdisc already owns handle `ffff:`, so upload policing attaches to that
+existing hook instead of adding an `ingress` qdisc, and it is never deleted.
+
 **Reconciliation.** The service loop wakes every 30 s, refreshes discovery,
 re-applies the saved policy only if the live state drifted, and samples
 analytics. Nothing is re-applied while the kernel already matches, so the qdisc
-is not churned and flash is not rewritten every cycle.
+is not churned and flash is not rewritten every cycle. The loop only writes a
+log line when something actually changed.
 
 ## WebUI
 
@@ -156,6 +169,10 @@ diagnostic bundle above contains its full output.
 | Symptom | Cause | Fix |
 |---|---|---|
 | `no traffic-control binary found` | no iproute2 `tc` and no BusyBox `tc` applet | put a static `tc` in `bin/tc` |
+| `ip is missing or not executable` | the module could not resolve an absolute `ip` | `command -v ip`; put a static `ip` in `bin/` if it is genuinely absent |
+| `Exclusivity flag on, cannot modify` | an `mq` root qdisc is in the way | update to v1.2.2 or later; the engine now clears it first |
+| `File exists` when adding an ingress qdisc | netd already put a `clsact` qdisc on the interface | same: v1.2.2 attaches to the existing `clsact` instead |
+| the phone's own Wi-Fi slows down instead of the clients | detection picked the station interface | `hotspot.sh status` shows which interface was chosen; pin `iface=` in `config/settings.conf` |
 | `per-device shaping needs iproute2 tc` | BusyBox tc only | same |
 | `refusing to replace foreign root qdisc` | another tool owns the root qdisc | inspect with `tc qdisc show dev <iface>`; set `allow_replace_foreign=1` in `config/settings.conf` only if you know it is safe |
 | `per-device shaping needs the SCGKEG htb hierarchy` | no global limit applied yet | apply a global limit first |

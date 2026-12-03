@@ -103,7 +103,8 @@ add_to_daily() {
 prune() {
     now=$(scgkeg_now)
     if [ -f "$RAW_FILE" ]; then
-        "$SCGKEG_AWK" -F'|' -v cutoff=$((now - RETENTION_RAW)) 'NF >= 4 && $1 >= cutoff' "$RAW_FILE" \
+        "$SCGKEG_AWK" -F'|' -v cutoff=$((now - RETENTION_RAW)) '
+            NF == 4 && $1 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ && $1 >= cutoff' "$RAW_FILE" \
             > "${RAW_FILE}.new" 2>/dev/null || true
         [ -f "${RAW_FILE}.new" ] && "$SCGKEG_MV" -f "${RAW_FILE}.new" "$RAW_FILE" 2>/dev/null || true
     fi
@@ -137,6 +138,12 @@ sample() {
     rx=${counters%%|*}
     tx=${counters#*|}
     now=$(scgkeg_now)
+    # A half-read counter must never reach the samples file: it would shift
+    # every later field and poison the chart.
+    scgkeg_valid_uint "$rx" && scgkeg_valid_uint "$tx" || {
+        scgkeg_warn "analytics sample skipped: counters for $iface are not numeric"
+        return 1
+    }
     printf '%s|%s|%s|%s\n' "$now" "$iface" "$rx" "$tx" >> "$RAW_FILE" || return 1
 
     if [ -f "$LAST_FILE" ]; then

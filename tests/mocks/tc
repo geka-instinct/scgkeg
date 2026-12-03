@@ -57,8 +57,21 @@ case "$obj:$action" in
         ;;
     qdisc:replace|qdisc:add)
         if [ "$ingress" = "1" ]; then
-            printf 'qdisc ingress ffff: parent ffff:fff1\n' > "$state/ingress.$dev"
+            case "$raw" in
+                *clsact*) printf 'qdisc clsact ffff: parent ffff:fff1\n' > "$state/ingress.$dev" ;;
+                *) printf 'qdisc ingress ffff: parent ffff:fff1\n' > "$state/ingress.$dev" ;;
+            esac
             exit 0
+        fi
+        # A multiqueue root is exclusive: the kernel refuses to modify it in
+        # place, which is what the engine has to work around.
+        if [ -f "$state/qdisc.$dev" ]; then
+            case "$(cat "$state/qdisc.$dev")" in
+                *'qdisc mq '*|*'qdisc mqprio '*|*'qdisc noqueue '*)
+                    printf 'Error: Exclusivity flag on, cannot modify.\n' >&2
+                    exit 2
+                    ;;
+            esac
         fi
         case "$kind" in
             htb) printf 'qdisc htb 1: root refcnt 2 default 10 r2q 10\n' > "$state/qdisc.$dev" ;;

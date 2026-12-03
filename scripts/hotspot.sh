@@ -37,15 +37,31 @@ fi
 scgkeg_init_state || exit 1
 
 ACTIVE_IFACE_FILE="$SCGKEG_RUN_DIR/active_iface"
+LAST_SNAPSHOT_FILE="$SCGKEG_RUN_DIR/active_snapshot"
 CLIENTS_FILE="$SCGKEG_DATA_DIR/clients.snapshot"
 DISCOVERY_TMP="$SCGKEG_RUN_DIR/clients.$$"
 
 # The interface carrying the default route is the upstream (station/data)
 # link, never the hotspot. Excluding it is what keeps wlan0 from being shaped
 # when wlan1 is the access point.
+dev_field() {
+    "$SCGKEG_AWK" '{ for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }'
+}
+
 default_route_iface() {
-    "$SCGKEG_IP" route show default 2>/dev/null | "$SCGKEG_AWK" '
-        { for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }'
+    iface=$("$SCGKEG_IP" route show default 2>/dev/null | dev_field)
+    [ -n "$iface" ] && { printf '%s\n' "$iface"; return 0; }
+
+    # Android keeps per-network routing tables, so the default route is often
+    # not in the main table. Ask the kernel which device the internet actually
+    # leaves through; without this the station interface looks like a hotspot.
+    iface=$("$SCGKEG_IP" route get 1.1.1.1 2>/dev/null | dev_field)
+    [ -n "$iface" ] && { printf '%s\n' "$iface"; return 0; }
+
+    iface=$("$SCGKEG_IP" route show table all 2>/dev/null | "$SCGKEG_AWK" '
+        $1 == "default" { for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }')
+    [ -n "$iface" ] && { printf '%s\n' "$iface"; return 0; }
+    return 1
 }
 
 # Private IPv4 addresses, with the interface name read from ip -o output:
@@ -79,6 +95,14 @@ is_ap_like() {
 #   2. known OEM hotspot names that exist and are not the default route
 #   3. any link name that looks AP-like and is not the default route
 select_iface() {
+    # An explicit choice in settings.conf wins over detection: on devices with
+    # several Wi-Fi interfaces no heuristic is always right.
+    pinned=$(scgkeg_get_config "$SCGKEG_CONFIG_DIR/settings.conf" iface 2>/dev/null || true)
+    if [ -n "$pinned" ] && scgkeg_valid_iface "$pinned" && scgkeg_iface_exists "$pinned"; then
+        printf '%s\n' "$pinned"
+        return 0
+    fi
+
     upstream=$(default_route_iface 2>/dev/null || true)
 
     candidates=$(private_ipv4_ifaces 2>/dev/null || true)
@@ -180,7 +204,15 @@ reconcile() {
     count=$("$SCGKEG_WC" -l < "$CLIENTS_FILE" 2>/dev/null | tr -d ' ')
     [ -n "$previous" ] && [ "$previous" != "$iface" ] && \
         scgkeg_log "hotspot interface changed: $previous -> $iface"
-    scgkeg_log "hotspot reconciled: iface=$iface clients=${count:-0}"
+    # A 30 s cycle that finds the same interface and the same client count has
+    # nothing to say. Logging it every cycle buried the real events, so the
+    # summary is written only when the picture changes.
+    signature="$iface:${count:-0}"
+    if [ "$("$SCGKEG_CAT" "$LAST_SNAPSHOT_FILE" 2>/dev/null)" != "$signature" ]; then
+        printf '%s\n' "$signature" > "${LAST_SNAPSHOT_FILE}.new" 2>/dev/null && \
+            "$SCGKEG_MV" -f "${LAST_SNAPSHOT_FILE}.new" "$LAST_SNAPSHOT_FILE" 2>/dev/null || true
+        scgkeg_log "hotspot reconciled: iface=$iface clients=${count:-0}"
+    fi
     return 0
 }
 

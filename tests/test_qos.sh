@@ -105,4 +105,46 @@ run_script qos_engine.sh cleanup >/dev/null 2>&1
 [ -f "$TC_STATE/ingress.wlan1" ] && fail "ingress qdisc survived cleanup" || pass "ingress qdisc removed by cleanup"
 [ -f "$STATE/data/qos.owner.up" ] && fail "upload ownership survived cleanup" || pass "upload ownership removed"
 
+# Android's multiqueue root cannot be replaced in place: the engine must clear
+# it first, then verify the htb root is really there.
+rm -f "$STATE/data/qos.owner" "$TC_STATE/calls"
+printf 'qdisc mq 0: root\n' > "$TC_STATE/qdisc.wlan1"
+out=$(run_script qos_engine.sh apply-global 256 wlan1 2>&1) && pass "mq root replaced" || fail "mq root not replaced: $out"
+assert_contains "$(cat "$TC_STATE/qdisc.wlan1")" "htb" "root qdisc is htb after mq"
+grep -q 'qdisc del dev wlan1 root' "$TC_STATE/calls" && pass "mq root cleared before installing htb" || fail "mq root not cleared first"
+
+printf 'qdisc clsact ffff: parent ffff:fff1\n' > "$TC_STATE/ingress.wlan1"
+rm -f "$TC_STATE/calls"
+out=$(run_script qos_engine.sh apply-global-up 128 wlan1 2>&1) && pass "upload limit works on clsact" || fail "upload limit failed on clsact: $out"
+grep -q 'qdisc add dev wlan1 handle ffff: ingress' "$TC_STATE/calls" \
+    && fail "added an ingress qdisc next to clsact" \
+    || pass "no ingress qdisc added next to clsact"
+assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "police rate 128Kbit" "police filter installed on the clsact hook"
+
+rm -f "$TC_STATE/calls"
+run_script qos_engine.sh clear-global-up >/dev/null 2>&1
+grep -q 'qdisc del dev wlan1 ingress' "$TC_STATE/calls" \
+    && fail "clear-global-up deleted Android's clsact" \
+    || pass "clear-global-up leaves clsact in place"
+
+# tc stderr must not land in a world-readable file.
+if command -v stat >/dev/null 2>&1; then
+    printf 'qdisc netem 8001: root\n' > "$TC_STATE/qdisc.wlan1"
+    rm -f "$STATE/data/qos.owner" "$STATE/data/qos.error"
+    run_script qos_engine.sh apply-global 512 wlan1 >/dev/null 2>&1
+    assert_eq "$(stat -c %a "$STATE/data/qos.error" 2>/dev/null)" "600" "qos.error is root-only"
+    rm -f "$TC_STATE/qdisc.wlan1"
+fi
+
+# The tbf fallback (BusyBox tc) hits the same exclusive root.
+printf 'qdisc mq 0: root\n' > "$TC_STATE/qdisc.wlan1"
+rm -f "$STATE/data/qos.owner" "$TC_STATE/calls"
+out=$(SCGKEG_TC_HTB_OVERRIDE=0; export SCGKEG_TC_HTB_OVERRIDE; run_script qos_engine.sh apply-global 384 wlan1 2>&1) && pass "tbf root installed over mq" || fail "tbf over mq failed: $out"
+assert_contains "$(cat "$TC_STATE/qdisc.wlan1")" "tbf" "tbf root replaced mq"
+rm -f "$TC_STATE/qdisc.wlan1"
+
+caps=$(PATH="$BIN:$PATH" SCGKEG_IP=ip "$TEST_SH" "$PROJECT_ROOT/scripts/qos_engine.sh" capabilities 2>&1)
+assert_contains "$caps" "ip_available=1" "a bare command name counts as available"
+assert_contains "$caps" "ip_command=ip" "capabilities reports which ip it uses"
+
 finish

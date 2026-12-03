@@ -60,7 +60,7 @@ check_files() {
 
 check_tools() {
     if [ -x "$KSU_BUSYBOX" ]; then ok busybox "$KSU_BUSYBOX"; else warn busybox "not found at $KSU_BUSYBOX"; fi
-    if [ -x "$SCGKEG_IP" ]; then ok ip "$SCGKEG_IP"; else bad ip "not executable: $SCGKEG_IP"; fi
+    if scgkeg_cmd_usable "$SCGKEG_IP"; then ok ip "$SCGKEG_IP"; else bad ip "not executable: $SCGKEG_IP"; fi
 }
 
 check_tc() {

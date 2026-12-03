@@ -28,6 +28,14 @@ case "$*" in
     if grep -qE "^[0-9]+: $iface:" "$fixture/links" 2>/dev/null; then exit 0; fi
     exit 1
     ;;
+  "route get "*)
+    cat "$fixture/getroute" 2>/dev/null || exit 1
+    exit 0
+    ;;
+  "route show table all")
+    cat "$fixture/routes.all" 2>/dev/null || exit 1
+    exit 0
+    ;;
   *)
     exit 1
     ;;

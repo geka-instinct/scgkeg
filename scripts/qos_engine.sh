@@ -48,6 +48,11 @@ fi
 # shellcheck disable=SC1090
 . "$COMMON" || exit 1
 
+# Everything this engine writes stays root-only. Without this the daemon's
+# inherited umask left qos.error (tc stderr, interface and address names)
+# world-readable at 0666.
+umask 077
+
 scgkeg_init_state || exit 1
 
 POLICY_FILE="$SCGKEG_DATA_DIR/global.conf"
@@ -75,7 +80,9 @@ capabilities() {
     printf 'tc_command=%s\n' "${SCGKEG_TC_CMD:-none}"
     printf 'tc_kind=%s\n' "${SCGKEG_TC_KIND:-none}"
     printf 'tc_htb=%s\n' "${SCGKEG_TC_HTB:-0}"
-    printf 'ip_available=%s\n' "$([ -x "$SCGKEG_IP" ] && printf 1 || printf 0)"
+    printf 'ip_command=%s\n' "$SCGKEG_IP"
+    printf 'ip_available=%s\n' "$(scgkeg_cmd_usable "$SCGKEG_IP" && printf 1 || printf 0)"
+    printf 'tc_clsact=%s\n' "$(scgkeg_tc qdisc show 2>/dev/null | "$SCGKEG_GREP" -q 'clsact' && printf 1 || printf 0)"
     printf 'root_handle=%s\n' "$SCGKEG_ROOT_HANDLE"
     printf 'global_class=1:%s\n' "$SCGKEG_GLOBAL_CLASS"
     printf 'tc_ingress=%s\n' "$SCGKEG_TC_HTB"
@@ -92,7 +99,7 @@ require_tc() {
         write_error "tc is present but not usable: $SCGKEG_TC_CMD"
         return 1
     fi
-    if [ ! -x "$SCGKEG_IP" ]; then
+    if ! scgkeg_cmd_usable "$SCGKEG_IP"; then
         write_error "ip is missing or not executable: $SCGKEG_IP"
         return 1
     fi
@@ -184,16 +191,43 @@ state_matches() {
     return 1
 }
 
+# Android puts a multiqueue root (mq/mqprio) on Wi-Fi interfaces, and the
+# kernel refuses to modify one in place: "Exclusivity flag on, cannot modify".
+# Anything that wants the root has to delete it first.
+clear_exclusive_root() {
+    iface="$1"
+    kind=$(scgkeg_root_qdisc_kind "$iface" 2>/dev/null || true)
+    case "$kind" in
+        mq|mqprio) scgkeg_tc qdisc del dev "$iface" root 2>/dev/null || true ;;
+    esac
+}
+
 apply_root_htb() {
     iface="$1"
     kbps="$2"
     kind=$(scgkeg_root_qdisc_kind "$iface" 2>/dev/null || true)
     if [ "$kind" != "htb" ]; then
-        scgkeg_tc qdisc replace dev "$iface" root handle "$SCGKEG_ROOT_HANDLE" htb \
-            default "$SCGKEG_GLOBAL_CLASS" 2>"$ERROR_FILE" || {
-            write_error "failed to install htb root on $iface: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
+        # A multiqueue root (mq/mqprio, what Android puts on Wi-Fi interfaces)
+        # cannot be replaced in place: the kernel answers "Exclusivity flag on,
+        # cannot modify". Remove it first; netd recreates one if it still wants
+        # one, and the module's own root is what carries the policy.
+        clear_exclusive_root "$iface"
+        if ! scgkeg_tc qdisc replace dev "$iface" root handle "$SCGKEG_ROOT_HANDLE" htb \
+            default "$SCGKEG_GLOBAL_CLASS" 2>"$ERROR_FILE"; then
+            # Second attempt after clearing the root: some drivers only accept
+            # a fresh add once the old root is gone.
+            scgkeg_tc qdisc del dev "$iface" root 2>/dev/null || true
+            scgkeg_tc qdisc add dev "$iface" root handle "$SCGKEG_ROOT_HANDLE" htb \
+                default "$SCGKEG_GLOBAL_CLASS" 2>"$ERROR_FILE" || {
+                write_error "failed to install htb root on $iface: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
+                return 1
+            }
+        fi
+        installed=$(scgkeg_root_qdisc_kind "$iface" 2>/dev/null || true)
+        if [ "$installed" != "htb" ]; then
+            write_error "verification failed: root qdisc on $iface is ${installed:-unknown}, expected htb"
             return 1
-        }
+        fi
     fi
     scgkeg_tc class replace dev "$iface" parent "$SCGKEG_ROOT_HANDLE" \
         classid "1:$SCGKEG_GLOBAL_CLASS" htb rate "${kbps}kbit" ceil "${kbps}kbit" \
@@ -213,6 +247,7 @@ apply_root_tbf() {
     iface="$1"
     kbps="$2"
     burst=$(scgkeg_burst_bytes "$kbps")
+    clear_exclusive_root "$iface"
     scgkeg_tc qdisc replace dev "$iface" root handle "$SCGKEG_ROOT_HANDLE" tbf \
         rate "${kbps}kbit" burst "$burst" latency 200ms 2>"$ERROR_FILE" || {
         write_error "failed to install tbf root on $iface: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
@@ -303,10 +338,21 @@ ingress_iface_from_state() {
     iface_from_state
 }
 
+# Android attaches a clsact qdisc (also handle ffff:) to Wi-Fi interfaces. It
+# provides the same ingress hook, so its presence means "an ingress hook already
+# exists" and the module must attach filters to it instead of adding one.
 ingress_present() {
     iface="${1:-}"
     scgkeg_valid_iface "$iface" || return 1
-    scgkeg_tc qdisc show dev "$iface" 2>/dev/null | "$SCGKEG_GREP" -q 'ingress'
+    scgkeg_tc qdisc show dev "$iface" 2>/dev/null | "$SCGKEG_GREP" -Eq 'qdisc (ingress|clsact)'
+}
+
+# clsact is Android's, not ours: it is shared with netd and must never be
+# deleted by this module.
+ingress_shared() {
+    iface="${1:-}"
+    scgkeg_valid_iface "$iface" || return 1
+    scgkeg_tc qdisc show dev "$iface" 2>/dev/null | "$SCGKEG_GREP" -q 'qdisc clsact'
 }
 
 # The police action and u32 match exist only in iproute2; BusyBox tc cannot do
@@ -321,7 +367,10 @@ require_ingress_tc() {
 
 ingress_ensure_qdisc() {
     iface="$1"
-    ingress_present "$iface" && return 0
+    if ingress_present "$iface"; then
+        ingress_shared "$iface" && printf 'Using the clsact ingress hook already on %s\n' "$iface" >&2
+        return 0
+    fi
     scgkeg_tc qdisc add dev "$iface" handle "$SCGKEG_INGRESS_HANDLE" ingress 2>"$ERROR_FILE" || {
         write_error "failed to add ingress qdisc on $iface: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
         return 1
@@ -389,11 +438,17 @@ TS=$(scgkeg_now)" || return 1
 clear_global_up() {
     iface=$(scgkeg_get_config "$OWNER_UP_FILE" iface 2>/dev/null || true)
     if [ -n "$iface" ] && scgkeg_iface_exists "$iface" && ingress_present "$iface"; then
-        scgkeg_tc qdisc del dev "$iface" ingress 2>/dev/null || {
-            write_error "failed to remove ingress qdisc from $iface"
-            return 1
-        }
-        scgkeg_log "upload policy removed: iface=$iface"
+        if ingress_shared "$iface"; then
+            # clsact belongs to Android; removing it would break netd's own
+            # filters. The module's police filters are already gone.
+            scgkeg_log "upload policy removed: iface=$iface (clsact left in place)"
+        else
+            scgkeg_tc qdisc del dev "$iface" ingress 2>/dev/null || {
+                write_error "failed to remove ingress qdisc from $iface"
+                return 1
+            }
+            scgkeg_log "upload policy removed: iface=$iface"
+        fi
     fi
     "$SCGKEG_RM" -f "$OWNER_UP_FILE" "$POLICY_UP_FILE" "$DEVICE_UP_FILE" 2>/dev/null || true
     return 0

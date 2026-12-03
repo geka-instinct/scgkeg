@@ -1,5 +1,57 @@
 # Changelog
 
+## v1.2.2 — first-run fixes from a real device
+
+Everything here comes from one diagnostic bundle exported on a rooted Xiaomi
+2209116AG (Android 17, KernelSU). On that phone the module reported success
+while nothing was being shaped, so this release is about the gap between
+"the command ran" and "the limit is real".
+
+### Fixed
+
+- **`ip is missing or not executable: ip`.** Command lookup returned a bare
+  BusyBox applet name (`ip`), and the availability check tested it with
+  `-x`, which only accepts a path. Every egress apply and reconcile therefore
+  died before touching `tc`. Lookup now resolves an absolute path and the
+  check accepts both a path and a name that resolves on `PATH`
+  (`scgkeg_cmd_usable`). The same check is used by `doctor.sh`.
+- **The phone's own Wi-Fi was the hotspot.** Android keeps no default route in
+  the main table, so "the interface without the default route" matched the
+  station (`wlan0`, 192.168.1.8) and the module shaped the phone's upstream
+  connection instead of the access point (`wlan2`, 10.249.89.166). Detection
+  now asks the kernel: `ip route get 1.1.1.1`, then `ip route show table all`,
+  then the old heuristic. An `iface=` line in `config/settings.conf` still
+  pins the interface and wins over detection.
+- **`Exclusivity flag on, cannot modify`.** Wi-Fi interfaces carry an `mq`
+  root qdisc, which the kernel refuses to modify in place, so both the htb and
+  the tbf root failed to install. The engine now clears an `mq`/`mqprio` root
+  first, retries, and verifies the installed root really is what it asked for.
+- **Upload limits failed next to netd's `clsact`.** Android's `clsact` qdisc
+  already holds handle `ffff:`, so adding an `ingress` qdisc was refused. The
+  engine now reuses the existing hook when `clsact` is there, adds the police
+  filter to it, and never deletes it (only its own filters).
+- **Empty analytics rows.** A counter read that returned nothing produced
+  `1796305799|wlan0||4269474|1561357`; the row survived pruning because the
+  check counted fields instead of validating them. Samples now require both
+  counters to be numeric, and pruning keeps only well-formed rows.
+- **Diagnostic bundle skipped the saved settings.** It looked for
+  `data/settings.conf`; the file is `config/settings.conf`. It now reads the
+  config directory and also dumps `ip route get 1.1.1.1` and
+  `ip route show table all`.
+- **`data/qos.error` was world-readable (`0666`).** The engine now runs with
+  `umask 077`, so `tc` stderr and the state files it writes stay root-only.
+- **Log noise.** `hotspot reconciled: ...` was written every 30 s cycle (twice
+  per cycle, because the device refresh reconciled again), which buried real
+  events. The summary is now written only when the interface or the client
+  count changes, and the device database line only when the records change.
+
+### Tests
+
+184 assertions, up from 163. New coverage: a bare command name still counts as
+available, `mq` and `clsact` as they appear on Android, the station-vs-AP
+selection when the main table has no default route, a broken counter not
+poisoning analytics, and settings read from the config directory.
+
 ## v1.2.1 — diagnostic bundle export and WebUI refresh
 
 ### Added

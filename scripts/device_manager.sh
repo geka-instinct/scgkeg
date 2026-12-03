@@ -67,6 +67,8 @@ policy_for() {
 
 refresh() {
     [ -f "$HOTSPOT" ] || { scgkeg_error "hotspot.sh is missing"; return 1; }
+    # The supervisor reconciles just before it calls us; a second pass here is
+    # harmless because reconcile is silent while nothing changes.
     scgkeg_run "$HOTSPOT" reconcile >/dev/null 2>&1 || scgkeg_warn "hotspot discovery did not find an active interface"
     : > "$TMP_FILE" || return 1
     now=$(scgkeg_now)
@@ -98,9 +100,14 @@ refresh() {
             "$SCGKEG_MV" -f "${TMP_FILE}.dedup" "$TMP_FILE" 2>/dev/null || true
     fi
     "$SCGKEG_CHMOD" 0600 "$TMP_FILE" 2>/dev/null || true
+    changed=1
+    if [ -f "$DEVICES_FILE" ] && "$SCGKEG_CMP" -s "$TMP_FILE" "$DEVICES_FILE" 2>/dev/null; then
+        changed=0
+    fi
     "$SCGKEG_MV" -f "$TMP_FILE" "$DEVICES_FILE" 2>/dev/null || return 1
     "$SCGKEG_CHMOD" 0600 "$DEVICES_FILE" 2>/dev/null || true
-    scgkeg_log "device database refreshed: records=$("$SCGKEG_WC" -l < "$DEVICES_FILE" 2>/dev/null | tr -d ' ')"
+    [ "$changed" -eq 0 ] || \
+        scgkeg_log "device database refreshed: records=$("$SCGKEG_WC" -l < "$DEVICES_FILE" 2>/dev/null | tr -d ' ')"
 }
 
 list_devices() {

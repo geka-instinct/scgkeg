@@ -196,8 +196,11 @@ if [ -d "$SCGKEG_DATA_DIR" ]; then
 fi
 
 diag_section "Saved settings"
-"$SCGKEG_SED" -n 'p' "$SCGKEG_DATA_DIR/settings.conf" 2>/dev/null >> "$DIAG_TMP" \
-    || printf '(no settings.conf)\n' >> "$DIAG_TMP"
+if [ -f "$SCGKEG_CONFIG_DIR/settings.conf" ]; then
+    "$SCGKEG_CAT" "$SCGKEG_CONFIG_DIR/settings.conf" >> "$DIAG_TMP" 2>/dev/null
+else
+    printf '(no settings.conf)\n' >> "$DIAG_TMP"
+fi
 
 # ---------------------------------------------------------------------------
 # 4. interfaces, hotspot and routes
@@ -206,6 +209,8 @@ diag_section "Interfaces"
 diag_try "ip addr" "$SCGKEG_IP" -o addr show
 diag_try "ip link" "$SCGKEG_IP" -o link show
 diag_try "ip route" "$SCGKEG_IP" route show
+diag_try "ip route get 1.1.1.1" "$SCGKEG_IP" route get 1.1.1.1
+diag_try "ip route table all" "$SCGKEG_IP" route show table all
 diag_try "hotspot status" "$SCGKEG_SH" "$SCGKEG_ROOT/scripts/hotspot.sh" status
 
 # ---------------------------------------------------------------------------

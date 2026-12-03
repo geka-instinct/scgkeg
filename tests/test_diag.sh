@@ -9,7 +9,7 @@ mkdir -p "$STATE/data" "$STATE/log" "$STATE/config" "$STATE/run"
 printf 'dev-1|192.168.43.5|aa:bb:cc:dd:ee:01|active|wlan1|512|none|2026-01-01 00:00:00\n' \
     > "$STATE/data/devices.conf"
 printf 'LIMIT_KPS=512\nINTERFACE=wlan1\n' > "$STATE/data/global.conf"
-printf 'interval=30\n' > "$STATE/data/settings.conf"
+printf 'allow_replace_foreign=0\n' > "$STATE/config/settings.conf"
 printf 'service started\nreconcile ok\n' > "$STATE/log/test.log"
 
 # A token file must never end up in the bundle.
@@ -41,6 +41,8 @@ assert_contains "$body" "KernelSU v1.0.0-test" "bundle records the root manager 
 assert_contains "$body" "===== Traffic control =====" "bundle has a traffic-control section"
 assert_contains "$body" "tc qdisc dev wlan1" "bundle dumps the qdisc of the hotspot interface"
 assert_contains "$body" "tc filter dev wlan1 (ingress)" "bundle dumps ingress filters"
+assert_contains "$body" "===== Saved settings =====" "bundle has a saved-settings section"
+assert_contains "$body" "allow_replace_foreign=0" "saved settings are read from the config directory"
 assert_contains "$body" "===== Engine =====" "bundle has an engine section"
 assert_contains "$body" "===== Hotspot clients =====" "bundle has a clients section"
 assert_contains "$body" "aa:bb:cc:dd:ee:01" "bundle includes client MAC addresses"
