@@ -50,7 +50,11 @@ dev_field() {
 }
 
 default_route_iface() {
-    iface=$("$SCGKEG_IP" route show default 2>/dev/null | dev_field)
+    # Some builds of `ip` ignore the "default" selector and print the whole main
+    # table. Only a line that really starts with "default" counts; taking the
+    # first "dev" of any line made the access point look like the upstream.
+    iface=$("$SCGKEG_IP" route show default 2>/dev/null | "$SCGKEG_AWK" '
+        $1 == "default" { for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }')
     [ -n "$iface" ] && { printf '%s\n' "$iface"; return 0; }
 
     # Android keeps per-network routing tables, so the default route is often
@@ -300,6 +304,19 @@ collect_clients() {
     return 0
 }
 
+# Older versions listed the upstream router as a device. Drop that record so it
+# does not sit in the device list or take a policy.
+purge_gateway_record() {
+    gw=$(upstream_gateway 2>/dev/null || true)
+    [ -n "$gw" ] || return 0
+    devfile="$SCGKEG_DATA_DIR/devices.conf"
+    [ -f "$devfile" ] || return 0
+    "$SCGKEG_GREP" -q "|$gw|" "$devfile" 2>/dev/null || return 0
+    "$SCGKEG_GREP" -vF "|$gw|" "$devfile" > "$devfile.new" 2>/dev/null || true
+    "$SCGKEG_MV" -f "$devfile.new" "$devfile" 2>/dev/null || return 0
+    scgkeg_log "removed the upstream router $gw from the device list"
+}
+
 reconcile() {
     if iface=$(select_iface 2>/dev/null); then
         printf '0\n' > "$MISS_FILE" 2>/dev/null || true
@@ -339,6 +356,7 @@ reconcile() {
     "$SCGKEG_MV" -f "$DISCOVERY_TMP" "$CLIENTS_FILE" 2>/dev/null || return 1
     "$SCGKEG_CHMOD" 0600 "$CLIENTS_FILE" 2>/dev/null || true
 
+    purge_gateway_record "$iface"
     count=$("$SCGKEG_WC" -l < "$CLIENTS_FILE" 2>/dev/null | tr -d ' ')
     [ -n "$previous" ] && [ "$previous" != "$iface" ] && \
         scgkeg_log "hotspot interface changed: $previous -> $iface"

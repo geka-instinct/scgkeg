@@ -1,5 +1,27 @@
 # Changelog
 
+## v1.2.4 — the access point was mistaken for the upstream
+
+Found in a v1.2.3 diagnostic bundle from the same Xiaomi 2209116AG. The module
+shaped `wlan0` (the phone's own Wi-Fi station, 192.168.1.x) and not `wlan2`
+(the access point, `iw` type AP), and the doctor still reported OK.
+
+### Fixed
+
+- **Upstream detection.** On this phone `ip route show default` ignores the
+  selector and prints the whole main table, which has no default route. The
+  first `dev` on the first line was `wlan2`, so the access point was excluded
+  as "upstream" and the station won. Only a line that starts with `default`
+  counts now, then `ip route get 1.1.1.1`, then the all-tables lookup. A test
+  reproduces the bundle's output and fails on v1.2.3.
+- **Self-migration.** Once the right interface is chosen, the next reconcile
+  removes the SCGKEG qdisc from `wlan0` (it is recorded as owned) and applies
+  the saved limit to `wlan2`. No manual step.
+- **Router record.** The upstream router (192.168.1.1) is dropped from the
+  device list if an older version stored it.
+
+Not verified on a phone. 222 checks pass on a Linux host with mocks.
+
 ## v1.2.3 — automatic detection, self-repair, one writer at a time
 
 A second review of a v1.2.1 diagnostic bundle found that v1.2.2 fixed the

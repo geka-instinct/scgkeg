@@ -40,6 +40,15 @@ printf 'default via 192.168.1.1 dev wlan0 proto static\n' > "$FIXTURE/routes.all
 iface=$(run_script hotspot.sh detect 2>/dev/null)
 assert_eq "$iface" "wlan2" "route table all is the last resort for the upstream"
 
+# Real device: `ip route show default` printed the whole main table (no default
+# line), and the first "dev" was the access point. It must not become upstream.
+printf '10.249.89.0/24 dev wlan2 proto kernel scope link src 10.249.89.166\n192.168.1.0/24 dev wlan0 proto kernel scope link src 192.168.1.8\n' > "$FIXTURE/default"
+upstream=$(run_script hotspot.sh status 2>/dev/null | sed -n 's/^Upstream (default route): //p')
+assert_eq "$upstream" "wlan0" "a table dump without a default line does not name the AP as upstream"
+iface=$(run_script hotspot.sh detect 2>/dev/null)
+assert_eq "$iface" "wlan2" "the AP is still selected when ip ignores the default selector"
+: > "$FIXTURE/default"
+
 printf 'iface=wlan2\n' > "$STATE/config/settings.conf"
 iface=$(run_script hotspot.sh detect 2>/dev/null)
 assert_eq "$iface" "wlan2" "settings.conf iface pins the interface"
