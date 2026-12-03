@@ -96,7 +96,7 @@ async function resolveModuleDir() {
 
 async function run(scriptName, args = []) {
   const dir = await resolveModuleDir();
-  const allowed = new Set(["hotspot.sh", "qos_engine.sh", "device_manager.sh", "analytics.sh", "database.sh", "doctor.sh"]);
+  const allowed = new Set(["hotspot.sh", "qos_engine.sh", "device_manager.sh", "analytics.sh", "database.sh", "doctor.sh", "diag_export.sh"]);
   if (!allowed.has(scriptName)) throw new Error("Unsupported backend script.");
   const command = ["/system/bin/sh", shellQuote(`${dir}/scripts/${scriptName}`), ...args.map(shellQuote)].join(" ");
   const result = await execRaw(command);
@@ -201,6 +201,9 @@ export const api = {
     if (!Number.isInteger(count) || count < 1 || count > 1000) throw new Error("Invalid log line count.");
     const result = await execRaw(`tail -n ${count} ${shellQuote("/data/adb/ksu/scgkeg/log/service.log")} 2>/dev/null || true`);
     return result.stdout;
+  },
+  async exportDiagnostics() {
+    return run("diag_export.sh", []);
   },
   async doctor() {
     const result = await execRaw(`/system/bin/sh ${shellQuote(`${await resolveModuleDir()}/scripts/doctor.sh`)} 2>&1 || true`);

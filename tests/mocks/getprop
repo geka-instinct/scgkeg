@@ -1,0 +1,15 @@
+#!/bin/sh
+# Test double for Android's getprop.
+case "${1:-}" in
+  ro.product.manufacturer) echo "TestCorp" ;;
+  ro.product.model) echo "Pixel Test" ;;
+  ro.product.device) echo "testdevice" ;;
+  ro.build.version.release) echo "14" ;;
+  ro.build.version.sdk) echo "34" ;;
+  ro.build.display.id) echo "TEST.20260101" ;;
+  ro.build.type) echo "userdebug" ;;
+  ro.boot.verifiedbootstate) echo "orange" ;;
+  ro.hardware) echo "testhw" ;;
+  *) echo "" ;;
+esac
+exit 0

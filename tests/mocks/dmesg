@@ -1,0 +1,8 @@
+#!/bin/sh
+# Test double for dmesg: kernel net_sched lines plus unrelated noise.
+cat <<'LINES'
+[ 1.000000] net_sched: sch_htb: hierarchical token bucket
+[ 2.000000] cfg80211: loaded
+[ 3.000000] unrelated driver message
+LINES
+exit 0

@@ -11,8 +11,11 @@ FIXTURE="$TMP/fixture"
 NET="$TMP/net"
 
 mkdir -p "$BIN" "$FIXTURE" "$STATE" "$NET"
-cp "$PROJECT_ROOT/tests/mocks/ip" "$PROJECT_ROOT/tests/mocks/tc" "$PROJECT_ROOT/tests/mocks/id" "$BIN/"
-chmod 0755 "$BIN/ip" "$BIN/tc" "$BIN/id"
+for mock in ip tc id getprop uname logcat dmesg ksud; do
+    [ -f "$PROJECT_ROOT/tests/mocks/$mock" ] || continue
+    cp "$PROJECT_ROOT/tests/mocks/$mock" "$BIN/"
+    chmod 0755 "$BIN/$mock"
+done
 
 export IP_FIXTURE="$FIXTURE"
 export TC_STATE="$TMP/tcstate"
@@ -27,6 +30,13 @@ export SCGKEG_TC="$BIN/tc"
 export SCGKEG_ID="$BIN/id"
 export SCGKEG_SYS_CLASS_NET="$NET"
 export SCGKEG_SH="$TEST_SH"
+export SCGKEG_GETPROP="$BIN/getprop"
+export SCGKEG_UNAME="$BIN/uname"
+export SCGKEG_LOGCAT="$BIN/logcat"
+export SCGKEG_DMESG="$BIN/dmesg"
+export SCGKEG_KSUD="$BIN/ksud"
+export SCGKEG_DIAG_DIR="$TMP/download"
+export SCGKEG_DIAG_STAMP="20260101-000000"
 
 FAILED=0
 PASSED=0

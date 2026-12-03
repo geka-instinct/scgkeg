@@ -1,0 +1,8 @@
+#!/bin/sh
+# Test double for logcat: related and unrelated lines.
+cat <<'LINES'
+01-01 00:00:01.000  1000  1000 I scgkeg  : reconcile start
+01-01 00:00:02.000  1000  1000 I netd    : qdisc change on wlan1
+01-01 00:00:03.000  1000  1000 I ActivityManager: unrelated line
+LINES
+exit 0

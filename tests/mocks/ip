@@ -10,6 +10,10 @@ case "$*" in
     cat "$fixture/default" 2>/dev/null
     exit 0
     ;;
+  "-o addr show"|"addr show")
+    cat "$fixture/addrs" 2>/dev/null
+    exit 0
+    ;;
   "-o link show")
     cat "$fixture/links" 2>/dev/null
     exit 0

@@ -1,0 +1,8 @@
+#!/bin/sh
+# Test double for uname.
+case "${1:-}" in
+  -a) echo "Linux localhost 5.10.0-test #1 SMP PREEMPT aarch64 Toybox" ;;
+  -r) echo "5.10.0-test" ;;
+  *) echo "Linux" ;;
+esac
+exit 0

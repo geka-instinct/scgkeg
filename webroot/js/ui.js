@@ -314,6 +314,19 @@ function bind() {
       notice(error.message, "error");
     }
   });
+  $("exportDiag")?.addEventListener("click", async () => {
+    const button = $("exportDiag");
+    try {
+      busy(button, true);
+      setText("diagOut", "Collecting…");
+      setText("diagOut", await api.exportDiagnostics());
+      notice("Diagnostic bundle exported.", "ok");
+    } catch (error) {
+      setText("diagOut", error.message);
+    } finally {
+      busy(button, false);
+    }
+  });
   $("refreshLog")?.addEventListener("click", refreshAdmin);
   $("runDoctor")?.addEventListener("click", runDoctor);
   $("backup")?.addEventListener("click", async () => {

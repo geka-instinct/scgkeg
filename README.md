@@ -12,14 +12,17 @@ inside KernelSU Manager.
 
 ## Status
 
-v1.2.0 shapes download and polices upload: a global limit, a per-device limit,
+v1.2.1 shapes download and polices upload: a global limit, a per-device limit,
 and an upload cap for the hotspot or for one client. Every change is read back
-from kernel state before it is reported as applied.
+from kernel state before it is reported as applied. One tap on the KernelSU
+Action button (or one button in the WebUI) writes a full diagnostic bundle to
+`/sdcard/Download`.
 
 It has **not** been run on a real rooted device yet. The shell logic is covered
-by 121 off-device assertions against mocked `ip`/`tc`, and the tc command
-sequences follow iproute2 syntax, but vendor kernels, SELinux contexts and
-Android's own tethering qdiscs can still surprise you. Run `doctor` first.
+by 159 off-device assertions against mocked `ip`/`tc`/`getprop`/`logcat`, and
+the tc command sequences follow iproute2 syntax, but vendor kernels, SELinux
+contexts and Android's own tethering qdiscs can still surprise you. Run
+`doctor` first.
 
 ## Requirements
 
@@ -37,7 +40,7 @@ per-device limits. Drop a static iproute2 `tc` into `bin/tc` to enable the rest.
 
 ## Install
 
-1. Download `scgkeg-v1.2.0.zip` from Releases (or build it: `./build.sh`).
+1. Download `scgkeg-v1.2.1.zip` from Releases (or build it: `./build.sh`).
 2. KernelSU Manager → Modules → Install from storage → pick the zip.
 3. Reboot.
 4. Open the module's WebUI from the module card, or run the diagnostic first:
@@ -86,6 +89,7 @@ decimals are allowed (`1.5M` = 1536 kbit/s).
 | `analytics.sh` | `sample`, `status`, `history raw\|daily`, `prune` |
 | `database.sh` | `init`, `get FILE KEY`, `set FILE KEY VALUE`, `delete FILE KEY`, `list FILE`, `backup`, `repair`, `migrate` |
 | `doctor.sh` | no arguments: full diagnostic, exit 1 if a check failed |
+| `diag_export.sh` | `[OUTDIR]`: write one diagnostic bundle (default `/sdcard/Download`) |
 
 ## How it works
 
@@ -114,13 +118,36 @@ is not churned and flash is not rewritten every cycle.
 
 Dashboard (interface, limit, mode, devices, ownership), Devices (per-client
 rate controls), Analytics (daily traffic chart), Administration (doctor,
-capabilities, QoS state, log, settings, backup). The page talks to the scripts
+capabilities, QoS state, log, settings, backup, diagnostic export). The page talks to the scripts
 through the KernelSU WebUI bridge and never accepts a free-form shell command
 from the browser.
 
+## Diagnostics
+
+When something misbehaves, export a bundle and send that file:
+
+- KernelSU manager → module → **Action** button, or
+- WebUI → **Administration** → *Export diagnostic bundle*, or
+- `su -c 'sh /data/adb/modules/scgkeg/scripts/diag_export.sh'`
+
+The bundle is one text file at `/sdcard/Download/scgkeg-diag-<timestamp>.txt`
+with the device and kernel build, root manager and module version, the module
+state tree and config, interfaces and routes, `tc` qdisc/class/filter state for
+every interface in both directions, `tc -s` counters, engine `capabilities` and
+`status`, the client list, full `doctor.sh` output, analytics, the module log,
+and `logcat`/`dmesg` lines filtered to tc, qdisc, wlan and hotspot.
+
+It contains the **IP and MAC addresses of hotspot clients**. That is what makes
+it useful for diagnosis, and it is why you should look at it before sending it
+to anyone you do not trust. Secrets are never included: the WebUI token file
+and any file whose name looks like a token, password or key is skipped (and
+marked as skipped). Each section is capped at 400 lines (`SCGKEG_DIAG_LINES`).
+The export only reads; it never changes tc state.
+
 ## Troubleshooting
 
-Start with `doctor.sh`. It prints `OK` / `WARN` / `FAIL` per check.
+Start with `doctor.sh`. It prints `OK` / `WARN` / `FAIL` per check, and the
+diagnostic bundle above contains its full output.
 
 | Symptom | Cause | Fix |
 |---|---|---|

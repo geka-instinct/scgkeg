@@ -1,5 +1,40 @@
 # Changelog
 
+## v1.2.1 — diagnostic bundle export
+
+### Added
+
+- **One-tap diagnostic export.** `scripts/diag_export.sh` collects everything
+  needed to diagnose a problem into a single plain-text file and prints its
+  path:
+  - device, Android build, kernel release, root manager and module version;
+  - the module's state tree, config files and saved settings;
+  - interfaces, hotspot status and routes;
+  - `tc qdisc` / `tc class` / `tc filter` state for every interface, egress and
+    ingress, plus `tc -s` counters;
+  - engine `capabilities` and `status`, and the client list;
+  - full `doctor.sh` output;
+  - analytics status and the module log;
+  - `logcat` and `dmesg` lines filtered to tc, qdisc, wlan and hotspot.
+- The file is written to `/sdcard/Download/scgkeg-diag-<timestamp>.txt`. If
+  that directory is not writable it falls back to the module state directory,
+  then `/data/local/tmp`.
+- **KernelSU Action button** now exports the bundle instead of printing a
+  short doctor summary (doctor output is inside the bundle).
+- **WebUI**: Administration → *Export diagnostic bundle*, which writes the same
+  file and shows its path.
+
+### Notes
+
+- The bundle contains the **IP and MAC addresses of hotspot clients**, interface
+  names and kernel state. That is deliberate: it is meant to be sent for
+  diagnosis. Review it before sharing it with anyone you do not trust.
+- Secrets are never written: the WebUI token file and any file whose name looks
+  like a token, password or key is skipped and named as skipped in the bundle.
+- Every section is capped (400 lines by default, `SCGKEG_DIAG_LINES`) so the
+  file stays small enough to send.
+- `diag_export.sh` never changes tc state: it only reads.
+
 ## v1.2.0 — upload limits and the review fixes
 
 There was no v1.1.1: v1.1.0 was the last published version and this release

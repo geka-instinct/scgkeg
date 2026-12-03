@@ -1,0 +1,4 @@
+#!/bin/sh
+# Test double for ksud.
+echo "KernelSU v1.0.0-test"
+exit 0
