@@ -52,7 +52,7 @@ CHANGED_FILE="$SCGKEG_DATA_DIR/offload.changed"
 HOTSPOT_STARTED_FILE="$SCGKEG_RUN_DIR/hotspot_started"
 DMESG_CMD="${SCGKEG_DMESG:-dmesg}"
 
-# Epoch -> "YYYY-MM-DD HH:MM:SS UTC" by arithmetic (no GNU date -d on Android).
+# Epoch -> "YYYY-MM-DD HH:MM:SS UTC" by arithmetic (toybox date has no epoch option on Android).
 fmt_epoch() {
     epoch="${1:-}"
     scgkeg_valid_uint "$epoch" || { printf 'unknown\n'; return 0; }
