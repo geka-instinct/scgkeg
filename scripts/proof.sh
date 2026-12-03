@@ -153,4 +153,12 @@ case "$verdict" in
     holding) printf 'Verdict: limit is holding. Packets are counted in the class and the rate stays at or below the limit.\n' ;;
     *) printf 'Verdict: traffic is counted but no class carries a limit to compare with.\n' ;;
 esac
+
+# Software cannot confirm that offload is off; this verdict is the only
+# confirmation. If the kernel log shows the IPA path switched on after the
+# guard was set, say so explicitly: the hotspot has to be restarted before
+# any verdict here can be trusted.
+if [ -f "$OFFLOAD" ] && scgkeg_run "$OFFLOAD" restart-needed >/dev/null 2>&1; then
+    printf 'WARNING: IPA offload was enabled in the kernel log after tether_offload_disabled was set to 1 — restart hotspot and run proof.sh again. The Measure verdict above is the only confirmation that a limit holds.\n'
+fi
 exit 0

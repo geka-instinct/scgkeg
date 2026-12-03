@@ -71,6 +71,11 @@ write_fixtures
 run_script hotspot.sh reconcile >/dev/null 2>&1
 snapshot="$STATE/data/clients.snapshot"
 assert_eq "$(wc -l < "$snapshot" | tr -d ' ')" "3" "snapshot keeps two IPv4 clients and one IPv6 entry"
+started=$(cat "$STATE/run/hotspot_started" 2>/dev/null)
+case "$started" in
+    ''|*[!0-9]*) fail "hotspot start time not recorded" ;;
+    *) pass "hotspot start time recorded" ;;
+esac
 assert_contains "$(cat "$snapshot")" "aa:bb:cc:dd:ee:01" "reachable client recorded"
 assert_not_contains "$(cat "$snapshot")" "192.168.43.7" "FAILED neighbour is not a client"
 

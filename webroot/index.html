@@ -122,7 +122,7 @@
         <button id="showOffload" type="button">Offload status</button>
       </div>
       <pre id="proofOut">Start a download on the limited device, then press "Measure". It reports the bytes counted in each limit class and says whether the limit holds, or whether the traffic bypasses the kernel (hardware offload).</pre>
-      <p class="hint">SCGKEG switches tethering hardware offload off by itself while a limit exists, because offloaded traffic never reaches the limit. If a limit still does not hold, switch the hotspot off and on once.</p>
+      <p class="hint">SCGKEG switches tethering hardware offload off by itself while a limit exists, because offloaded traffic never reaches the limit. Software cannot confirm that offload is actually off — the Measure verdict above is the only confirmation. If a limit still does not hold, switch the hotspot off and on once.</p>
     </div>
     <div class="grid spaced">
       <div class="card"><h2>Capabilities</h2><pre id="capsOut">Loading…</pre></div>

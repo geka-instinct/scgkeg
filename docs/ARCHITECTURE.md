@@ -200,3 +200,29 @@ IFB-based shaping is the upgrade path if drop-on-excess turns out to be too
 harsh on a device: it needs `modprobe ifb` (or a built-in `ifb` driver) and a
 redirect filter, and it would reuse the same slot allocation and ownership
 records.
+
+## Hardware offload: what software can and cannot confirm (v1.3.3-mv1)
+
+`scripts/offload.sh` sets `Settings.Global tether_offload_disabled=1` while
+a limit exists, but that is a request to the tethering service, not proof:
+the Qualcomm WLAN/IPA driver can still switch the offload path on when the
+hotspot starts, and no Android API reports whether traffic actually takes
+that path. So nothing in this module ever says offload is "confirmed off".
+
+What it does say, in `offload.sh status`, in `doctor.sh` and in `proof.sh`:
+
+- `Confirmed: no — software cannot confirm; run proof.sh`.
+- When the setting was changed (`data/offload.changed`: epoch plus the
+  dmesg timestamp of the last IPA enable line at that moment) and when the
+  hotspot last started (`run/hotspot_started`, written by `hotspot.sh
+  reconcile` on a new interface).
+- A `restart hotspot` warning when an IPA `enable=1` line appears in dmesg
+  after the guard was set (`offload.sh restart-needed`, exit 0). With no
+  change record — set before v1.3.3-mv1, or set by hand — any IPA line in
+  the log triggers the same warning, because the setting only takes effect
+  when the hotspot next starts.
+
+The Measure verdict (`proof.sh`) is the only confirmation that a limit
+holds: packets counted in the class at or below the limit. A "holding"
+verdict with a stale IPA line and no restart warning is still only as good
+as the window it measured.

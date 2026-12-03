@@ -37,6 +37,7 @@ fi
 scgkeg_init_state || exit 1
 
 ACTIVE_IFACE_FILE="$SCGKEG_RUN_DIR/active_iface"
+HOTSPOT_STARTED_FILE="$SCGKEG_RUN_DIR/hotspot_started"
 LAST_SNAPSHOT_FILE="$SCGKEG_RUN_DIR/active_snapshot"
 MISS_FILE="$SCGKEG_RUN_DIR/hotspot_miss"
 CLIENTS_FILE="$SCGKEG_DATA_DIR/clients.snapshot"
@@ -388,6 +389,14 @@ reconcile() {
     printf '%s\n' "$iface" > "${ACTIVE_IFACE_FILE}.new" || return 1
     "$SCGKEG_MV" -f "${ACTIVE_IFACE_FILE}.new" "$ACTIVE_IFACE_FILE" 2>/dev/null || return 1
     "$SCGKEG_CHMOD" 0600 "$ACTIVE_IFACE_FILE" 2>/dev/null || true
+    # A new interface (or the first record) is a new hotspot session: note
+    # when it started, so offload.sh can say whether the guard was set
+    # before or after the hotspot came up.
+    if [ "$previous" != "$iface" ] || [ ! -f "$HOTSPOT_STARTED_FILE" ]; then
+        printf '%s\n' "$(scgkeg_now)" > "${HOTSPOT_STARTED_FILE}.new" 2>/dev/null && \
+            "$SCGKEG_MV" -f "${HOTSPOT_STARTED_FILE}.new" "$HOTSPOT_STARTED_FILE" 2>/dev/null || true
+        "$SCGKEG_CHMOD" 0600 "$HOTSPOT_STARTED_FILE" 2>/dev/null || true
+    fi
 
     collect_clients "$iface" "$DISCOVERY_TMP" || {
         "$SCGKEG_RM" -f "$DISCOVERY_TMP" 2>/dev/null || true

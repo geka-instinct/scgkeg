@@ -51,6 +51,28 @@ assert_eq "$(cat "$SETTINGS_FILE")" "1" "device limit also turns offload off"
 run_script qos_engine.sh remove-device 192.168.43.5 >/dev/null 2>&1
 assert_eq "$(cat "$SETTINGS_FILE")" "0" "the user's own value (0) is restored"
 
+# --- offload honesty (v1.3.3-mv1) -------------------------------------------
+# Software cannot confirm that offload is off: status says so, records when
+# the setting was changed, and only asks for a hotspot restart when an IPA
+# enable line appears after the guard was set.
+run_script qos_engine.sh apply-global 512 wlan1 >/dev/null 2>&1
+st=$(run_script offload.sh status)
+assert_contains "$st" "Confirmed: no — software cannot confirm; run proof.sh" "status never claims offload is confirmed off"
+assert_contains "$st" "Setting changed:" "status records when the setting was changed"
+assert_contains "$st" "Hotspot last started: unknown" "no hotspot start recorded yet in this fixture"
+run_script offload.sh restart-needed >/dev/null 2>&1 && fail "restart needed with no new IPA line" || pass "no restart needed while the IPA line predates the guard"
+cat > "$BIN/dmesg" <<'SH'
+#!/bin/sh
+echo "[ 250.0] wlan: [2860:I:IPA] wlan_ipa_uc_offload_enable_disable: 1966: offload_type=0, session_id=1, enable=1"
+SH
+chmod 0755 "$BIN/dmesg"
+st=$(run_script offload.sh status)
+assert_contains "$st" "restart hotspot" "status warns after a new IPA enable line"
+run_script offload.sh restart-needed >/dev/null 2>&1 && pass "restart-needed fires after a new IPA line" || fail "restart-needed missed a new IPA line"
+doc=$(run_script doctor.sh 2>&1 || true)
+assert_contains "$doc" "restart hotspot" "doctor warns to restart the hotspot"
+run_script qos_engine.sh clear-global >/dev/null 2>&1
+
 # opt out
 printf 'manage_offload=0\n' > "$STATE/config/settings.conf"
 rm -f "$SETTINGS_FILE"

@@ -6,6 +6,9 @@
 #   offload.sh status    what the phone does with hotspot traffic
 #   offload.sh ensure    turn tethering hardware offload off while a limit exists,
 #                        and give the setting back when the last limit is gone
+#   offload.sh restart-needed
+#                        exit 0 when the kernel log shows IPA offload enabled
+#                        after tether_offload_disabled was set to 1
 #
 # Qualcomm phones can move hotspot traffic into the modem/IPA hardware. Packets
 # on that path never meet the kernel qdisc, so a tc limit counts nothing.
@@ -15,6 +18,14 @@
 # value, and restores it. Set manage_offload=0 in config/settings.conf to keep
 # your own value. The change is picked up by the tethering service; if a limit
 # still does not hold, switch the hotspot off and on once.
+#
+# Honest limit: software cannot confirm that offload is actually off. The
+# setting is a request to the tethering service, and the IPA driver can still
+# switch the path on when the hotspot starts. So `status` says so in plain
+# words ("Confirmed: no"), records when the setting was changed and when the
+# hotspot last started, and `restart-needed` only fires when an IPA enable
+# line appears in dmesg after the guard was set. The Measure verdict
+# (proof.sh) is the only confirmation that a limit holds.
 
 case "$0" in
     */*) MODDIR=${0%/*} ;;
@@ -37,7 +48,18 @@ scgkeg_init_state || exit 1
 SETTINGS_CMD="${SCGKEG_SETTINGS:-/system/bin/settings}"
 KEY=tether_offload_disabled
 PREV_FILE="$SCGKEG_DATA_DIR/offload.prev"
+CHANGED_FILE="$SCGKEG_DATA_DIR/offload.changed"
+HOTSPOT_STARTED_FILE="$SCGKEG_RUN_DIR/hotspot_started"
 DMESG_CMD="${SCGKEG_DMESG:-dmesg}"
+
+# Epoch -> "YYYY-MM-DD HH:MM:SS UTC" by arithmetic (no GNU date -d on Android).
+fmt_epoch() {
+    epoch="${1:-}"
+    scgkeg_valid_uint "$epoch" || { printf 'unknown\n'; return 0; }
+    day=$(scgkeg_epoch_ymd "$epoch" 2>/dev/null || true)
+    secs=$((epoch % 86400))
+    printf '%s %02d:%02d:%02d UTC\n' "${day:-?}" $((secs / 3600)) $(( (secs % 3600) / 60 )) $((secs % 60))
+}
 
 have_settings() { [ -x "$SETTINGS_CMD" ]; }
 
@@ -65,15 +87,64 @@ ipa_evidence() {
     "$DMESG_CMD" 2>/dev/null | "$SCGKEG_GREP" -i 'IPA.*offload.*enable=1' | "$SCGKEG_TAIL" -n 1
 }
 
+# Seconds-since-boot of the last IPA enable line, e.g. 179.4 from
+# "[ 179.4] wlan: ... enable=1". dmesg timestamps are monotonic, so they can
+# be compared with each other, but not with wall-clock epochs.
+ipa_last_ts() {
+    ev=$(ipa_evidence)
+    [ -n "$ev" ] || return 1
+    printf '%s\n' "$ev" | "$SCGKEG_SED" -n 's/^[^0-9]*\([0-9][0-9.]*\)\].*/\1/p'
+}
+
+# True when an IPA offload enable line appeared after the guard was set to 1:
+# the setting only takes effect when the hotspot next starts, so the hotspot
+# has to be restarted. With no change record (set before v1.3.3-mv1, or set
+# by hand) any IPA line in the log is enough to ask for a restart, because
+# the line proves the path was used and the setting cannot prove otherwise.
+offload_ipa_restart_needed() {
+    [ "$(current_value 2>/dev/null || true)" = "1" ] || return 1
+    [ -n "$(ipa_evidence)" ] || return 1
+    [ -f "$CHANGED_FILE" ] || return 0
+    at=$(scgkeg_get_config "$CHANGED_FILE" ipa_ts_at_set 2>/dev/null || true)
+    [ -n "$at" ] || return 0
+    now_ts=$(ipa_last_ts 2>/dev/null || true)
+    [ -n "$now_ts" ] || return 1
+    "$SCGKEG_AWK" -v a="$at" -v b="$now_ts" 'BEGIN { exit !(b + 0 > a + 0) }'
+}
+
 status() {
     printf 'Setting %s: ' "$KEY"
     if have_settings; then current_value; else printf 'unavailable (no settings command)\n'; fi
+    printf 'Confirmed: no — software cannot confirm; run proof.sh\n'
     ev=$(ipa_evidence)
     if [ -n "$ev" ]; then printf 'IPA offload in the kernel log: yes\n'; else printf 'IPA offload in the kernel log: no\n'; fi
     if [ -f "$PREV_FILE" ]; then
         printf 'Changed by SCGKEG: yes (previous value: %s)\n' "$("$SCGKEG_CAT" "$PREV_FILE" 2>/dev/null)"
     else
         printf 'Changed by SCGKEG: no\n'
+    fi
+    if [ -f "$CHANGED_FILE" ]; then
+        changed=$(scgkeg_get_config "$CHANGED_FILE" changed_epoch 2>/dev/null || true)
+        if [ -n "$changed" ]; then
+            printf 'Setting changed: %s\n' "$(fmt_epoch "$changed")"
+        else
+            printf 'Setting changed: not recorded\n'
+        fi
+    else
+        printf 'Setting changed: not recorded\n'
+    fi
+    if [ -f "$HOTSPOT_STARTED_FILE" ]; then
+        started=$("$SCGKEG_CAT" "$HOTSPOT_STARTED_FILE" 2>/dev/null | "$SCGKEG_SED" -n '1p')
+        if [ -n "$started" ]; then
+            printf 'Hotspot last started: %s\n' "$(fmt_epoch "$started")"
+        else
+            printf 'Hotspot last started: unknown (no record yet)\n'
+        fi
+    else
+        printf 'Hotspot last started: unknown (no record yet)\n'
+    fi
+    if offload_ipa_restart_needed; then
+        printf 'WARNING: IPA offload was enabled in the kernel log after tether_offload_disabled was set to 1 — restart hotspot and run proof.sh\n'
     fi
     if managed; then printf 'Managed by SCGKEG: yes\n'; else printf 'Managed by SCGKEG: no (manage_offload=0)\n'; fi
     if limits_exist; then printf 'Limits installed: yes\n'; else printf 'Limits installed: no\n'; fi
@@ -84,14 +155,25 @@ ensure() {
     managed || return 0
     cur=$(current_value)
     if limits_exist; then
-        [ "$cur" = "1" ] && return 0
+        if [ "$cur" = "1" ]; then
+            # Guard already on. Backfill the change record on the first run
+            # after the upgrade, so later IPA lines can be told apart from
+            # the ones that were already in the log when the guard was set.
+            if [ -f "$PREV_FILE" ] && [ ! -f "$CHANGED_FILE" ]; then
+                printf 'changed_epoch=%s\nipa_ts_at_set=%s\n' "$(scgkeg_now)" "$(ipa_last_ts 2>/dev/null || printf 0)" > "$CHANGED_FILE" 2>/dev/null || true
+                "$SCGKEG_CHMOD" 0600 "$CHANGED_FILE" 2>/dev/null || true
+            fi
+            return 0
+        fi
         # Remember the user's own value once, never the one we wrote.
         [ -f "$PREV_FILE" ] || printf '%s\n' "$cur" > "$PREV_FILE"
         if "$SETTINGS_CMD" put global "$KEY" 1 >/dev/null 2>&1 && [ "$(current_value)" = "1" ]; then
+            printf 'changed_epoch=%s\nipa_ts_at_set=%s\n' "$(scgkeg_now)" "$(ipa_last_ts 2>/dev/null || printf 0)" > "$CHANGED_FILE" 2>/dev/null || true
+            "$SCGKEG_CHMOD" 0600 "$CHANGED_FILE" 2>/dev/null || true
             scgkeg_log "tethering hardware offload disabled (was: $cur) so limits can act on the traffic; if a limit still does not hold, switch the hotspot off and on once"
         else
             scgkeg_warn "could not disable tethering hardware offload; limits may not affect offloaded traffic"
-            "$SCGKEG_RM" -f "$PREV_FILE" 2>/dev/null || true
+            "$SCGKEG_RM" -f "$PREV_FILE" "$CHANGED_FILE" 2>/dev/null || true
         fi
         return 0
     fi
@@ -102,12 +184,13 @@ ensure() {
     else
         "$SETTINGS_CMD" put global "$KEY" "$prev" >/dev/null 2>&1
     fi
-    "$SCGKEG_RM" -f "$PREV_FILE" 2>/dev/null || true
+    "$SCGKEG_RM" -f "$PREV_FILE" "$CHANGED_FILE" 2>/dev/null || true
     scgkeg_log "no limits left: tethering offload setting restored to ${prev:-default}"
 }
 
 case "${1:-status}" in
     status) status ;;
     ensure) ensure ;;
-    *) printf 'Usage: %s {status|ensure}\n' "$0" >&2; exit 2 ;;
+    restart-needed) offload_ipa_restart_needed ;;
+    *) printf 'Usage: %s {status|ensure|restart-needed}\n' "$0" >&2; exit 2 ;;
 esac

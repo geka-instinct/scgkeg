@@ -209,6 +209,16 @@ check_state() {
     fi
 }
 
+check_offload() {
+    if [ -f "$ROOTDIR/scripts/offload.sh" ]; then
+        if scgkeg_run "$ROOTDIR/scripts/offload.sh" restart-needed >/dev/null 2>&1; then
+            warn offload-restart "IPA offload was enabled in the kernel log after tether_offload_disabled was set to 1 — restart hotspot and run proof.sh; the Measure verdict is the only confirmation"
+        else
+            ok offload-confirmed "no — software cannot confirm; run proof.sh (the Measure verdict is the only confirmation)"
+        fi
+    fi
+}
+
 check_env() {
     ok kernel "$(uname -r 2>/dev/null)"
     if command -v getenforce >/dev/null 2>&1; then ok selinux "$(getenforce 2>/dev/null)"; fi
@@ -224,6 +234,7 @@ check_tc
 check_interface
 check_qdisc
 check_policy
+check_offload
 check_state
 check_env
 
