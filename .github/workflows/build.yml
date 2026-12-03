@@ -1,11 +1,13 @@
 name: build
 
+
 on:
   push:
     branches: [main]
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
+
 
 jobs:
   test:
@@ -29,11 +31,12 @@ jobs:
         run: |
           for t in tests/test_*.sh; do TEST_SH=/bin/sh sh "$t"; done
       - name: Build module zip
-        run: ./build.sh
+        run: sh build.sh
       - uses: actions/upload-artifact@v4
         with:
           name: scgkeg-module
           path: dist/*.zip
+
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -43,7 +46,7 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
-      - run: ./build.sh
+      - run: sh build.sh
       - uses: softprops/action-gh-release@v2
         with:
           files: dist/*.zip
