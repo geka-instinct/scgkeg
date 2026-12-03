@@ -177,4 +177,30 @@ n2=$(grep -c 'device database refreshed' "$SCGKEG_LOG_FILE" 2>/dev/null || echo 
 [ "$n1" = "$n2" ] && pass "unchanged device list is not logged again" || fail "refresh logged although only last_seen moved ($n1 -> $n2)"
 
 
+# --- timers.sh takes the state lock ---------------------------------------
+# A timed limit must leave no lock behind, a lock held by another process
+# must refuse the mutating commands (but not the read-only list), and a
+# process that inherits SCGKEG_LOCK_HELD=1 (a qos() child) must not deadlock
+# with itself or release a lock it did not take.
+run_script timers.sh global 64 10m >/dev/null 2>&1
+[ -d "$STATE/run/state.lock" ] && fail "timers.sh left the state lock behind" || pass "timers.sh releases the state lock"
+run_script timers.sh cancel global >/dev/null 2>&1
+
+mkdir -p "$STATE/run/state.lock"
+printf '%s\n' "$$" > "$STATE/run/state.lock/pid"
+export SCGKEG_LOCK_TIMEOUT=0
+run_script timers.sh list >/dev/null 2>&1 && pass "list does not block on a held lock" || fail "list blocked on a held lock"
+out=$(run_script timers.sh global 64 10m 2>&1) && fail "timed limit applied while another process held the lock" || pass "mutating command refuses while the lock is held"
+assert_contains "$out" "state lock" "refusal names the lock"
+[ -f "$D/timers.conf" ] && fail "timer stored while the lock was held" || pass "no timer stored while the lock was held"
+unset SCGKEG_LOCK_TIMEOUT
+export SCGKEG_LOCK_HELD=1
+run_script timers.sh global 64 10m >/dev/null 2>&1 && pass "a process inheriting the lock does not deadlock with itself" || fail "inherited lock deadlocked"
+assert_contains "$(cat "$D/timers.conf")" "global|global|" "timer stored under an inherited lock"
+[ -d "$STATE/run/state.lock" ] && pass "an inherited lock is not released by the child" || fail "child released a lock it did not take"
+unset SCGKEG_LOCK_HELD
+rm -rf "$STATE/run/state.lock"
+run_script timers.sh cancel global >/dev/null 2>&1
+[ -f "$D/timers.conf" ] && fail "cancel left the timer" || pass "cancel after the lock tests removes the timer"
+
 finish

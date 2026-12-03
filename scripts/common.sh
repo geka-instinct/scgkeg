@@ -421,13 +421,33 @@ scgkeg_duration_seconds() {
 }
 
 # Remove the record for one scope/key (a no-op when there is none).
+#
+# Locking: the timer file is shared state. Callers that already hold the
+# state lock (timers.sh dispatch, qos_engine.sh dispatch) inherit
+# SCGKEG_LOCK_HELD=1, so the take below is a no-op for them — including a
+# qos() child and a pipeline subshell, which inherit the flag. A caller with
+# no lock takes one for this single update and releases it again, so the
+# lock is never left behind by this helper itself.
 scgkeg_timer_drop() {
+    _drop_took=0
+    if [ "${SCGKEG_LOCK_HELD:-}" != "1" ]; then
+        scgkeg_lock_take 2>/dev/null || return 1
+        _drop_took=1
+    fi
+    _drop_rc=0
     file=$(scgkeg_timers_file)
-    [ -f "$file" ] || return 0
-    "$SCGKEG_AWK" -F'|' -v s="$1" -v k="$2" '!($1 == s && $2 == k)' "$file" > "$file.new" 2>/dev/null || { "$SCGKEG_RM" -f "$file.new" 2>/dev/null; return 1; }
-    "$SCGKEG_MV" -f "$file.new" "$file" 2>/dev/null || return 1
-    [ -s "$file" ] || "$SCGKEG_RM" -f "$file" 2>/dev/null
-    return 0
+    if [ -f "$file" ]; then
+        if ! "$SCGKEG_AWK" -F'|' -v s="$1" -v k="$2" '!($1 == s && $2 == k)' "$file" > "$file.new" 2>/dev/null; then
+            "$SCGKEG_RM" -f "$file.new" 2>/dev/null
+            _drop_rc=1
+        elif ! "$SCGKEG_MV" -f "$file.new" "$file" 2>/dev/null; then
+            _drop_rc=1
+        else
+            [ -s "$file" ] || "$SCGKEG_RM" -f "$file" 2>/dev/null
+        fi
+    fi
+    [ "$_drop_took" = "1" ] && scgkeg_lock_release
+    return "$_drop_rc"
 }
 
 # A manual change cancels the timer that would later overwrite it. The timer
@@ -438,11 +458,26 @@ scgkeg_timer_cancel_manual() {
 }
 
 # A device limit follows the device: the timer of a moved limit keeps running.
+# Locking is the same as scgkeg_timer_drop: a no-op when the caller already
+# holds the lock, otherwise a take-and-release around this one update.
 scgkeg_timer_rekey() {
+    _rekey_took=0
+    if [ "${SCGKEG_LOCK_HELD:-}" != "1" ]; then
+        scgkeg_lock_take 2>/dev/null || return 1
+        _rekey_took=1
+    fi
+    _rekey_rc=0
     file=$(scgkeg_timers_file)
-    [ -f "$file" ] || return 0
-    "$SCGKEG_AWK" -F'|' -v OFS='|' -v s="$1" -v o="$2" -v n="$3" '$1 == s && $2 == o { $2 = n } { print }' "$file" > "$file.new" 2>/dev/null || { "$SCGKEG_RM" -f "$file.new" 2>/dev/null; return 1; }
-    "$SCGKEG_MV" -f "$file.new" "$file" 2>/dev/null
+    if [ -f "$file" ]; then
+        if ! "$SCGKEG_AWK" -F'|' -v OFS='|' -v s="$1" -v o="$2" -v n="$3" '$1 == s && $2 == o { $2 = n } { print }' "$file" > "$file.new" 2>/dev/null; then
+            "$SCGKEG_RM" -f "$file.new" 2>/dev/null
+            _rekey_rc=1
+        elif ! "$SCGKEG_MV" -f "$file.new" "$file" 2>/dev/null; then
+            _rekey_rc=1
+        fi
+    fi
+    [ "$_rekey_took" = "1" ] && scgkeg_lock_release
+    return "$_rekey_rc"
 }
 
 # --- Verification helpers ------------------------------------------------
