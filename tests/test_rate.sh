@@ -25,6 +25,22 @@ assert_eq "$(scgkeg_burst_bytes 100)" "1500" "burst floor is one MTU packet"
 assert_eq "$(scgkeg_burst_bytes 1)" "1500" "a 1 kbit/s soft-block cannot burst 24 kbit"
 assert_eq "$(scgkeg_burst_bytes 256)" "1500" "256 kbit/s burst is one MTU packet"
 
+# --- HTB r2q / quantum (v1.3.3-mv1) -------------------------------------------
+# The r2q for a rate aims the leaf quantum at ~1500 bytes (one MTU), and the
+# quantum for the devices-only ceiling must stay inside the kernel's
+# no-warning band (1000..60000 bytes per the HTB manual).
+assert_eq "$(scgkeg_r2q_for 100000)" "8333" "devices-only ceiling r2q aims at one MTU"
+assert_eq "$(scgkeg_htb_quantum_bytes 100000 "$(scgkeg_r2q_for 100000)")" "1500" "devices-only ceiling quantum is ~1 MTU"
+assert_eq "$(scgkeg_htb_quantum_bytes 256 "$(scgkeg_r2q_for 256)")" "1523" "256 kbit/s quantum is ~1 MTU"
+for _rate in 1 256 512 1024 100000; do
+    _q=$(scgkeg_htb_quantum_bytes "$_rate" "$(scgkeg_r2q_for "$_rate")")
+    if [ "$_q" -ge 1000 ] && [ "$_q" -le 60000 ]; then
+        pass "quantum for ${_rate} kbit/s ($_q bytes) is inside the no-warning band"
+    else
+        fail "quantum for ${_rate} kbit/s ($_q bytes) is outside the no-warning band"
+    fi
+done
+
 scgkeg_valid_ipv4 192.168.43.5 && pass "valid IPv4 accepted" || fail "valid IPv4 rejected"
 for bad in "" "192.168.43" "192.168.43.5.1" "999.1.1.1" "a.b.c.d"; do
     scgkeg_valid_ipv4 "$bad" && fail "invalid IPv4 '$bad' accepted" || pass "invalid IPv4 '$bad' rejected"

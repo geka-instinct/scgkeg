@@ -251,12 +251,14 @@ apply_root_htb() (
     # 400. Without this the global class was a sibling and the sum was unbounded.
     scgkeg_tc class replace dev "$iface" parent "$SCGKEG_ROOT_HANDLE" \
         classid "1:$SCGKEG_TOTAL_CLASS" htb rate "${kbps}kbit" ceil "${kbps}kbit" \
+        quantum "$SCGKEG_HTB_QUANTUM_BYTES" \
         2>"$ERROR_FILE" || {
         write_error "failed to install the total htb class on $iface: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
         return 1
     }
     scgkeg_tc class replace dev "$iface" parent "1:$SCGKEG_TOTAL_CLASS" \
         classid "1:$SCGKEG_GLOBAL_CLASS" htb rate "${kbps}kbit" ceil "${kbps}kbit" \
+        quantum "$SCGKEG_HTB_QUANTUM_BYTES" \
         2>"$ERROR_FILE" || {
         write_error "failed to install global htb class on $iface: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
         return 1
@@ -661,7 +663,7 @@ apply_device() (
     # The class hangs off the total class, not off the root, so the global rate
     # stays a real ceiling for the sum of all devices.
     scgkeg_tc class replace dev "$iface" parent "1:$SCGKEG_TOTAL_CLASS" classid "$classid" \
-        htb rate "${kbps}kbit" ceil "${kbps}kbit" 2>"$ERROR_FILE" || {
+        htb rate "${kbps}kbit" ceil "${kbps}kbit" quantum "$SCGKEG_HTB_QUANTUM_BYTES" 2>"$ERROR_FILE" || {
         write_error "failed to install device class $classid for $address: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
         return 1
     }
@@ -703,7 +705,7 @@ reapply_devices() (
         [ -n "$dip" ] || continue
         [ -n "$dclass" ] || continue
         scgkeg_tc class replace dev "$iface" parent "1:$SCGKEG_TOTAL_CLASS" classid "$dclass" \
-            htb rate "${dkbps}kbit" ceil "${dkbps}kbit" 2>/dev/null || continue
+            htb rate "${dkbps}kbit" ceil "${dkbps}kbit" quantum "$SCGKEG_HTB_QUANTUM_BYTES" 2>/dev/null || continue
         scgkeg_tc filter replace dev "$iface" parent "$SCGKEG_ROOT_HANDLE" protocol ip \
             prio "${dclass#1:}" u32 match ip dst "$dip"/32 flowid "$dclass" 2>/dev/null || true
     done < "$DEVICE_FILE"
@@ -939,7 +941,7 @@ reconcile() (
             [ "$dif" = "$active" ] || continue
             device_state_ok "$active" "$dip" "$dclass" "$dkbps" && continue
             scgkeg_tc class replace dev "$active" parent "1:$SCGKEG_TOTAL_CLASS" classid "$dclass" \
-                htb rate "${dkbps}kbit" ceil "${dkbps}kbit" 2>/dev/null || continue
+                htb rate "${dkbps}kbit" ceil "${dkbps}kbit" quantum "$SCGKEG_HTB_QUANTUM_BYTES" 2>/dev/null || continue
             scgkeg_tc filter replace dev "$active" parent "$SCGKEG_ROOT_HANDLE" protocol ip \
                 prio "${dclass#1:}" u32 match ip dst "$dip"/32 flowid "$dclass" 2>/dev/null || true
             if device_state_ok "$active" "$dip" "$dclass" "$dkbps"; then

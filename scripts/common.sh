@@ -46,9 +46,24 @@ KSU_BUSYBOX="${KSU_BUSYBOX:-/data/adb/ksu/bin/busybox}"
 SCGKEG_ROOT_HANDLE="${SCGKEG_ROOT_HANDLE:-1:}"
 SCGKEG_TOTAL_CLASS="${SCGKEG_TOTAL_CLASS:-1}"
 SCGKEG_GLOBAL_CLASS="${SCGKEG_GLOBAL_CLASS:-10}"
-# Ceiling of the htb tree when only per-device limits exist: 1 Gbit/s, far above
-# any Wi-Fi link, so devices without a limit are never throttled.
-SCGKEG_UNLIMITED_KBPS="${SCGKEG_UNLIMITED_KBPS:-1000000}"
+# Ceiling of the htb tree when only per-device limits exist: 100 Mbit/s.
+# The old 1 Gbit/s ceiling forced a quantum far above one MTU (rate/r2q),
+# which the kernel logs as "quantum of class ... is big". 100 Mbit/s is
+# still far above the uplink a tethered phone realistically carries (mobile
+# data or the phone's own Wi-Fi), so devices without a limit are not
+# throttled in practice — but it is a real ceiling: on a genuinely faster
+# link an unlimited device in devices-only mode is capped at 100 Mbit/s.
+# A global limit is unaffected (it sets its own rate). See also
+# SCGKEG_HTB_QUANTUM_BYTES and scgkeg_r2q_for().
+SCGKEG_UNLIMITED_KBPS="${SCGKEG_UNLIMITED_KBPS:-100000}"
+# Explicit quantum (bytes) written on every htb class this module installs.
+# The kernel derives a leaf class quantum as rate/r2q and warns when it is
+# under 1000 bytes ("small") or far above one MTU ("big"); one r2q cannot
+# satisfy both a 100 Mbit/s total class and a 200 kbit/s device class at
+# once, so the class quantum is set explicitly to ~1 MTU instead. When a
+# quantum is supplied the kernel uses it verbatim and skips that warning
+# check, so leaf classes stay quiet at any rate.
+SCGKEG_HTB_QUANTUM_BYTES="${SCGKEG_HTB_QUANTUM_BYTES:-1500}"
 SCGKEG_DEVICE_MINOR_BASE="${SCGKEG_DEVICE_MINOR_BASE:-100}"
 SCGKEG_DEVICE_MINOR_MAX="${SCGKEG_DEVICE_MINOR_MAX:-999}"
 
@@ -548,14 +563,34 @@ scgkeg_rate_text_matches() {
 }
 
 # r2q sets the HTB quantum (rate / r2q bytes). Aiming the quantum at one MTU
-# keeps the kernel from logging "quantum of class ... is big".
+# keeps the kernel from logging "quantum of class ... is big". The cap is
+# 10000, not 1000: at the 100 Mbit/s devices-only ceiling the r2q that aims
+# at ~1500 bytes is 8333, and a 1000 cap would leave a 12500-byte quantum.
+# r2q alone still cannot satisfy every class in one tree (a 200 kbit/s leaf
+# under an r2q of 8333 would get a ~3-byte quantum), which is why every class
+# this module installs also carries an explicit quantum (see
+# SCGKEG_HTB_QUANTUM_BYTES); r2q stays the sane default for anything that
+# does not get one.
 scgkeg_r2q_for() {
     kbps="${1:-0}"
     scgkeg_valid_uint "$kbps" || { printf '10\n'; return 0; }
     r2q=$(( (kbps * 1000 / 8) / 1500 ))
     [ "$r2q" -lt 1 ] && r2q=1
-    [ "$r2q" -gt 1000 ] && r2q=1000
+    [ "$r2q" -gt 10000 ] && r2q=10000
     printf '%s\n' "$r2q"
+}
+
+# Leaf quantum in bytes for a class at KBPS under R2Q: rate_bytes / r2q.
+# Used by the tests to judge an r2q choice against the kernel's no-warning
+# band (1000..60000 bytes per the HTB manual; newer kernels only warn above
+# 200000, so the 60000 bound is the stricter one).
+scgkeg_htb_quantum_bytes() {
+    kbps="${1:-0}"
+    r2q="${2:-10}"
+    scgkeg_valid_uint "$kbps" || { printf '0\n'; return 0; }
+    scgkeg_valid_uint "$r2q" || r2q=10
+    [ "$r2q" -lt 1 ] && r2q=1
+    printf '%s\n' $(( (kbps * 1000 / 8) / r2q ))
 }
 
 # One class record from tc, noise removed.

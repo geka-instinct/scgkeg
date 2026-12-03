@@ -58,8 +58,10 @@ run_script qos_engine.sh clear-global >/dev/null 2>&1
 rm -f "$TC_STATE/qdisc.wlan1" "$STATE/data/qos.devices"
 out=$(run_script qos_engine.sh apply-device 192.168.43.5 256 wlan1 2>&1) && pass "a device limit works with no global limit" || fail "standalone device limit failed: $out"
 assert_contains "$(cat "$TC_STATE/qdisc.wlan1")" "htb" "the htb tree was created on its own"
-assert_contains "$(cat "$TC_STATE/classes.wlan1")" "1Gbit" "the ceiling is far above any Wi-Fi rate, so other devices are not throttled"
+assert_contains "$(cat "$TC_STATE/classes.wlan1")" "100Mbit" "the ceiling is 100 Mbit/s: far above a tethered uplink, low enough that its quantum stays near one MTU"
 assert_contains "$(cat "$TC_STATE/classes.wlan1")" "256Kbit" "the device class carries its limit"
+assert_contains "$(cat "$TC_STATE/calls")" "r2q 8333" "the devices-only root r2q aims the quantum at one MTU"
+assert_contains "$(cat "$TC_STATE/calls")" "quantum 1500" "every class carries an explicit quantum of one MTU"
 assert_eq "$(sed -n 's/^MODE=//p' "$STATE/data/global.conf")" "devices-only" "the policy says per-device only, not a global limit"
 st=$(run_script qos_engine.sh status 2>&1)
 assert_contains "$st" "Saved policy: none (per-device limits only)" "status shows no global limit"
