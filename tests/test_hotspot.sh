@@ -229,4 +229,11 @@ reset_net wlan0
 printf 'Interface wlan0\n\ttype managed\n' > "$FIXTURE/iw.wlan0"
 assert_eq "$(run_script hotspot.sh detect 2>/dev/null)" "br0" "a bridged hotspot is shaped on the bridge that has the address"
 
+# --- IPv6 neighbours are recorded with their family ----------------------
+write_fixtures
+printf '2001:db8::5 dev wlan1 lladdr aa:bb:cc:dd:ee:05 REACHABLE\n' >> "$FIXTURE/neigh.wlan1"
+run_script hotspot.sh reconcile >/dev/null 2>&1
+snapshot=$(cat "$STATE/data/clients.snapshot")
+assert_contains "$snapshot" "2001:db8::5|aa:bb:cc:dd:ee:05|REACHABLE|wlan1|ipv6" "a global IPv6 neighbour is recorded with its family"
+
 finish

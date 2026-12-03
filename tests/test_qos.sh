@@ -269,4 +269,17 @@ st=$(run_script qos_engine.sh status 2>&1)
 assert_contains "$st" "Mode: not applied (root: mq)" "an mq root is reported as not applied, not as global-htb"
 assert_contains "$st" "Saved mode: global-htb" "the saved mode is still visible"
 
+# --- IPv6: detected and warned about, not shaped -------------------------
+write_fixtures
+printf '2001:db8::5 dev wlan1 lladdr aa:bb:cc:dd:ee:05 REACHABLE\n' >> "$FIXTURE/neigh.wlan1"
+run_script hotspot.sh reconcile >/dev/null 2>&1
+run_script qos_engine.sh apply-global 512 wlan1 >/dev/null 2>&1
+st=$(run_script qos_engine.sh status 2>&1)
+assert_contains "$st" "IPv6 traffic is not shaped" "status warns that IPv6 traffic is unshaped"
+assert_contains "$st" "2001:db8::5" "status names the unshaped IPv6 address"
+assert_not_contains "$st" "fe80::" "a link-local IPv6 address is not warned about"
+doc=$(run_script doctor.sh 2>&1 || true)
+assert_contains "$doc" "ipv6-unshaped" "doctor warns about unshaped IPv6"
+assert_not_contains "$doc" "fe80::" "doctor does not warn about link-local IPv6"
+
 finish

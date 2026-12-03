@@ -562,6 +562,21 @@ scgkeg_rate_text_matches() {
     [ "$diff" -le 1 ] 2>/dev/null
 }
 
+# Global (non-link-local) IPv6 neighbours from the client snapshot, one
+# "mac|address" per line. Link-local fe80::/10 and ::1 cannot carry internet
+# traffic, so they are not listed. Per-device and global limits match IPv4
+# only, so traffic from these addresses is unshaped: the doctor and the
+# engine status warn about them instead of letting a limit look complete.
+# Full IPv6 shaping is intentionally not implemented here — the tc test
+# double prints every filter as protocol ip and cannot cover a
+# protocol ipv6 / match ip6 dst filter, so an IPv6 filter would ship
+# untested and could break the IPv4 path it shares. See ARCHITECTURE.md.
+scgkeg_ipv6_unshaped() {
+    [ -f "$SCGKEG_DATA_DIR/clients.snapshot" ] || return 0
+    "$SCGKEG_AWK" -F'|' '$5 == "ipv6" && $3 != "FAILED" && $3 != "INCOMPLETE" && tolower($1) !~ /^fe[89ab][0-9a-f]:/ && tolower($1) != "::1" { print tolower($2) "|" $1 }' \
+        "$SCGKEG_DATA_DIR/clients.snapshot" 2>/dev/null || true
+}
+
 # r2q sets the HTB quantum (rate / r2q bytes). Aiming the quantum at one MTU
 # keeps the kernel from logging "quantum of class ... is big". The cap is
 # 10000, not 1000: at the 100 Mbit/s devices-only ceiling the r2q that aims

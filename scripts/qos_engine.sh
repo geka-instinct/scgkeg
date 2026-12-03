@@ -667,6 +667,11 @@ apply_device() (
         write_error "failed to install device class $classid for $address: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
         return 1
     }
+    # IPv6 is deliberately not filtered here: the tc mock cannot cover a
+    # protocol ipv6 / match ip6 dst filter (it prints every filter as
+    # protocol ip), so an IPv6 filter would ship untested and could break
+    # the IPv4 path it shares. Detection and warning live in doctor.sh and
+    # in status(); full IPv6 shaping is still open (CHANGELOG).
     scgkeg_tc filter replace dev "$iface" parent "$SCGKEG_ROOT_HANDLE" protocol ip prio "$minor" u32 \
         match ip dst "$address"/32 flowid "$classid" 2>>"$ERROR_FILE" || {
         scgkeg_tc class del dev "$iface" classid "$classid" 2>/dev/null || true
@@ -1028,6 +1033,16 @@ status() (
         upload_count=0
     fi
     printf 'Device upload policies: %s\n' "${upload_count:-0}"
+    # IPv6 is not shaped: every limit matches IPv4 only. Say so when a
+    # client with a global IPv6 address is connected, instead of letting
+    # the limit look complete.
+    v6=$(scgkeg_ipv6_unshaped 2>/dev/null || true)
+    if [ -n "$v6" ]; then
+        printf 'IPv6: WARNING — %s client(s) with a global IPv6 address; IPv6 traffic is not shaped (IPv4 limits only)\n' "$(printf '%s\n' "$v6" | "$SCGKEG_WC" -l | tr -d ' ')"
+        printf '%s\n' "$v6" | "$SCGKEG_SED" -n 's/^/  unshaped IPv6: /p'
+    else
+        printf 'IPv6: no client with a global IPv6 address seen (limits are IPv4-only)\n'
+    fi
     # Roots on other interfaces that are neither kernel defaults nor ours are
     # listed and never touched: the phone may carry another tool's shaping.
     foreign=$(

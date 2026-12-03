@@ -151,7 +151,8 @@ process.
 
 - Per-device byte accounting: parse `tc -s class show` counters, or use
   nftables sets; never relabel interface totals.
-- IPv6 per-device filters (`protocol ipv6`, `match ip6 dst`).
+- Full IPv6 per-device shaping (`protocol ipv6`, `match ip6 dst`) — see the
+  IPv6 section below; detection and warning only in v1.3.3-mv1.
 - Quota enforcement on top of the accounting counters (the device table already
   has a `quota` column).
 - Native netlink backend to drop the `tc` binary dependency.
@@ -226,3 +227,27 @@ The Measure verdict (`proof.sh`) is the only confirmation that a limit
 holds: packets counted in the class at or below the limit. A "holding"
 verdict with a stale IPA line and no restart warning is still only as good
 as the window it measured.
+
+## IPv6: detected and warned about, not shaped (v1.3.3-mv1)
+
+Every limit this module installs matches IPv4 only (`protocol ip`,
+`match ip dst` / `match ip src`). A client with a global IPv6 address can
+therefore bypass its limit entirely, and nothing in the UI may pretend
+otherwise.
+
+What v1.3.3-mv1 does instead:
+
+- `hotspot.sh` already records IPv6 neighbours in `clients.snapshot` with
+  a family marker; `scgkeg_ipv6_unshaped()` (common.sh) lists the global
+  ones — link-local `fe80::/10` and `::1` are excluded, they cannot carry
+  internet traffic.
+- `doctor.sh` warns `ipv6-unshaped` when such a client is connected, and
+  `qos_engine.sh status` prints the same warning with the addresses.
+- The WebUI devices hint says IPv6 traffic is not shaped.
+
+What it does not do, deliberately: install an opt-in IPv6 filter. The `tc`
+test double prints every filter as `protocol ip` and cannot distinguish an
+`ip6` match, so a `protocol ipv6` filter would ship with no mock coverage
+and could break the IPv4 path it shares. Full IPv6 shaping needs a mock
+that models `ip6` filters (and a real-device check that the phone's `tc`
+accepts `match ip6 dst`), and stays open.
