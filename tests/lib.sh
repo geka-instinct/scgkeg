@@ -12,7 +12,7 @@ FIXTURE="$TMP/fixture"
 NET="$TMP/net"
 
 mkdir -p "$BIN" "$FIXTURE" "$STATE" "$NET"
-for mock in ip tc iw id getprop uname logcat dmesg ksud; do
+for mock in ip tc iw id getprop uname logcat dmesg ksud magisk; do
     [ -f "$PROJECT_ROOT/tests/mocks/$mock" ] || continue
     cp "$PROJECT_ROOT/tests/mocks/$mock" "$BIN/"
     chmod 0755 "$BIN/$mock"
@@ -37,6 +37,7 @@ export SCGKEG_UNAME="$BIN/uname"
 export SCGKEG_LOGCAT="$BIN/logcat"
 export SCGKEG_DMESG="$BIN/dmesg"
 export SCGKEG_KSUD="$BIN/ksud"
+export SCGKEG_MAGISK="$BIN/magisk"
 export SCGKEG_DIAG_DIR="$TMP/download"
 export SCGKEG_DIAG_STAMP="20260101-000000"
 
@@ -96,4 +97,46 @@ EOF
 192.168.43.7 dev wlan1 FAILED
 fe80::aabb:ccff:fedd:ee01 dev wlan1 lladdr aa:bb:cc:dd:ee:01 STALE
 EOF
+}
+
+# load_fixture <name>: point every mock at one of tests/fixtures/<name>.
+# It starts from the legacy single-device fixtures (write_fixtures) so a
+# fixture only carries what differs from the legacy device, then overlays
+# the fixture's files onto $FIXTURE, seeds the tc mock state from its
+# tcstate/ directory, and removes any binary listed in its remove-bin
+# file. The mock binaries themselves are re-copied first, so loading a
+# fixture after `no-tc` (or any other destructive fixture) restores them
+# and the tc mock state is reset, giving each fixture a clean slate.
+load_fixture() {
+    fixture_dir="$PROJECT_ROOT/tests/fixtures/$1"
+    [ -d "$fixture_dir" ] || { fail "unknown fixture: $1"; return 1; }
+    for mock in ip tc iw id getprop uname logcat dmesg ksud magisk; do
+        [ -f "$PROJECT_ROOT/tests/mocks/$mock" ] || continue
+        cp "$PROJECT_ROOT/tests/mocks/$mock" "$BIN/"
+        chmod 0755 "$BIN/$mock"
+    done
+    rm -rf "$TC_STATE"
+    mkdir -p "$TC_STATE"
+    # Wipe the fixture dir too: a previous fixture's marker files (e.g.
+    # magisk.absent) must not leak into the next one — the Samsung fixture
+    # has a magisk binary and no marker, and a stale marker would make the
+    # mock report "absent" for a Magisk device.
+    rm -rf "$FIXTURE"
+    mkdir -p "$FIXTURE"
+    write_fixtures
+    for f in "$fixture_dir"/*; do
+        [ -f "$f" ] || continue
+        case "$f" in
+            */README*|*/remove-bin) continue ;;
+        esac
+        cp "$f" "$FIXTURE/"
+    done
+    if [ -d "$fixture_dir/tcstate" ]; then
+        cp "$fixture_dir/tcstate"/* "$TC_STATE/" 2>/dev/null || true
+    fi
+    if [ -f "$fixture_dir/remove-bin" ]; then
+        while IFS= read -r gone; do
+            [ -n "$gone" ] && rm -f "$BIN/$gone"
+        done < "$fixture_dir/remove-bin"
+    fi
 }

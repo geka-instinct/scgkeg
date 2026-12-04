@@ -1,0 +1,15 @@
+ro.product.manufacturer=Google
+ro.product.model=Pixel 8 Pro
+ro.product.device=husky
+ro.product.brand=google
+ro.build.version.release=16
+ro.build.version.sdk=36
+ro.build.display.id=AP4A.241205.004
+ro.build.type=user
+ro.boot.verifiedbootstate=green
+ro.hardware=gs201
+ro.soc.model=gs201
+ro.board.platform=gs201
+ro.vendor.build.version.sdk=34
+ro.build.version.incremental=AP4A.241205.004
+ro.build.flavor=husky-user

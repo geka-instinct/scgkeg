@@ -1,5 +1,36 @@
 # Changelog
 
+## Unreleased
+
+### Tests
+
+- **Test mocks now model more than one device (mock diversification).**
+  The suite used to model exactly one fictional device (Android 14 /
+  SDK 34 "Pixel Test", kernel 5.10.0-test, wlan0/wlan1,
+  192.168.43.0/24), so no test could catch a portability gap. There are
+  now eight fixtures under `tests/fixtures/` (convention documented in
+  `tests/fixtures/README.md`), loaded with `load_fixture <name>`: the
+  reference device first (Xiaomi 2209116AG / sweet2, sm6150, Android 17
+  / SDK 37, kernel 4.14.357-reforge, KernelSU 3.4.2, hotspot `wlan2`,
+  `tc` iproute2-ss171113, `mq` root, `!!!Deficit` noise, IPA offload line
+  in dmesg), plus Tensor/Pixel (SDK 36, GKI 6.12, BPF prefs 2/3),
+  MediaTek (SDK 34, `mt66xx`, hotspot `ap0`, `tetheroffload` in the
+  manifest), Samsung (SDK 35, hotspot `softap0`, Magisk-only, Samsung
+  overlays), Android 11 (SDK 30, no `ro.soc.model`, pref 2 only, legacy
+  dnsmasq leases), BusyBox-`tc` (HTB trial fails, TBF passes), no-`tc`,
+  and no-root-manager. The `getprop` / `uname` / `dmesg` / `logcat` /
+  `ksud` mocks are fixture-driven (new `magisk` mock); the `ip` mock
+  answers `-o -6 addr show` and `-s link show dev`; the `tc` mock
+  models `protocol ipv6` / `match ip6 src|dst` filters (V2-F mock-first
+  rule), `mqprio` / `noqueue` / `pfifo_fast` foreign roots, `tc -V`,
+  and `tc -s` output in both old and new field orders. A new
+  `tests/test_fixtures.sh` (85 assertions) proves the suite now
+  distinguishes devices — e.g. hotspot detection returns `wlan2` on the
+  reference fixture and `ap0` on MediaTek, the offload guard sees the
+  IPA line only with the reference dmesg, and the diag bundle records
+  the reference model/kernel instead of "Pixel Test". No module
+  behaviour changed: mocks, fixtures and tests only.
+
 ## v1.3.5 — duplicate u32 nodes, timer previous, update.json automation
 
 ### Fixed

@@ -1,0 +1,2 @@
+192.168.43.5 dev ap0 lladdr aa:bb:cc:dd:ee:01 REACHABLE
+192.168.43.6 dev ap0 lladdr aa:bb:cc:dd:ee:02 STALE
