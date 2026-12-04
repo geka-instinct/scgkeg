@@ -114,7 +114,8 @@ mutation at all. This replaced a 5 s loop that replaced the qdisc on every tick.
 | `data/clients.snapshot` | `ip\|mac\|state\|iface\|family` |
 | `data/analytics.samples` | `ts\|iface\|rx\|tx`, 24 h retention |
 | `data/analytics.daily` | `day\|iface\|rx_bytes\|tx_bytes`, 30 d retention |
-| `run/` | `active_iface`, `service.lock`, `stop`, `analytics.last` |
+| `data/analytics.devices` | `day\|mac\|down_bytes\|up_bytes\|up_drops`, 30 d retention (V2-A) |
+| `run/` | `active_iface`, `service.lock`, `stop`, `analytics.last`, `analytics.devices.last` (V2-A) |
 | `log/` | `service.log`, `boot.log`, `uninstall.log`, rotated at 512 KiB |
 
 Writes go through a temp file plus rename. Values are read by key with `sed`,
@@ -126,6 +127,40 @@ never `eval`ed.
 appends a raw sample, folds the delta into today's row for that interface, and
 prunes at most once an hour. Interface totals are never presented as per-device
 usage.
+
+### Per-device accounting (V2-A)
+
+The same sample also calls `qos_engine.sh device-counters`, which reads the
+kernel counters the module owns — one `tc -s class show` for download (HTB
+class Sent bytes, device minors 100-999) and one `tc -s filter show … ingress`
+for upload (police Sent bytes, slots 10-99) — and resolves each row to a MAC:
+class → IP via `qos.devices`, prio → IP via `qos.devices.up` (the filter's
+own `match ip src` is authoritative when the record disagrees), then IP → MAC
+via `device.bind` with `clients.snapshot` as fallback. The sampler keys on
+MAC, not IP, so a device that moved to a new address (hotspot subnet change)
+keeps its history; rows that cannot be resolved to a MAC are skipped and
+counted on stderr, never attributed to anyone.
+
+Deltas are folded into `data/analytics.devices` (`day|mac|down_bytes|
+up_bytes|up_drops`, 30-day retention, same atomic-write + backup discipline
+as the other state files) against the last sample in
+`run/analytics.devices.last` (`mac|dl_class|dl_bytes|up_prio|up_bytes|
+up_drops`). A counter that went backwards — a qdisc rebuild zeroes the
+counters — or a class/prio that changed re-baselines that direction instead
+of counting as negative usage or a huge jump. `up_drops` is the packet count
+the police dropped. Sent bytes are taken as the bytes the police let through
+and drops are reported separately, never added to usage; this reading of the
+police counters must be confirmed on-device against a known upload (see the
+V2-A PR's verification list).
+The catch-all upload slot (pref 999) and netd's BPF slots (pref 2/3) are
+outside the per-device range and never produce a row. With only BusyBox tc
+there are no class counters, so `device-counters` prints a warning and no
+rows instead of pretending.
+
+Engine-side data surface: `analytics.sh devices` prints today's rows and
+`analytics.sh history devices` prints all retained rows; `status` adds a
+separate "Per-device today" section. The WebUI reads these later; it does
+not parse `tc` output itself.
 
 ## WebUI contract
 
@@ -174,8 +209,9 @@ process.
 
 ## Extension points
 
-- Per-device byte accounting: parse `tc -s class show` counters, or use
-  nftables sets; never relabel interface totals.
+- Per-device byte accounting: done in V2-A (`analytics.devices`, keyed by
+  MAC). Quotas (V2-B) and weekly history (V2-C) build on those counters;
+  never relabel interface totals as per-device usage.
 - Full IPv6 per-device shaping (`protocol ipv6`, `match ip6 dst`) — see the
   IPv6 section below; detection and warning only in v1.3.3-mv1.
 - Quota enforcement on top of the accounting counters (the device table already
