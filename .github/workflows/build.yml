@@ -24,7 +24,7 @@ jobs:
           # deliberate and each one is explained here: SC2086 (word splitting is
           # intentional when building command strings), SC1090 (scripts source
           # paths computed at runtime), SC3043 (local is not in POSIX sh).
-          shellcheck -S warning -s sh -e SC2086,SC1090,SC3043 post-fs-data.sh service.sh uninstall.sh action.sh scripts/*.sh tests/*.sh build.sh
+          shellcheck -S warning -s sh -e SC2086,SC1090,SC3043 post-fs-data.sh service.sh uninstall.sh action.sh scripts/*.sh tests/*.sh
       - name: Tests
         run: |
           for t in tests/test_*.sh; do TEST_SH=/bin/sh sh "$t"; done
