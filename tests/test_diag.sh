@@ -11,6 +11,7 @@ printf 'dev-1|192.168.43.5|aa:bb:cc:dd:ee:01|active|wlan1|512|none|2026-01-01 00
 printf 'LIMIT_KPS=512\nINTERFACE=wlan1\n' > "$STATE/data/global.conf"
 printf 'allow_replace_foreign=0\n' > "$STATE/config/settings.conf"
 printf 'service started\nreconcile ok\n' > "$STATE/log/test.log"
+printf '2026-01-01 00:00:00|global|root-missing|iface=wlan1 rate=512kps|restored\n' > "$STATE/data/qos.events"
 
 # A token file must never end up in the bundle.
 printf 'SENTINEL_SECRET_TOKEN_VALUE\n' > "$STATE/data/webui.token"
@@ -44,6 +45,8 @@ assert_contains "$body" "tc filter dev wlan1 (ingress)" "bundle dumps ingress fi
 assert_contains "$body" "===== Saved settings =====" "bundle has a saved-settings section"
 assert_contains "$body" "allow_replace_foreign=0" "saved settings are read from the config directory"
 assert_contains "$body" "===== Engine =====" "bundle has an engine section"
+assert_contains "$body" "limit lost events" "bundle has a limit-lost events section"
+assert_contains "$body" "global|root-missing|iface=wlan1 rate=512kps|restored" "bundle includes the recorded limit-lost event"
 assert_contains "$body" "===== Hotspot clients =====" "bundle has a clients section"
 assert_contains "$body" "aa:bb:cc:dd:ee:01" "bundle includes client MAC addresses"
 assert_contains "$body" "192.168.43.5" "bundle includes client IP addresses"

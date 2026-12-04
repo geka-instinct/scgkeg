@@ -253,6 +253,9 @@ done
 diag_section "Engine"
 diag_run "capabilities" "$SCGKEG_SH" "$SCGKEG_ROOT/scripts/qos_engine.sh" capabilities
 diag_run "status" "$SCGKEG_SH" "$SCGKEG_ROOT/scripts/qos_engine.sh" status
+# V2-K: the "limit lost" events are also in the data-file dump above, but a
+# named section is what a reader greps for when a limit vanished.
+diag_file "limit lost events" "$SCGKEG_DATA_DIR/qos.events"
 
 diag_section "Hardware offload and traffic proof"
 diag_run "offload status" "$SCGKEG_SH" "$SCGKEG_ROOT/scripts/offload.sh" status

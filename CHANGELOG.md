@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **"Limit lost" events (V2-K).** When the supervisor's reconcile finds a
+  saved limit missing from the kernel — a root qdisc gone or replaced, a
+  device class/filter dropped, an upload police filter gone — and repairs
+  it (or tries and fails), the loss is now recorded as a structured event
+  in `data/qos.events` (`timestamp|scope|reason|detail|state`, last 20
+  events) instead of living only in `service.log`. Reasons are
+  `root-missing`, `root-changed`, `rate-mismatch`, `device-policy-lost`,
+  `upload-policy-lost` and `repair-failed`. An open loss is recorded once,
+  not once per tick; the event is marked `restored` when reconcile verifies
+  the limit back in place, and clearing a limit deliberately clears its
+  open events. `qos_engine.sh status` shows the recorded/unresolved counts
+  and the latest event (the WebUI dashboard displays that status output, so
+  the event is visible there with no WebUI change), and the diagnostic
+  bundle includes the events file as its own section. A dismiss action in
+  the WebUI is a follow-up for after the WebUI responsiveness work (PR #4)
+  merges. On-device verification is pending (device testing is paused).
+
 ## v1.3.5 — duplicate u32 nodes, timer previous, update.json automation
 
 ### Fixed

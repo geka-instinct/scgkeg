@@ -84,6 +84,10 @@ POLICY_FILE="$SCGKEG_DATA_DIR/global.conf"
 DEVICE_FILE="$SCGKEG_DATA_DIR/qos.devices"
 OWNER_FILE="$SCGKEG_DATA_DIR/qos.owner"
 ERROR_FILE="$SCGKEG_DATA_DIR/qos.error"
+# V2-K: structured "limit lost" events, one line per loss
+# (timestamp|scope|reason|detail|state). See record_limit_lost below.
+EVENTS_FILE="$SCGKEG_DATA_DIR/qos.events"
+SCGKEG_EVENTS_MAX="${SCGKEG_EVENTS_MAX:-20}"
 OWNER_UP_FILE="$SCGKEG_DATA_DIR/qos.owner.up"
 POLICY_UP_FILE="$SCGKEG_DATA_DIR/global.up.conf"
 DEVICE_UP_FILE="$SCGKEG_DATA_DIR/qos.devices.up"
@@ -385,7 +389,7 @@ TS=$(scgkeg_now)" || return 1
 )
 
 clear_global() (
-    [ -f "$OWNER_FILE" ] || { "$SCGKEG_RM" -f "$POLICY_FILE" 2>/dev/null; return 0; }
+    [ -f "$OWNER_FILE" ] || { "$SCGKEG_RM" -f "$POLICY_FILE" 2>/dev/null; clear_limit_lost global; return 0; }
     iface=$(owner_iface 2>/dev/null || true)
     # Per-device limits still need the htb tree: drop only the global cap by
     # going back to the unlimited ceiling, and keep the device classes.
@@ -393,6 +397,7 @@ clear_global() (
         [ "$(scgkeg_root_qdisc_kind "$iface" 2>/dev/null || true)" = "htb" ]; then
         if apply_global "$SCGKEG_UNLIMITED_KBPS" "$iface" >/dev/null 2>&1; then
             scgkeg_log "global limit removed on $iface; per-device limits kept"
+            clear_limit_lost global
             return 0
         fi
     fi
@@ -404,6 +409,7 @@ clear_global() (
         scgkeg_log "global QoS removed: iface=$iface"
     fi
     "$SCGKEG_RM" -f "$OWNER_FILE" "$POLICY_FILE" "$DEVICE_FILE" "$ERROR_FILE" 2>/dev/null || true
+    clear_limit_lost global
     return 0
 )
 
@@ -733,6 +739,7 @@ clear_global_up() (
         fi
     fi
     "$SCGKEG_RM" -f "$OWNER_UP_FILE" "$POLICY_UP_FILE" "$DEVICE_UP_FILE" 2>/dev/null || true
+    clear_limit_lost upload
     return 0
 )
 
@@ -999,6 +1006,7 @@ remove_device() (
         [ "$(scgkeg_get_config "$POLICY_FILE" MODE 2>/dev/null || true)" = "devices-only" ]; then
         clear_global >/dev/null 2>&1 || true
     fi
+    clear_limit_lost device "ip=$address "
     return "$found"
 )
 
@@ -1031,7 +1039,7 @@ cleanup() (
     else
         clear_global_up
     fi
-    "$SCGKEG_RM" -f "$DEVICE_FILE" "$ERROR_FILE" "$BIND_FILE" "$SCGKEG_DATA_DIR/timers.conf" 2>/dev/null || true
+    "$SCGKEG_RM" -f "$DEVICE_FILE" "$ERROR_FILE" "$BIND_FILE" "$SCGKEG_DATA_DIR/timers.conf" "$EVENTS_FILE" 2>/dev/null || true
     return 0
 )
 
@@ -1178,6 +1186,86 @@ rebind_devices() (
     return 0
 )
 
+# --- "Limit lost" events (V2-K) -------------------------------------------
+# Reconcile repairs a limit the kernel no longer has; the repair used to be
+# visible only as a line in service.log. The loss is now also recorded as a
+# structured event in data/qos.events so the user can see it, in status()
+# and in the diagnostic bundle:
+#   timestamp|scope|reason|detail|state
+# scope is global, device or upload; reason is root-missing, root-changed,
+# rate-mismatch, device-policy-lost, upload-policy-lost or repair-failed;
+# state is lost until the limit is verified back in place, then restored.
+# The file is bounded to the last SCGKEG_EVENTS_MAX events (default 20),
+# pruned like analytics. A loss that is still unresolved is recorded once,
+# not once per supervisor tick: recording skips an event identical to one
+# already open. The timestamp is wall-clock local time, like service.log.
+events_prune() (
+    [ -f "$EVENTS_FILE" ] || return 0
+    count=$("$SCGKEG_WC" -l < "$EVENTS_FILE" 2>/dev/null | tr -d ' ' || true)
+    case "$count" in ''|*[!0-9]*) return 0 ;; esac
+    [ "$count" -gt "$SCGKEG_EVENTS_MAX" ] || return 0
+    temp="${EVENTS_FILE}.new.$$"
+    "$SCGKEG_TAIL" -n "$SCGKEG_EVENTS_MAX" "$EVENTS_FILE" > "$temp" 2>/dev/null || { "$SCGKEG_RM" -f "$temp" 2>/dev/null; return 0; }
+    "$SCGKEG_CHMOD" 0600 "$temp" 2>/dev/null || true
+    "$SCGKEG_MV" -f "$temp" "$EVENTS_FILE" 2>/dev/null || true
+    return 0
+)
+
+# Record a loss, unless the same loss is already open. Scope, reason and
+# detail come from fixed internal strings plus validated values (interface
+# name, IPv4 address, numeric rate), so no field ever contains '|' or a
+# newline. Never fails the caller: a lost event is a report, not a reason
+# to fail the repair that found it.
+record_limit_lost() (
+    scope="$1"; reason="$2"; detail="$3"
+    case "$scope" in global|device|upload) ;; *) return 0 ;; esac
+    case "$reason" in root-missing|root-changed|rate-mismatch|device-policy-lost|upload-policy-lost|repair-failed) ;; *) return 0 ;; esac
+    [ -n "$detail" ] || return 0
+    case "$detail" in *'|'*) return 0 ;; esac
+    if [ -f "$EVENTS_FILE" ] && "$SCGKEG_AWK" -F'|' -v s="$scope" -v r="$reason" -v d="$detail" \
+        '$2 == s && $3 == r && $4 == d && $5 == "lost" { found = 1 } END { exit !found }' "$EVENTS_FILE" 2>/dev/null; then
+        return 0
+    fi
+    stamp=$("$SCGKEG_DATE" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || true)
+    [ -n "$stamp" ] || stamp="unknown"
+    printf '%s|%s|%s|%s|lost\n' "$stamp" "$scope" "$reason" "$detail" >> "$EVENTS_FILE" 2>/dev/null || return 0
+    "$SCGKEG_CHMOD" 0600 "$EVENTS_FILE" 2>/dev/null || true
+    events_prune
+    scgkeg_log "limit lost: scope=$scope reason=$reason $detail"
+    return 0
+)
+
+# Mark every still-open event for SCOPE as restored. MATCH, when given, is
+# a detail prefix (e.g. "ip=192.168.43.5 ") so one device's healthy check
+# does not clear another device's open event. A no-op when no open event
+# matches, so a quiet tick costs one read and no flash write.
+clear_limit_lost() (
+    scope="$1"; match="${2:-}"
+    [ -f "$EVENTS_FILE" ] || return 0
+    "$SCGKEG_AWK" -F'|' -v s="$scope" -v m="$match" \
+        '$2 == s && $5 == "lost" && (m == "" || index($4, m) == 1) { found = 1 } END { exit !found }' \
+        "$EVENTS_FILE" 2>/dev/null || return 0
+    temp="${EVENTS_FILE}.new.$$"
+    "$SCGKEG_AWK" -F'|' -v s="$scope" -v m="$match" 'BEGIN { OFS = "|" }
+        $2 == s && $5 == "lost" && (m == "" || index($4, m) == 1) { $5 = "restored" }
+        { print }' "$EVENTS_FILE" > "$temp" 2>/dev/null || { "$SCGKEG_RM" -f "$temp" 2>/dev/null; return 0; }
+    "$SCGKEG_CHMOD" 0600 "$temp" 2>/dev/null || true
+    "$SCGKEG_MV" -f "$temp" "$EVENTS_FILE" 2>/dev/null || true
+    return 0
+)
+
+# The most recent event, for status(): "timestamp scope reason detail (state)".
+latest_limit_event() (
+    [ -f "$EVENTS_FILE" ] && [ -s "$EVENTS_FILE" ] || return 1
+    line=$("$SCGKEG_TAIL" -n 1 "$EVENTS_FILE" 2>/dev/null || true)
+    [ -n "$line" ] || return 1
+    ev_ts=${line%%|*}; ev_rest=${line#*|}
+    ev_scope=${ev_rest%%|*}; ev_rest=${ev_rest#*|}
+    ev_reason=${ev_rest%%|*}; ev_rest=${ev_rest#*|}
+    ev_detail=${ev_rest%%|*}; ev_state=${ev_rest#*|}
+    printf '%s %s %s %s (%s)\n' "$ev_ts" "$ev_scope" "$ev_reason" "$ev_detail" "$ev_state"
+)
+
 reconcile() (
     active=$(iface_from_state 2>/dev/null || true)
     [ -n "$active" ] || return 0
@@ -1189,13 +1277,23 @@ reconcile() (
         if [ -n "$rate" ]; then
             if [ "$active" = "$saved_iface" ] && global_state_ok "$active" "$rate"; then
                 :    # already correct: no tc churn, no flash writes
+                clear_limit_lost global
             else
                 before=$(scgkeg_root_qdisc_kind "$active" 2>/dev/null || true)
                 if apply_global "$rate" "$active" >/dev/null 2>&1; then
                     after=$(scgkeg_root_qdisc_kind "$active" 2>/dev/null || true)
+                    if [ -z "$before" ]; then
+                        reason="root-missing"
+                    elif [ "$before" != "$after" ]; then
+                        reason="root-changed"
+                    else
+                        reason="rate-mismatch"
+                    fi
+                    record_limit_lost global "$reason" "iface=$active rate=${rate}kps"
                     [ "$before" = "$after" ] || \
                         scgkeg_log "qos repaired: iface=$active root ${before:-none} -> $after rate=${rate}kps"
                 else
+                    record_limit_lost global repair-failed "iface=$active rate=${rate}kps"
                     scgkeg_log "WARNING: qos repair failed on $active: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
                 fi
             fi
@@ -1215,16 +1313,25 @@ reconcile() (
             [ -n "$dip" ] || continue
             [ -n "$dclass" ] || continue
             [ "$dif" = "$active" ] || continue
-            device_state_ok "$active" "$dip" "$dclass" "$dkbps" && continue
-            scgkeg_tc class replace dev "$active" parent "1:$SCGKEG_TOTAL_CLASS" classid "$dclass" \
-                htb rate "${dkbps}kbit" ceil "${dkbps}kbit" quantum "$SCGKEG_HTB_QUANTUM_BYTES" 2>/dev/null || continue
+            if device_state_ok "$active" "$dip" "$dclass" "$dkbps"; then
+                clear_limit_lost device "ip=$dip "
+                continue
+            fi
+            if ! scgkeg_tc class replace dev "$active" parent "1:$SCGKEG_TOTAL_CLASS" classid "$dclass" \
+                htb rate "${dkbps}kbit" ceil "${dkbps}kbit" quantum "$SCGKEG_HTB_QUANTUM_BYTES" 2>/dev/null; then
+                record_limit_lost device repair-failed "ip=$dip class=$dclass rate=${dkbps}kps"
+                continue
+            fi
             # Delete-then-add: a bare `filter replace` stacks a new node
             # per repair cycle instead of replacing the lost one.
             scgkeg_tc filter del dev "$active" parent "$SCGKEG_ROOT_HANDLE" prio "${dclass#1:}" u32 2>/dev/null || true
             scgkeg_tc filter add dev "$active" parent "$SCGKEG_ROOT_HANDLE" protocol ip \
                 prio "${dclass#1:}" u32 match ip dst "$dip"/32 flowid "$dclass" 2>/dev/null || true
             if device_state_ok "$active" "$dip" "$dclass" "$dkbps"; then
+                record_limit_lost device device-policy-lost "ip=$dip class=$dclass rate=${dkbps}kps"
                 scgkeg_log "device policy restored: ip=$dip class=$dclass rate=${dkbps}kps iface=$active"
+            else
+                record_limit_lost device repair-failed "ip=$dip class=$dclass rate=${dkbps}kps"
             fi
         done < "$DEVICE_FILE"
     fi
@@ -1234,8 +1341,14 @@ reconcile() (
     up_rate=$(scgkeg_get_config "$POLICY_UP_FILE" LIMIT_KPS 2>/dev/null || true)
     up_iface=$(scgkeg_get_config "$POLICY_UP_FILE" IFACE 2>/dev/null || true)
     if [ -n "$up_rate" ] && [ "$up_iface" = "$active" ]; then
-        if ! ingress_global_matches "$active" "$up_rate"; then
-            apply_global_up "$up_rate" "$active" >/dev/null 2>&1 || true
+        if ingress_global_matches "$active" "$up_rate"; then
+            clear_limit_lost upload
+        elif apply_global_up "$up_rate" "$active" >/dev/null 2>&1; then
+            record_limit_lost upload upload-policy-lost "iface=$active rate=${up_rate}kps"
+            scgkeg_log "upload limit restored: iface=$active rate=${up_rate}kps"
+        else
+            record_limit_lost upload repair-failed "iface=$active rate=${up_rate}kps"
+            scgkeg_log "WARNING: upload limit repair failed on $active: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
         fi
     fi
     return 0
@@ -1363,6 +1476,17 @@ status() (
         done
     )
     if [ -n "$foreign" ]; then printf 'Foreign roots (not touched): %s\n' "$foreign"; fi
+    # V2-K: the most recent "limit lost" event, if any. The WebUI dashboard
+    # shows this status output (api.js getStatus), so the event is visible
+    # there with no WebUI change.
+    if [ -f "$EVENTS_FILE" ] && [ -s "$EVENTS_FILE" ]; then
+        ev_total=$("$SCGKEG_WC" -l < "$EVENTS_FILE" 2>/dev/null | tr -d ' ')
+        ev_open=$("$SCGKEG_AWK" -F'|' '$5 == "lost" { n++ } END { print n + 0 }' "$EVENTS_FILE" 2>/dev/null)
+        printf 'Limit lost events: %s recorded (%s unresolved)\n' "${ev_total:-0}" "${ev_open:-0}"
+        printf '  latest: %s\n' "$(latest_limit_event 2>/dev/null || true)"
+    else
+        printf 'Limit lost events: none recorded\n'
+    fi
     if [ -f "$ERROR_FILE" ]; then printf 'Last error: '; "$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null; fi
     return 0
 )
