@@ -28,12 +28,22 @@
 #       data/offload.pref (written by the pref-1 attempt, U5), or from
 #       the installed default SCGKEG_INGRESS_GLOBAL_PRIO; never assumed
 #       from the SoC or the Android version)
-#   B = delta of the hotspot interface TX bytes (ip -s link show dev IF,
-#       falling back to /sys/class/net/IF/statistics/tx_bytes)
+#   B = delta of the hotspot interface RX bytes (ip -s link show dev IF,
+#       falling back to /sys/class/net/IF/statistics/rx_bytes)
 #   C = delta of upstream egress Sent (tc -s qdisc show dev UPSTREAM,
 #       optional — tells whether traffic reaches the upstream egress)
 #   D = delta of the police dropped packets (sanity: grows when the
 #       police is actually limiting)
+#
+# Direction note (RX, not TX): client upload arrives on the hotspot
+# interface as RX; TX is the download direction (phone -> client), so
+# comparing the police Sent to TX measures upload against download and
+# reports a working limit as "bypassed" whenever a download runs. B is
+# therefore the RX delta. Caveat: on devices with hardware offload
+# (e.g. Qualcomm IPA) the interface RX counter may not count offloaded
+# bytes, so the probe can still return inconclusive or a wrong verdict
+# there; an independent reference (e.g. client-measured speed) is a
+# future improvement, not part of this probe.
 #
 # Verdicts (architecture doc §7; the thresholds are the contract):
 #   enforced    A >= 0.8 x B — the police sees ~all upload
@@ -84,7 +94,7 @@ scgkeg_init_state || exit 1
 PROBE_FILE="$SCGKEG_DATA_DIR/offload.probe"
 PREF_FILE="$SCGKEG_DATA_DIR/offload.pref"
 RUNNING_FILE="$SCGKEG_RUN_DIR/offload.probe.running"
-# No verdict from a window that saw less than this much interface TX.
+# No verdict from a window that saw less than this much interface RX.
 # Same constant as proof.sh's no-traffic line.
 MIN_TRAFFIC_BYTES=20000
 # An inconclusive result is retried at most this often by the supervisor.
@@ -217,17 +227,18 @@ police_node_count() {
             END { print n + 0 }'
 }
 
-# TX bytes of IFACE: `ip -s link`, falling back to the sysfs counter
-# (the same counter proof.sh reads) when ip -s yields nothing.
-iface_tx_sample() {
-    _tx_iface="$1"
-    _tx_value=$("$SCGKEG_IP" -s link show dev "$_tx_iface" 2>/dev/null | "$SCGKEG_AWK" '
-        $1 == "TX:" { getline; print $1; exit }')
-    if ! scgkeg_valid_uint "$_tx_value"; then
-        _tx_value=$("$SCGKEG_CAT" "${SCGKEG_SYS_CLASS_NET:-/sys/class/net}/$_tx_iface/statistics/tx_bytes" 2>/dev/null)
+# RX bytes of IFACE: `ip -s link`, falling back to the sysfs counter
+# when ip -s yields nothing. RX is the upload direction on the hotspot
+# interface (client -> phone); TX would be the download direction.
+iface_rx_sample() {
+    _rx_iface="$1"
+    _rx_value=$("$SCGKEG_IP" -s link show dev "$_rx_iface" 2>/dev/null | "$SCGKEG_AWK" '
+        $1 == "RX:" { getline; print $1; exit }')
+    if ! scgkeg_valid_uint "$_rx_value"; then
+        _rx_value=$("$SCGKEG_CAT" "${SCGKEG_SYS_CLASS_NET:-/sys/class/net}/$_rx_iface/statistics/rx_bytes" 2>/dev/null)
     fi
-    scgkeg_valid_uint "$_tx_value" || return 1
-    printf '%s\n' "$_tx_value"
+    scgkeg_valid_uint "$_rx_value" || return 1
+    printf '%s\n' "$_rx_value"
 }
 
 # Total Sent bytes of every qdisc on UPSTREAM. Prints nothing and returns
@@ -248,7 +259,7 @@ upstream_sample() {
 # have to travel inside one argument).
 probe_write_state() {
     # $1 verdict, $2 reason, $3 iface, $4 upstream, $5 pref, $6 window,
-    # $7 police_bytes, $8 iface_tx_bytes, $9 upstream_bytes,
+    # $7 police_bytes, $8 iface_rx_bytes, $9 upstream_bytes,
     # ${10} police_dropped, ${11} police_nodes, ${12} fraction_percent,
     # ${13} soc, ${14} configured_kbps, ${15} ipv6_caveat, ${16} signature
     _ws_content="verdict=$1
@@ -258,7 +269,7 @@ upstream=$4
 pref=$5
 window=$6
 police_bytes=$7
-iface_tx_bytes=$8
+iface_rx_bytes=$8
 upstream_bytes=$9
 police_dropped=${10}
 police_nodes=${11}
@@ -331,7 +342,7 @@ probe_cmd() {
         probe_inconclusive "cannot read police counters at pref $_pc_pref on $_pc_iface"
         return 2
     fi
-    _pc_b1=$(iface_tx_sample "$_pc_iface" 2>/dev/null) || _pc_b1=""
+    _pc_b1=$(iface_rx_sample "$_pc_iface" 2>/dev/null) || _pc_b1=""
     if ! scgkeg_valid_uint "$_pc_b1"; then
         probe_inconclusive "cannot read interface counters for $_pc_iface"
         return 2
@@ -357,7 +368,7 @@ probe_cmd() {
         probe_inconclusive "cannot read police counters at pref $_pc_pref on $_pc_iface"
         return 2
     fi
-    _pc_b2=$(iface_tx_sample "$_pc_iface" 2>/dev/null) || _pc_b2=""
+    _pc_b2=$(iface_rx_sample "$_pc_iface" 2>/dev/null) || _pc_b2=""
     if ! scgkeg_valid_uint "$_pc_b2"; then
         probe_inconclusive "interface counters for $_pc_iface unreadable mid-window"
         return 2
@@ -384,7 +395,7 @@ probe_cmd() {
     fi
     if [ "$_pc_b" -lt "$MIN_TRAFFIC_BYTES" ]; then
         if [ "$_pc_b" -gt 0 ]; then _pc_fraction=$((_pc_a * 100 / _pc_b)); else _pc_fraction=""; fi
-        probe_inconclusive "idle: only $_pc_b bytes of interface TX in ${_pc_window}s"
+        probe_inconclusive "idle: only $_pc_b bytes of interface RX in ${_pc_window}s"
         return 2
     fi
     _pc_fraction=$((_pc_a * 100 / _pc_b))
@@ -403,7 +414,7 @@ probe_cmd() {
     printf 'Upload probe: %s\n' "$_pc_verdict"
     printf 'Hotspot interface: %s (police pref %s, %ss window)\n' "$_pc_iface" "$_pc_pref" "$_pc_window"
     printf 'Police Sent: +%s bytes (%s dropped packets)\n' "$_pc_a" "$_pc_d"
-    printf 'Interface TX: +%s bytes\n' "$_pc_b"
+    printf 'Interface RX: +%s bytes\n' "$_pc_b"
     if [ -n "$_pc_c" ]; then
         printf 'Upstream egress Sent: +%s bytes\n' "$_pc_c"
     else

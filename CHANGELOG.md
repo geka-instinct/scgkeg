@@ -7,7 +7,7 @@
 - **Upload capability probe (U1 — Phase 1, Universal Discovery Engine).**
   `scripts/datapath_probe.sh` measures whether the installed upload
   police actually sees the client upload, by comparing counters over a
-  30 s window (police Sent bytes vs hotspot interface TX bytes, with
+  30 s window (police Sent bytes vs hotspot interface RX bytes, with
   upstream egress Sent and police drops as supporting numbers), and
   records the verdict in `data/offload.probe`: `enforced` (police sees
   ≥80% of the upload), `bypassed` (<50%), `partial` (50–80%, with the
@@ -22,7 +22,12 @@
   line, `data/offload.pref`, or the installed default), not an
   assumption. On-device verification is still pending: the verdicts have
   only been exercised against mocked counters (`tests/test_probe.sh`),
-  not against live client traffic on a phone.
+  not against live client traffic on a phone. Counter B is the interface
+  RX bytes (client upload): an earlier draft compared against TX (the
+  download direction), which reported a working limit as bypassed
+  whenever a download ran. Caveat: on devices with hardware offload the
+  RX counter may not count offloaded bytes, so the probe can still be
+  inconclusive there; an independent reference is a future improvement.
 
 ## v1.3.5 — duplicate u32 nodes, timer previous, update.json automation
 
