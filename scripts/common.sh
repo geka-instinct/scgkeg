@@ -487,6 +487,42 @@ scgkeg_police_burst_bytes() {
     printf '%s\n' "$burst"
 }
 
+# The MAC address currently using IP, from the engine's binding file first
+# (a device with a limit is bound there) and the neighbour snapshot second
+# (REACHABLE beats STALE, like bind_ip_for_mac in qos_engine.sh). The quota
+# and timer subsystems need it to translate an IP-keyed limit into the
+# MAC-keyed quota record. Prints the lowercase MAC, or nothing.
+scgkeg_mac_for_ip() {
+    mac_ip="${1:-}"
+    scgkeg_valid_ipv4 "$mac_ip" || return 1
+    if [ -f "$SCGKEG_DATA_DIR/device.bind" ]; then
+        mac=$("$SCGKEG_AWK" -F'|' -v ip="$mac_ip" '$4 == ip { print tolower($2); exit }' "$SCGKEG_DATA_DIR/device.bind" 2>/dev/null)
+        [ -n "$mac" ] && { printf '%s\n' "$mac"; return 0; }
+    fi
+    [ -f "$SCGKEG_DATA_DIR/clients.snapshot" ] || return 1
+    "$SCGKEG_AWK" -F'|' -v ip="$mac_ip" '
+        $1 == ip && ($5 == "" || $5 == "ipv4") && $3 != "FAILED" && $3 != "INCOMPLETE" && tolower($2) ~ /^[0-9a-f][0-9a-f](:[0-9a-f][0-9a-f])+$/ {
+            r = ($3 == "REACHABLE") ? 4 : ($3 == "DELAY") ? 3 : ($3 == "PROBE") ? 2 : 1
+            if (r > best) { best = r; mac = tolower($2) }
+        }
+        END { if (mac != "") print mac; else exit 1 }' "$SCGKEG_DATA_DIR/clients.snapshot" 2>/dev/null
+}
+
+# A MAC address is six hex pairs separated by colons. No interval regex:
+# some old awks and greps do not support {n}, so the shape is a case
+# pattern (exactly 17 characters, colons at fixed positions) plus a
+# character-class check.
+scgkeg_valid_mac() {
+    case "${1:-}" in
+        ??:??:??:??:??:??) : ;;
+        *) return 1 ;;
+    esac
+    case "$1" in
+        :*|*::*|*:|*[!0-9a-fA-F:]*) return 1 ;;
+    esac
+    return 0
+}
+
 # --- Timers ----------------------------------------------------------------
 # Records live in data/timers.conf as scope|key|expires_epoch|action|previous.
 # The expiry is an absolute epoch, so a reboot or a restart never restarts or

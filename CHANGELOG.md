@@ -1,5 +1,101 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Daily quotas per device (V2-B, download-first).** A quota is MAC-keyed
+  (`data/quotas.conf`, registered in `database.sh` — the `devices.conf`
+  quota column is not a safe store, `device_manager.sh refresh()` writes
+  `"-"` into it for every live device) with a daily, weekly or monthly
+  period, separate download/upload allowances, warnings at 80%/90%/100%
+  once per cycle per direction, extra-quota grants for the current cycle
+  only, and automatic reset at the local cycle boundary (daily midnight,
+  weekly Monday 00:00, monthly `cycle_start_day` 00:00 clamped to the last
+  day of shorter months). There is no wake mechanism: the reset happens on
+  the first supervisor tick after the boundary, and the log says on-time
+  (within one supervisor interval) or catch-up (with the elapsed seconds
+  after midnight for daily, or the period-start date for weekly/monthly).
+  Commands: `quotas.sh set|get|list|usage|status|grant|clear|tick|evaluate`,
+  plus `active-rate` / `base-rate` read helpers for the timer interlock.
+  A device with no limit gets a counting class (download) and/or counting
+  police filter (upload, only when an upload allowance exists) at the
+  unlimited ceiling (100000 kbit/s), retried silently each tick until it
+  succeeds; `clear` removes them only when the recorded rate is exactly
+  the ceiling, no timer is running, and the counting flag is set. Usage is
+  read from the folded rows of `data/analytics.devices` (the V2-A
+  contract) — never from live counters, so a counter reset cannot trigger
+  a quota. A grant below 100% lifts an active action immediately, in the
+  same invocation. At rollover the action is restored (or parked in
+  `device.bind` with ip `"-"` when the device is away, so a returning
+  device gets the base rate, not the expired action rate), markers and
+  grants are cleared, and no new quota or timer record is created. On a
+  restore failure the device limit is removed rather than leaving the
+  device throttled by an expired quota; if even the removal fails, the
+  recorded policy is rewritten to the base rate so `reconcile()` repairs
+  it next cycle. The diag bundle includes `quotas.conf`, `quotas.state`
+  and `analytics.devices` automatically (every file in the data directory
+  is dumped), and `doctor.sh` warns about a quota with no counters
+  (`quota-no-counters`) and a recorded action that is not live
+  (`quota-action-not-live`). The WebUI API exposes quotas (`api.js`:
+  `quotas()`, `quota(mac)`, `quotaUsage(mac)`, `setQuota(...)`,
+  `grantQuota(...)`, `clearQuota(...)`); the device-table display follows
+  after the WebUI rework (PR #4) merges.
+- **Download quotas enforce; upload quotas are gated on the offload fix.**
+  The action is `throttle` (to a configured rate) or `soft-block`
+  (1 kbit/s); there is no hard-block primitive, so `block` is refused.
+  The action rate is written into the recorded policy in `qos.devices`,
+  so `reconcile()` does not undo it, and the pre-action rate lives in
+  `quotas.state` (`previous_down` = the live recorded rate at fire time,
+  `base_down` = the timer's previous when a timer was running, else the
+  same). While an action is active and usage stays at or above 100%, the
+  tick re-asserts the action rate if the recorded rate drifted and no
+  timer is running. Upload usage is shown only as a labelled lower bound
+  ("policed traffic only"): the ingress police counters under-count real
+  upload while the IPA hardware offload bypasses the filter, so no upload
+  action is wired until the offload fix lands. Quotas are IPv4-only.
+- **Timer/quota precedence: the more restrictive rate wins.** `timers.conf`
+  rows gained a sixth field `rate` (the timer's own rate). When a timer is
+  set while a quota action is active, its `previous` is the quota base and
+  its rate is applied only when more restrictive than the quota rate. When
+  a timer expires while a quota action is active, the class stays at the
+  quota rate. When a quota period rolls over while a timer is running, the
+  quota restores to the timer's rate; when the timer later expires it
+  restores the timer's previous (the quota base). Each subsystem owns its
+  own state file and only reads the other's. Note for PR #6: its
+  `timers.sh tick()` also reads `timers.conf` with five variables and its
+  `store()` writes five-field records — it needs the same sixth-field
+  treatment when it rebases onto this change (or vice versa).
+
+### Fixed
+
+- **`reconcile()` now repairs per-device upload filters.** It used to
+  repair per-device download policies only, so a driver reset or another
+  tool could silently drop an upload filter while the global police
+  survived. The repair loops over `qos.devices.up` for the active
+  interface, verifies each filter with `ingress_device_single`, and
+  delete-then-adds it via `install_device_up_filter` when the read-back
+  disagrees, logging `device upload policy restored`. This also benefits
+  existing per-device upload limits, not just quotas. (The repair
+  previously did not run at all: the `SCGKEG_TC_HTB` guard was never
+  satisfied inside `reconcile()`, because every tc call there runs in a
+  child subshell — `scgkeg_tc_resolve` is now called directly in
+  `reconcile()` before the guard.)
+
+### Notes
+
+- **This chunk merges after PR #5 (V2-A).** It consumes the
+  `analytics.devices` contract (`day|mac|down|up|drops`, 30-day retention)
+  and `device-counters` without vendoring V2-A code; its tests use fixtures
+  for the counters file and do not depend on V2-A being on main.
+- **Monthly windows need `analytics.devices` retention raised from 30 to
+  62 days.** That code lives in PR #5's `analytics.sh`, so it cannot be
+  changed here without vendoring V2-A code; until it lands, monthly
+  windows are effectively capped at 30 days (under-count only, safe
+  direction).
+- **On-device verification is pending.** Device testing is paused by the
+  user; the suite below is shell tests with fixtures and the mock `tc`.
+
 ## v1.3.5 — duplicate u32 nodes, timer previous, update.json automation
 
 ### Fixed

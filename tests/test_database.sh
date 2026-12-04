@@ -27,4 +27,15 @@ assert_eq "$(run_script database.sh get settings interval)" "60" "repair restore
 run_script database.sh set nosuchfile key value >/dev/null 2>&1 && fail "unknown file accepted" || pass "unknown file refused"
 run_script database.sh set settings 'bad key' value >/dev/null 2>&1 && fail "invalid key accepted" || pass "invalid key refused"
 
+# Quota files are part of backup and repair (V2-B).
+mkdir -p "$STATE/data"
+printf 'aa:bb:cc:dd:ee:01|daily|1000000|0|throttle|128|1\n' > "$STATE/data/quotas.conf"
+printf 'aa:bb:cc:dd:ee:01|0|0|none|none|0|0|0|0|0|0|0|1|0|2026-01-01\n' > "$STATE/data/quotas.state"
+run_script database.sh backup >/dev/null 2>&1 && pass "backup with quota files" || fail "backup with quota files failed"
+printf 'BROKEN\n' > "$STATE/data/quotas.conf"
+printf 'BROKEN\n' > "$STATE/data/quotas.state"
+run_script database.sh repair >/dev/null 2>&1 && pass "repair with quota files" || fail "repair with quota files failed"
+assert_eq "$(cat "$STATE/data/quotas.conf")" "aa:bb:cc:dd:ee:01|daily|1000000|0|throttle|128|1" "repair restores quotas.conf"
+assert_eq "$(cat "$STATE/data/quotas.state")" "aa:bb:cc:dd:ee:01|0|0|none|none|0|0|0|0|0|0|0|1|0|2026-01-01" "repair restores quotas.state"
+
 finish

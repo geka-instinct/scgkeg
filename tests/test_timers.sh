@@ -245,6 +245,20 @@ rm -rf "$STATE/run/state.lock"
 run_script timers.sh cancel global >/dev/null 2>&1
 [ -f "$D/timers.conf" ] && fail "cancel left the timer" || pass "cancel after the lock tests removes the timer"
 
+# --- the timer rate is stored as a sixth field (V2-B interlock) ---------
+# timers.conf rows are scope|key|expires|action|previous|rate: the rate is
+# what a quota restore consults when a timer is still running.
+run_script qos_engine.sh apply-device 192.168.43.5 512 >/dev/null 2>&1
+run_script timers.sh device 192.168.43.5 256 10m >/dev/null 2>&1
+assert_contains "$(cat "$D/timers.conf")" "device|192.168.43.5|" "device timer stored"
+assert_contains "$(cat "$D/timers.conf")" "|restore|512|256" "timer rate stored as the sixth field"
+assert_contains "$(run_script timers.sh list)" "device|192.168.43.5|" "a six-field timer is listed"
+past=$(( $(date +%s) - 5 ))
+sed -i "s/^device|192.168.43.5|[0-9]*|/device|192.168.43.5|$past|/" "$D/timers.conf"
+run_script timers.sh tick
+assert_contains "$(classes)" "512Kbit" "a six-field timer still expires and restores"
+[ -f "$D/timers.conf" ] && fail "expired six-field timer left behind" || pass "expired six-field timer removed"
+
 # --- efficiency (v1.3.3-mv1) ----------------------------------------------
 # scgkeg_epoch_ymd must use $SCGKEG_AWK, not a bare awk: with a broken awk
 # configured it must fail instead of silently using the system one.

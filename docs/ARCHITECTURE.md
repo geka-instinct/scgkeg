@@ -114,6 +114,8 @@ mutation at all. This replaced a 5 s loop that replaced the qdisc on every tick.
 | `data/clients.snapshot` | `ip\|mac\|state\|iface\|family` |
 | `data/analytics.samples` | `ts\|iface\|rx\|tx`, 24 h retention |
 | `data/analytics.daily` | `day\|iface\|rx_bytes\|tx_bytes`, 30 d retention |
+| `data/quotas.conf` | `mac\|period\|down_bytes\|up_bytes\|action\|throttle_kbps\|cycle_start_day` |
+| `data/quotas.state` | `mac\|down_active\|up_active\|previous_down\|base_down\|warn80_down\|warn90_down\|warn80_up\|warn90_up\|warn100_up\|granted_down\|granted_up\|counting_down\|counting_up\|last_period` |
 | `run/` | `active_iface`, `service.lock`, `stop`, `analytics.last` |
 | `log/` | `service.log`, `boot.log`, `uninstall.log`, rotated at 512 KiB |
 
@@ -126,6 +128,72 @@ never `eval`ed.
 appends a raw sample, folds the delta into today's row for that interface, and
 prunes at most once an hour. Interface totals are never presented as per-device
 usage.
+
+## Quotas (V2-B, unreleased)
+
+Daily quotas per device, MAC-keyed (`data/quotas.conf` + `data/quotas.state`;
+the `devices.conf` quota column is not a safe store — `device_manager.sh
+refresh()` writes `"-"` into it for every live device). Periods are local
+calendar periods: daily (midnight), weekly (Monday 00:00), monthly
+(`cycle_start_day` 00:00, clamped to the last day of shorter months). There
+is no wake mechanism: the reset happens on the first supervisor tick after
+the boundary, and the log says on-time (within one supervisor interval) or
+catch-up (with the elapsed seconds after midnight for daily, or the
+period-start date for weekly/monthly).
+
+**Download enforces; upload is accounting-only.** A quota fires at 100% of
+the effective allowance (usage + grants) with warnings at 80%/90%/100% once
+per cycle, per direction. The action is `throttle` (to a configured rate)
+or `soft-block` (1 kbit/s); there is no hard-block primitive, so `block` is
+refused. The action rate is written into the recorded policy in
+`qos.devices`, so `reconcile()` does not undo it, and the pre-action rate
+lives in `quotas.state` (`previous_down` = the live recorded rate at fire
+time, `base_down` = the timer's previous when a timer was running, else the
+same). While an action is active and usage stays at or above 100%, the tick
+re-asserts the action rate if the recorded rate drifted and no timer is
+running. Upload usage is a lower bound labelled "policed traffic only": the
+ingress police counters under-count real upload while the IPA hardware
+offload bypasses the filter, so no upload action is wired until the offload
+fix lands. Quotas are IPv4-only.
+
+**Counting.** A device with no limit gets a counting class (download) and/or
+counting police filter (upload, only when an upload allowance exists) at the
+unlimited ceiling (100000 kbit/s), installed via `apply-device` /
+`apply-device-up` and retried silently each tick until it succeeds; `clear`
+removes them only when the recorded rate is exactly the ceiling, no timer is
+running, and the counting flag is set. Usage is read from the folded rows of
+`data/analytics.devices` (the V2-A contract) — never from live counters, so
+a counter reset cannot trigger a quota.
+
+**Timer precedence.** The more restrictive rate wins, and each restore path
+consults the other's state: `timers.conf` rows gained a sixth field `rate`
+(the timer's own rate). When a timer is set while a quota action is active,
+its `previous` is the quota base and its rate is applied only when more
+restrictive than the quota rate. When a timer expires while a quota action
+is active, the class stays at the quota rate. When a quota period rolls over
+while a timer is running, the quota restores to the timer's rate; when the
+timer later expires it restores the timer's previous (the quota base). Each
+subsystem owns its own state file and only reads the other's (via
+`quotas.sh active-rate` / `base-rate`).
+
+**Grants and rollover.** `grant` adds bytes to the effective allowance for
+the current cycle only; a grant below 100% lifts an active action at once.
+At rollover the active action is restored (or parked in `device.bind` with
+ip `"-"` when the device is away, so a returning device gets the base rate,
+not the expired action rate), markers and grants are cleared, and no new
+quota or timer record is created. On a restore failure the device limit is
+removed rather than leaving the device throttled by an expired quota; if
+even the removal fails, the recorded policy is rewritten to the base rate so
+`reconcile()` repairs it next cycle.
+
+**Merge conditions.** This chunk merges after PR #5 (V2-A): it consumes the
+`analytics.devices` contract and `device-counters` without vendoring them.
+Monthly windows need `analytics.devices` retention raised from 30 to 62
+days — that code lives in PR #5's `analytics.sh`, so until it lands monthly
+windows are effectively capped at 30 days (under-count only, safe
+direction). The WebUI exposes the quota API (`api.js` only); the
+device-table display follows after the WebUI rework (PR #4) merges.
+On-device verification is pending.
 
 ## WebUI contract
 
@@ -153,8 +221,12 @@ process.
   nftables sets; never relabel interface totals.
 - Full IPv6 per-device shaping (`protocol ipv6`, `match ip6 dst`) — see the
   IPv6 section below; detection and warning only in v1.3.3-mv1.
-- Quota enforcement on top of the accounting counters (the device table already
-  has a `quota` column).
+- Quotas (V2-B, unreleased): daily/weekly/monthly per-device allowances in
+  `quotas.conf`, download enforced (throttle / soft-block), upload
+  accounting-only until the upload offload fix. The WebUI API is ready
+  (`quotas.sh`); the device-table display follows after the WebUI rework.
+- Full IPv6 per-device shaping (`protocol ipv6`, `match ip6 dst`) — see the
+  IPv6 section below; detection and warning only in v1.3.3-mv1.
 - Native netlink backend to drop the `tc` binary dependency.
 - Signed release artifacts and an `update.json` update channel.
 

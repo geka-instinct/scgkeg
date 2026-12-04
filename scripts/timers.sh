@@ -21,6 +21,16 @@
 # a timer: whatever has expired by the next tick is expired, and its timed
 # limit is never re-applied. If restoring fails the timed limit is removed, so
 # the device is never left throttled by an expired timer.
+#
+# Timer records are scope|key|expires_epoch|action|previous|rate, where rate
+# is the rate the timer itself set (empty for rows written before this chunk
+# added it). The rate is what a quota restore returns to while the timer is
+# still running: the more restrictive of a quota action and a timed limit
+# wins, and each restore path consults the other's state — expire_one()
+# keeps a quota action in force instead of restoring the timer previous,
+# and timed_device() records the quota's base as its previous and applies
+# its rate only when it is more restrictive than the quota action. The
+# quota state itself is only read here, never written (quotas.sh owns it).
 
 case "$0" in
     */*) MODDIR=${0%/*} ;;
@@ -36,6 +46,7 @@ export SCGKEG_ROOT
 
 COMMON="$ROOTDIR/scripts/common.sh"
 QOS="$ROOTDIR/scripts/qos_engine.sh"
+QUOTAS="$ROOTDIR/scripts/quotas.sh"
 if [ ! -f "$COMMON" ]; then
     printf 'timers.sh: common.sh is missing\n' >&2
     exit 1
@@ -52,6 +63,30 @@ SOFT_BLOCK_KBPS=1
 
 qos() {
     SCGKEG_TIMER_INTERNAL=1 scgkeg_run "$QOS" "$@"
+}
+
+# The quota action rate in force for the device at IP, or nothing when no
+# quota action is active. quotas.sh owns the quota state; this only reads
+# it, through its active-rate helper. A timer and a quota action both
+# write the recorded device policy, so neither may restore across the
+# other without asking.
+quota_action_rate_for_ip() {
+    [ -f "$QUOTAS" ] || return 1
+    mac=$(scgkeg_mac_for_ip "$1" 2>/dev/null || true)
+    [ -n "$mac" ] || return 1
+    scgkeg_run "$QUOTAS" active-rate "$mac" down 2>/dev/null
+}
+
+# The rate a quota restore returns to for the device at IP (`none` when
+# there was no limit before the quota action), or nothing when no quota
+# action is active. A timer set while a quota action is in force records
+# this as its previous, so its expiry never resurrects a rate the quota
+# had already replaced.
+quota_base_rate_for_ip() {
+    [ -f "$QUOTAS" ] || return 1
+    mac=$(scgkeg_mac_for_ip "$1" 2>/dev/null || true)
+    [ -n "$mac" ] || return 1
+    scgkeg_run "$QUOTAS" base-rate "$mac" down 2>/dev/null
 }
 
 # Timer expiry runs in the supervisor, whose children log to service.log —
@@ -101,14 +136,16 @@ current_device() {
 # The timer file is replaced as a whole; a record for the same scope/key is
 # overwritten so a device never carries two timers. The dispatch lock is
 # already held when store() runs; the take below is a no-op then, and only
-# covers a direct call from a context that did not take the lock.
+# covers a direct call from a context that did not take the lock. The sixth
+# field is the rate the timer sets, so a quota restore can return to it
+# while the timer is still running.
 store() {
-    scope="$1"; key="$2"; expires="$3"; action="$4"; previous="$5"
+    scope="$1"; key="$2"; expires="$3"; action="$4"; previous="$5"; rate="${6:-}"
     scgkeg_lock_take || return 1
     scgkeg_timer_drop "$scope" "$key" || return 1
     {
         [ -f "$TIMERS" ] && "$SCGKEG_CAT" "$TIMERS"
-        printf '%s|%s|%s|%s|%s\n' "$scope" "$key" "$expires" "$action" "$previous"
+        printf '%s|%s|%s|%s|%s|%s\n' "$scope" "$key" "$expires" "$action" "$previous" "$rate"
     } > "$TIMERS.new" 2>/dev/null || return 1
     "$SCGKEG_MV" -f "$TIMERS.new" "$TIMERS" || return 1
     "$SCGKEG_CHMOD" 0600 "$TIMERS" 2>/dev/null || true
@@ -137,11 +174,37 @@ timed_device() {
     valid_ip "$ip" || { scgkeg_error "invalid IPv4 address: $ip"; return 2; }
     case "$action" in restore|remove) : ;; global) action=remove ;; *) scgkeg_error "invalid timer action: $action"; return 2 ;; esac
     seconds=$(scgkeg_duration_seconds "$duration") || { scgkeg_error "invalid duration: $duration (use 90s, 15m, 2h, 1d)"; return 2; }
+    rate_kbps=$(scgkeg_rate_kbps "$rate" 2>/dev/null || true)
+    # A quota action in force is the more restrictive policy: the timer's
+    # previous is the quota's base (what the device returns to when the
+    # quota lifts, not the quota action rate), and the timer rate is
+    # recorded in the timer row so the quota restore can return to it.
+    # The timer rate is applied only when it is more restrictive than the
+    # quota action rate; otherwise the timer is recorded and the live rate
+    # stays the quota rate until the quota lifts.
+    quota_rate=$(quota_action_rate_for_ip "$ip" 2>/dev/null || true)
+    if [ -n "$quota_rate" ]; then
+        previous=$(quota_base_rate_for_ip "$ip" 2>/dev/null || true)
+        [ -n "$previous" ] || previous=$(current_device "$ip")
+        if [ -n "$rate_kbps" ] && [ "$rate_kbps" -ge "$quota_rate" ] 2>/dev/null; then
+            expires=$(( $(scgkeg_now) + seconds ))
+            store device "$ip" "$expires" "$action" "$previous" "$rate_kbps" || return 1
+            scgkeg_log "timed device limit: ip=$ip rate=$rate for ${seconds}s action=$action previous=$previous (quota action at ${quota_rate}kbit/s stays in force)"
+            printf 'Timed limit %s on %s for %ss (then: %s; quota action at %skbit/s stays in force until the quota lifts)\n' "$rate" "$ip" "$seconds" "$action" "$quota_rate"
+            return 0
+        fi
+        qos apply-device "$ip" "$rate" || return 1
+        expires=$(( $(scgkeg_now) + seconds ))
+        store device "$ip" "$expires" "$action" "$previous" "${rate_kbps:-}" || return 1
+        scgkeg_log "timed device limit: ip=$ip rate=$rate for ${seconds}s action=$action previous=$previous (quota action at ${quota_rate}kbit/s in force; timer is more restrictive)"
+        printf 'Timed limit %s on %s for %ss (then: %s)\n' "$rate" "$ip" "$seconds" "$action"
+        return 0
+    fi
     previous=$(existing_previous device "$ip" 2>/dev/null || true)
     [ -n "$previous" ] || previous=$(current_device "$ip")
     qos apply-device "$ip" "$rate" || return 1
     expires=$(( $(scgkeg_now) + seconds ))
-    store device "$ip" "$expires" "$action" "$previous" || return 1
+    store device "$ip" "$expires" "$action" "$previous" "${rate_kbps:-}" || return 1
     scgkeg_log "timed device limit: ip=$ip rate=$rate for ${seconds}s action=$action previous=$previous"
     printf 'Timed limit %s on %s for %ss (then: %s)\n' "$rate" "$ip" "$seconds" "$action"
 }
@@ -190,6 +253,20 @@ expire_one() {
         qos clear-global >/dev/null 2>&1 || expire_log "ERROR: timer expired and the timed global limit could not be removed"
         return 1
     fi
+    # A quota action in force owns the rate, whatever the timer action:
+    # restoring the timer previous would silently lift the quota, and
+    # removing the class would drop the quota's class with it. The quota
+    # tick re-asserts the rate within one cycle if this apply fails, so a
+    # failure here is a warning, not a removal.
+    quota_rate=$(quota_action_rate_for_ip "$key" 2>/dev/null || true)
+    if [ -n "$quota_rate" ]; then
+        if qos apply-device "$key" "$quota_rate" >/dev/null 2>&1; then
+            expire_log "timer expired: device $key keeps the quota action rate ${quota_rate}kbit/s"
+        else
+            expire_log "WARNING: timer expired for $key but the quota action rate ${quota_rate}kbit/s could not be re-applied; the quota tick repairs it within one cycle"
+        fi
+        return 0
+    fi
     if [ "$action" = "restore" ] && [ "$previous" != "none" ]; then
         if qos apply-device "$key" "$previous" >/dev/null 2>&1; then
             expire_log "timer expired: device $key restored to ${previous}kbit/s"; return 0
@@ -209,7 +286,7 @@ tick() {
     scgkeg_valid_uint "$now" || return 1
     due=$("$SCGKEG_AWK" -F'|' -v now="$now" '$3 + 0 <= now + 0' "$TIMERS" 2>/dev/null)
     [ -n "$due" ] || return 0
-    printf '%s\n' "$due" | while IFS='|' read -r scope key expires action previous; do
+    printf '%s\n' "$due" | while IFS='|' read -r scope key expires action previous _timer_rate; do
         [ -n "$scope" ] || continue
         expire_one "$scope" "$key" "$action" "$previous" || true
         # Drop the record only after the expiry has been handled, by key, so a

@@ -47,7 +47,7 @@ check_root() {
 
 check_files() {
     missing=""
-    for script in common.sh hotspot.sh qos_engine.sh device_manager.sh timers.sh proof.sh offload.sh analytics.sh database.sh doctor.sh; do
+    for script in common.sh hotspot.sh qos_engine.sh device_manager.sh timers.sh proof.sh offload.sh analytics.sh database.sh doctor.sh quotas.sh; do
         [ -f "$ROOTDIR/scripts/$script" ] || missing="$missing $script"
     done
     if [ -z "$missing" ]; then ok scripts "all worker scripts present in $ROOTDIR/scripts"; else bad scripts "missing:$missing"; fi
@@ -293,6 +293,74 @@ check_ipv6() {
     fi
 }
 
+check_quotas() {
+    conf="$SCGKEG_DATA_DIR/quotas.conf"
+    state="$SCGKEG_DATA_DIR/quotas.state"
+    [ -f "$conf" ] || { ok quotas "no quotas configured"; return; }
+    today=$("$SCGKEG_DATE" '+%Y-%m-%d' 2>/dev/null || true)
+    # shellcheck disable=SC2034 # fields are positional; down/cycle are validated by shape
+    while IFS='|' read -r mac period down up action throttle cycle; do
+        [ -n "$mac" ] || continue
+        if ! scgkeg_valid_mac "$mac"; then
+            warn quota-config "malformed quota row for ${mac:-<empty>}"
+            continue
+        fi
+        case "$period" in daily|weekly|monthly) : ;; *) warn quota-config "quota for $mac has unknown period ${period:-<empty>}"; continue ;; esac
+        if [ -n "$up" ] && [ "$up" != "0" ]; then
+            ok quota-upload "upload allowance for $mac counts policed traffic only (lower bound, no action until the upload offload fix)"
+        fi
+        # The device's current address, if it is connected.
+        ip=""
+        if [ -f "$SCGKEG_DATA_DIR/clients.snapshot" ]; then
+            ip=$("$SCGKEG_AWK" -F'|' -v m="$mac" 'tolower($2) == m && ($5 == "" || $5 == "ipv4") && $3 == "REACHABLE" { print $1; exit }' "$SCGKEG_DATA_DIR/clients.snapshot" 2>/dev/null)
+        fi
+        [ -n "$ip" ] || continue
+        # Configured but no counters: no class, no upload filter, and no
+        # usage row for today. A device that is away has none of these
+        # either, so this only fires for a connected device.
+        has_class=0; has_filter=0; has_row=0
+        if [ -f "$SCGKEG_DATA_DIR/qos.devices" ]; then
+            "$SCGKEG_AWK" -F'|' -v ip="$ip" '$1 == ip { f = 1 } END { exit !f }' "$SCGKEG_DATA_DIR/qos.devices" 2>/dev/null && has_class=1
+        fi
+        if [ -f "$SCGKEG_DATA_DIR/qos.devices.up" ]; then
+            "$SCGKEG_AWK" -F'|' -v ip="$ip" '$1 == ip { f = 1 } END { exit !f }' "$SCGKEG_DATA_DIR/qos.devices.up" 2>/dev/null && has_filter=1
+        fi
+        if [ -f "$SCGKEG_DATA_DIR/analytics.devices" ] && [ -n "$today" ]; then
+            "$SCGKEG_AWK" -F'|' -v d="$today" -v m="$mac" '$1 == d && $2 == m { f = 1 } END { exit !f }' "$SCGKEG_DATA_DIR/analytics.devices" 2>/dev/null && has_row=1
+        fi
+        if [ "$has_class" = "0" ] && [ "$has_filter" = "0" ] && [ "$has_row" = "0" ]; then
+            warn quota-no-counters "quota for $mac ($ip) is configured but the device has no counting class/filter and no usage recorded — the quota cannot count"
+            continue
+        fi
+        # An active action whose live class does not carry the action rate.
+        # A running timer that is more restrictive owns the rate this
+        # cycle, so it is not a mismatch.
+        if [ -f "$state" ]; then
+            active=$("$SCGKEG_AWK" -F'|' -v m="$mac" '$1 == m { print $2; exit }' "$state" 2>/dev/null)
+            if [ "$active" = "1" ]; then
+                action_rate=""
+                case "$action" in throttle) action_rate=$throttle ;; soft-block) action_rate=1 ;; esac
+                live=""; classid=""; iface=""
+                if [ -f "$SCGKEG_DATA_DIR/qos.devices" ]; then
+                    rec=$("$SCGKEG_AWK" -F'|' -v ip="$ip" '$1 == ip { print $3 "|" $4; exit }' "$SCGKEG_DATA_DIR/qos.devices" 2>/dev/null)
+                    classid=${rec%%|*}; iface=${rec##*|}
+                fi
+                if [ -n "$classid" ] && [ -n "$iface" ]; then
+                    live=$("$SCGKEG_TC" class show dev "$iface" 2>/dev/null | "$SCGKEG_AWK" -v c="$classid" '$3 == c { for (i = 1; i <= NF; i++) if ($i == "rate") { sub(/Kbit$/, "", $(i + 1)); print $(i + 1); exit } }')
+                fi
+                timer_running=0
+                if [ -f "$SCGKEG_DATA_DIR/timers.conf" ]; then
+                    now=$(scgkeg_now)
+                    "$SCGKEG_AWK" -F'|' -v k="$ip" -v now="$now" '$1 == "device" && $2 == k && $3 + 0 > now + 0 { f = 1 } END { exit !f }' "$SCGKEG_DATA_DIR/timers.conf" 2>/dev/null && timer_running=1
+                fi
+                if [ "$timer_running" = "0" ] && [ -n "$action_rate" ] && [ "$live" != "$action_rate" ]; then
+                    warn quota-action-not-live "quota action for $mac ($ip) is recorded active at ${action_rate}kbit/s but the live class carries ${live:-none} — the next quota tick re-asserts it"
+                fi
+            fi
+        fi
+    done < "$conf"
+}
+
 check_offload() {
     if [ -f "$ROOTDIR/scripts/offload.sh" ]; then
         if scgkeg_run "$ROOTDIR/scripts/offload.sh" restart-needed >/dev/null 2>&1; then
@@ -320,6 +388,7 @@ check_ingress
 check_filter_duplicates
 check_qdisc
 check_policy
+check_quotas
 check_offload
 check_ipv6
 check_state
