@@ -1,0 +1,15 @@
+ro.product.manufacturer=Xiaomi
+ro.product.model=POCO X6 Pro
+ro.product.device=duchamp
+ro.product.brand=POCO
+ro.build.version.release=14
+ro.build.version.sdk=34
+ro.build.display.id=OS1.0.5.0.UNLMIXM
+ro.build.type=user
+ro.boot.verifiedbootstate=green
+ro.hardware=mt6893
+ro.soc.model=mt6893
+ro.board.platform=mt6893
+ro.vendor.build.version.sdk=33
+ro.build.version.incremental=OS1.0.5.0.UNLMIXM
+ro.build.flavor=duchamp-user
