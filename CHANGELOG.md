@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Weekly per-device history (`analytics.sh history devices-weekly [mac]`, V2-C).**
+  Aggregates the retained per-device daily rows (`data/analytics.devices`,
+  `day|mac|down|up|drops`, written by the V2-A accounting in PR #5) into one
+  row per Monday-start week and MAC:
+  `week_start|mac|down_bytes|up_bytes|up_drops|days`, where `week_start` is
+  the Monday of the week and `days` is the number of daily rows folded in,
+  so a partial week (a device seen on 2 of 7 days, or a week at the retention
+  edge) is visible as such instead of looking like a full week. An optional
+  MAC argument restricts the view to one device (case-insensitive). It is a
+  window over the retained rows, not a separate store: only rows inside the
+  same 30-day retention window `prune` applies are counted, so the weekly
+  view never needs more history than the 30 days V2-A retains (verified
+  against PR #14: V2-B reads the same folded rows but does not change the
+  retention, so the 30-day window stands). Weeks are computed by pure awk
+  date arithmetic (days-from-civil / civil-from-days, the inverse of
+  `scgkeg_epoch_ymd`), since Android's toybox `date` has no portable
+  day-of-week option; rows that fail validation (bad day, non-numeric
+  bytes, an impossible day such as Feb 30) are skipped, never counted.
+  Merges after PR #5 (V2-A). On-device verification is pending (device
+  testing is paused).
+
 ## v1.3.5 — duplicate u32 nodes, timer previous, update.json automation
 
 ### Fixed

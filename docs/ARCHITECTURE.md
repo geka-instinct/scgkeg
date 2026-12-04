@@ -114,6 +114,7 @@ mutation at all. This replaced a 5 s loop that replaced the qdisc on every tick.
 | `data/clients.snapshot` | `ip\|mac\|state\|iface\|family` |
 | `data/analytics.samples` | `ts\|iface\|rx\|tx`, 24 h retention |
 | `data/analytics.daily` | `day\|iface\|rx_bytes\|tx_bytes`, 30 d retention |
+| `data/analytics.devices` | `day\|mac\|down_bytes\|up_bytes\|up_drops`, 30 d retention (V2-A, PR #5; read by the V2-C weekly view) |
 | `run/` | `active_iface`, `service.lock`, `stop`, `analytics.last` |
 | `log/` | `service.log`, `boot.log`, `uninstall.log`, rotated at 512 KiB |
 
@@ -126,6 +127,18 @@ never `eval`ed.
 appends a raw sample, folds the delta into today's row for that interface, and
 prunes at most once an hour. Interface totals are never presented as per-device
 usage.
+
+`analytics.sh history devices-weekly [mac]` (V2-C) aggregates the retained
+per-device daily rows (`data/analytics.devices`, written by the V2-A
+accounting) into one row per Monday-start week and MAC:
+`week_start|mac|down_bytes|up_bytes|up_drops|days`, where `week_start` is the
+Monday of the week and `days` is the number of daily rows folded in, so a
+partial week is visible as such. It is a window over the retained rows, not
+a separate store: only rows inside the same 30-day retention window `prune`
+applies are counted, and a device that changes MAC appears as a new device.
+Weeks are computed by pure awk date arithmetic (the inverse of
+`scgkeg_epoch_ymd`), since Android's toybox `date` has no portable
+day-of-week option.
 
 ## WebUI contract
 
