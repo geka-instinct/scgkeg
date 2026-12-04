@@ -1,5 +1,49 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Upload capability probe (U1 — Phase 1, Universal Discovery Engine).**
+  `scripts/datapath_probe.sh` measures whether the installed upload
+  police actually sees the client upload, by comparing counters over a
+  30 s window (police Sent bytes vs hotspot interface TX bytes, with
+  upstream egress Sent and police drops as supporting numbers), and
+  records the verdict in `data/offload.probe`: `enforced` (police sees
+  ≥80% of the upload), `bypassed` (<50%), `partial` (50–80%, with the
+  fraction — never claimed as enforcement), or `inconclusive` (idle
+  traffic or a counter reset mid-window — the window is discarded, never
+  a verdict from an empty window). `doctor.sh probe-upload [PREF]
+  [WINDOW]` runs it on demand; the supervisor runs it once automatically
+  after an upload limit is applied and a client is connected
+  (backgrounded, so it never blocks an apply); the last result is shown
+  by `doctor.sh` and included in the diagnostic bundle. The probe is
+  read-only and installs nothing; the police pref is an input (command
+  line, `data/offload.pref`, or the installed default), not an
+  assumption. On-device verification is still pending: the verdicts have
+  only been exercised against mocked counters (`tests/test_probe.sh`),
+  not against live client traffic on a phone.
+
+- **Bypassed upload limits are now displayed as bypassed (U2 — Phase 1,
+  Universal Discovery Engine).** Wherever the upload limit is shown —
+  `qos_engine.sh status` (`Upload limit:`), the doctor's `upload-probe`
+  check, and the WebUI (which reads that same status line) — the
+  rendering is driven by the probe verdict in `data/offload.probe`
+  (`scripts/common.sh`: `scgkeg_upload_limit_line`,
+  `scgkeg_probe_signature`): `bypassed` / `partial` render as
+  `configured X — NOT enforced (bypassed|partial)` with the measured
+  numbers (police Sent bytes vs interface TX bytes, the fraction, the
+  pref), and the police is labelled as staying installed only to cap
+  the non-offloaded residue; `enforced` shows the limit as enforced
+  with the fraction; `inconclusive` / no probe yet / a probe result for
+  a different policy (stale signature) render as `unverified — run a
+  speed test, then re-probe`. A probe result left behind after the
+  limit was cleared is labelled historical by the doctor, never
+  presented as current. Display only: the enforcement path is
+  untouched, and the verdicts are covered by fixture-driven tests
+  (`tests/test_honesty.sh`: all four verdicts + no-probe + stale +
+  per-device-only). On-device verification is still pending.
+
 ## v1.3.5 — duplicate u32 nodes, timer previous, update.json automation
 
 ### Fixed

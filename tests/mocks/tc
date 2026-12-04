@@ -66,6 +66,11 @@ case "$obj:$action" in
         # Some iproute2 builds print these between records on a 4.14 kernel.
         [ -f "$state/noise" ] && printf '!!!Deficit -4, rta_len=48\n'
         [ -f "$state/ingress.$dev" ] && cat "$state/ingress.$dev"
+        if [ "$stats" = "1" ] && [ -f "$state/qdiscstats.$dev" ]; then
+            qb=$(cat "$state/qdiscstats.$dev" 2>/dev/null)
+            case "$qb" in ''|*[!0-9]*) qb=0 ;; esac
+            printf ' Sent %s bytes 0 pkt (dropped 0, overlimits 0 requeues 0)\n' "$qb"
+        fi
         exit 0
         ;;
     qdisc:replace|qdisc:add)
@@ -190,7 +195,25 @@ case "$obj:$action" in
         ;;
     filter:show)
         if ingress_parent "$parent" || [ "$ingress" = "1" ]; then
-            [ -f "$state/ingressfilters.$dev" ] && cat "$state/ingressfilters.$dev"
+            if [ -f "$state/ingressfilters.$dev" ]; then
+                if [ "$stats" = "1" ]; then
+                    # Like real tc, every filter line carries a Sent line
+                    # under -s. Counters come from
+                    # $TC_STATE/ingressfilterstats.$dev ("pref bytes
+                    # dropped" per line); a filter with no row counts 0.
+                    while IFS= read -r fline; do
+                        printf '%s\n' "$fline"
+                        fpref=$(printf '%s' "$fline" | awk '{ for (i = 1; i <= NF; i++) if ($i == "pref") { print $(i + 1); exit } }')
+                        srow=$(awk -v p="$fpref" '$1 == p { print $2, $3; exit }' "$state/ingressfilterstats.$dev" 2>/dev/null)
+                        sbytes=${srow%% *}; sdrop=${srow#* }
+                        case "$sbytes" in ''|*[!0-9]*) sbytes=0 ;; esac
+                        case "$sdrop" in ''|*[!0-9]*) sdrop=0 ;; esac
+                        printf ' Sent %s bytes %s pkt (dropped %s, overlimits 0 requeues 0)\n' "$sbytes" $((sbytes / 1500)) "$sdrop"
+                    done < "$state/ingressfilters.$dev"
+                else
+                    cat "$state/ingressfilters.$dev"
+                fi
+            fi
             exit 0
         fi
         [ -f "$state/filters.$dev" ] && cat "$state/filters.$dev"
