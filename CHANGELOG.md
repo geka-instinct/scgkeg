@@ -1,5 +1,57 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Per-device byte accounting (V2-A, first v2.0.0 chunk).** The supervisor
+  sample now also reads the kernel counters the module owns and folds them
+  into `data/analytics.devices` (`day|mac|down_bytes|up_bytes|up_drops`,
+  30-day retention, same atomic-write + backup discipline as the other
+  state files):
+  - `qos_engine.sh device-counters [IFACE]` — one `tc -s class show` for
+    download (HTB class Sent bytes, device minors 100-999) and one
+    `tc -s filter show … ingress` for upload (police Sent bytes, slots
+    10-99), resolved to MACs: class → IP via `qos.devices`, prio → IP via
+    `qos.devices.up` (the filter's own `match ip src` is authoritative
+    when the record disagrees), then IP → MAC via `device.bind` with
+    `clients.snapshot` as fallback. Rows that cannot be resolved to a MAC
+    are skipped and counted on stderr, never attributed to anyone.
+    Read-only, no state lock. With only BusyBox `tc` there are no class
+    counters, so it prints a warning and no rows instead of pretending.
+  - `analytics.sh` folds deltas against `run/analytics.devices.last`
+    (`mac|dl_class|dl_bytes|up_prio|up_bytes|up_drops`). Counters are keyed
+    by MAC, not IP, so a device that moves to a new address (hotspot
+    subnet change) keeps its history. A counter that went backwards — a
+    qdisc rebuild zeroes the counters — or a class/prio that changed
+    re-baselines that direction instead of counting as negative usage or a
+    huge jump. `up_drops` is the packet count the police dropped, reported
+    separately and never added to usage. The catch-all upload slot
+    (pref 999) and netd's BPF slots (pref 2/3) never produce a row.
+  - Engine-side data surface for the future WebUI: `analytics.sh devices`
+    (today's rows), `analytics.sh history devices` (all retained rows),
+    and a separate "Per-device today" section in `status`. Interface
+    totals are still shown separately and never presented as per-device
+    usage.
+  - `analytics.devices` is a registered database file: `database.sh list`
+    reads it, `backup` includes it, `repair` restores it.
+  - Tests: new `tests/test_counters.sh` (6 assertions: both `tc -s`
+    parsers against real-shaped listings, hex and dotted matches, BPF and
+    catch-all exclusion, missing Sent lines) and a per-device section in
+    `tests/test_analytics.sh` (28 assertions: baseline, delta folding,
+    counter reset, address change, class-id reuse, unresolvable class,
+    pruning, `devices`/`history devices`/`status`, interface row
+    unaffected) plus backup/repair coverage in `tests/test_database.sh`
+    (4 assertions). Full suite 520 passed / 0 failed. The mock `tc` now
+    models `-s` ingress filter output (multi-line blocks with hex matches
+    and Sent lines from `ingressstats.$dev`).
+  - Not yet verified on-device: per-device `match ip src /32` upload
+    matching, rate enforcement under real upload load, the police Sent
+    reading (compare a per-device upload delta against a known upload
+    size), timer restore for upload, and a day of sampling (daily row
+    survives). No WebUI change in this chunk; the WebUI reads the new
+    commands later.
+
 ## v1.3.5 — duplicate u32 nodes, timer previous, update.json automation
 
 ### Fixed
