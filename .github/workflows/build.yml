@@ -10,6 +10,8 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - name: Syntax check
@@ -28,32 +30,70 @@ jobs:
       - name: Tests
         run: |
           for t in tests/test_*.sh; do TEST_SH=/bin/sh sh "$t"; done
-      # Run via `sh`, not `./build.sh`: the exec bit on build.sh is not
-      # guaranteed to survive a push (the GitHub connector cannot preserve
-      # file modes), and the workflow must not depend on it.
+          # Run via `sh`, not `./build.sh`: the exec bit on build.sh is not
+          # guaranteed to survive a push (the GitHub connector cannot preserve
+          # file modes), and the workflow must not depend on it.
       - name: Build module zip
         run: sh build.sh
-      # Stamp a versionCode derived from the version plus the CI run number
-      # (e.g. v1.3.5 + run 61 -> 13561), so every CI artifact is newer than
-      # the previous one (KernelSU compares versionCode for updates). The
-      # version string stays as-is (v1.3.5). The code is the version digits
-      # concatenated with the run number, so it grows 1351, 1352, ...
-      # 13510, 13512, ... as builds continue.
+      # Stamp a versionCode derived from the version plus a per-version
+      # counter: code = version_number * 100 + counter, where
+      # version_number is major*100 + minor*10 + patch (v1.3.5 -> 135)
+      # and counter starts at 1 per version and increments by 1 per
+      # successful artifact upload only (v1.3.5 -> 13501, 13502, ...
+      # 13510, 13512, ...; v1.3.6 -> 13601, ... +100; v2.0.0 -> 20001,
+      # ...). The counter lives in .github/artifact-counter
+      # (<version> <count>) and is committed back to main on main-branch
+      # runs only, so PR runs and failed runs never advance it. The
+      # version string stays as-is (v1.3.5).
       - name: Stamp artifact versionCode
         run: |
-          VER=$(sed -n 's/^version=v//p' build/scgkeg/module.prop | tr -d '.')
-          CODE="${VER}${{ github.run_number }}"
+          VER=$(sed -n 's/^version=v//p' build/scgkeg/module.prop)
+          MAJOR=$(echo "$VER" | cut -d. -f1)
+          MINOR=$(echo "$VER" | cut -d. -f2)
+          PATCH=$(echo "$VER" | cut -d. -f3)
+          VERNUM=$((MAJOR * 100 + MINOR * 10 + PATCH))
+          if [ "${{ github.ref }}" = "refs/heads/main" ]; then
+            COUNTER_FILE=.github/artifact-counter
+            COUNT=0
+            if [ -f "$COUNTER_FILE" ]; then
+              read -r FILE_VER FILE_COUNT < "$COUNTER_FILE" || true
+              if [ "$FILE_VER" = "$VER" ]; then COUNT=$FILE_COUNT; fi
+            fi
+            COUNT=$((COUNT + 1))
+            CODE=$((VERNUM * 100 + COUNT))
+            echo "$VER $COUNT" > "$COUNTER_FILE"
+          else
+            # PR runs: unique code from the run number; never advances the
+            # persistent counter.
+            CODE="${VERNUM}${{ github.run_number }}"
+          fi
           sed -i "s/^versionCode=.*/versionCode=$CODE/" build/scgkeg/module.prop
           grep '^versionCode=' build/scgkeg/module.prop
-      # Upload the staged module directory (not the dist zip) so the
-      # downloaded artifact has module.prop at its root and is directly
-      # flashable. The old dist/*.zip artifact wrapped the module zip
-      # inside another zip, so KernelSU found no module.prop and showed
-      # ID/Module/Version/Author as "unknown".
+          # Upload the staged module directory (not the dist zip) so the
+          # downloaded artifact has module.prop at its root and is directly
+          # flashable. The old dist/*.zip artifact wrapped the module zip
+          # inside another zip, so KernelSU found no module.prop and showed
+          # ID/Module/Version/Author as "unknown".
       - uses: actions/upload-artifact@v4
         with:
           name: scgkeg-module
           path: build/scgkeg/
+      # Commit the bumped counter back to main so the next artifact gets the
+      # next code. Main-branch runs only. [skip ci] avoids a loop (and
+      # pushes made with GITHUB_TOKEN do not trigger workflows anyway).
+      # If main moved, the push is refused and the step only reports it.
+      - name: Save artifact counter
+        if: github.ref == 'refs/heads/main'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add .github/artifact-counter
+          if git diff --cached --quiet; then
+            echo "Artifact counter unchanged."
+          else
+            git commit -m "build: bump artifact counter [skip ci]"
+            git push origin HEAD:main || echo "Artifact counter push skipped: main moved"
+          fi
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -68,21 +108,21 @@ jobs:
           # the tag and pushes it to main, which a shallow checkout cannot
           # do reliably.
           fetch-depth: 0
-      # The build also writes update.json for this tag's download URL, so
-      # the updater can offer the release as soon as it exists.
+        # The build also writes update.json for this tag's download URL, so
+        # the updater can offer the release as soon as it exists.
       - run: sh build.sh --zip-url "https://github.com/geka-instinct/scgkeg/releases/download/${{ github.ref_name }}/scgkeg-${{ github.ref_name }}.zip"
       - uses: softprops/action-gh-release@v2
         with:
           files: dist/*.zip
           generate_release_notes: true
-      # Commit the regenerated update.json back to main so it can never go
-      # stale again (it used to be regenerated by hand and was left at
-      # v1.3.2 while the releases moved on). The commit is a no-op when
-      # update.json is unchanged. No loop: this push to main runs the push
-      # workflow's test job only — the release job requires a tag ref —
-      # and pushes made with GITHUB_TOKEN do not trigger workflows anyway.
-      # If main moved since the tag was cut, the push is refused and the
-      # step only reports it: the release itself is already published.
+        # Commit the regenerated update.json back to main so it can never go
+        # stale again (it used to be regenerated by hand and was left at
+        # v1.3.2 while the releases moved on). The commit is a no-op when
+        # update.json is unchanged. No loop: this push to main runs the push
+        # workflow's test job only — the release job requires a tag ref —
+        # and pushes made with GITHUB_TOKEN do not trigger workflows anyway.
+        # If main moved since the tag was cut, the push is refused and the
+        # step only reports it: the release itself is already published.
       - name: Refresh update.json on main
         run: |
           git config user.name "github-actions[bot]"
