@@ -12,6 +12,20 @@ inside KernelSU Manager.
 
 ## Status
 
+v1.3.5 is a correctness release over the v1.3.4 on-device findings: a
+`filter replace` without a handle creates a new u32 node instead of
+replacing the old one, so repeated applies stacked duplicate police
+filters (three nodes at pref 999: 256, 256, 1024 kbit/s) and the kernel
+enforced the oldest — 256 — while the status reported 1024. Applies now
+delete the module's filter at the target pref before adding one, and
+verify exactly one node carries the requested rate; the doctor and the
+status report duplicate nodes with the effective rate when they are
+found. Timed limits no longer inherit the previous limit from an
+expired-but-unconsumed timer record, and timer expiry is logged to the
+diagnostic log as well as the service log. `update.json` again describes
+the latest release, and the release workflow regenerates it on every tag
+push so it cannot go stale.
+
 v1.3.4 fixes upload limiting on Android's shared clsact hook: ingress
 filters now use the bare `ingress` selector there (`parent ffff:` was
 rejected by the kernel, so no upload limit ever installed), while a plain

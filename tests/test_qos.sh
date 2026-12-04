@@ -173,9 +173,10 @@ assert_contains "$(cat "$TC_STATE/ingress.wlan1")" "clsact" "clsact qdisc still 
 [ -f "$STATE/data/global.up.conf" ] && fail "upload policy survived clear-global-up on clsact" || pass "upload policy removed on shared clsact"
 
 # --- a foreign filter at prio 999 is not replaced -------------------------
-# `filter replace` at prio 999 would silently destroy whatever filter
-# already sits there. apply-global-up refuses when the slot is taken and
-# the module holds no owner record for this interface saying it is its own.
+# The install deletes the module's node at prio 999 before adding one, so
+# without this guard it would silently destroy whatever filter already
+# sits there. apply-global-up refuses when the slot is taken and the
+# module holds no owner record for this interface saying it is its own.
 printf 'qdisc clsact ffff: parent ffff:fff1\n' > "$TC_STATE/ingress.wlan1"
 rm -f "$STATE/data/qos.owner.up" "$STATE/data/global.up.conf" "$TC_STATE/calls"
 printf 'filter parent ffff: protocol ip pref 999 u32 match u32 0x0 0x0 police rate 100Kbit burst 3000b drop flowid :1\n' > "$TC_STATE/ingressfilters.wlan1"
@@ -232,6 +233,80 @@ grep -q 'qdisc del dev wlan1 ingress' "$TC_STATE/calls" \
 [ -f "$STATE/data/qos.owner.up" ] && fail "upload ownership survived cleanup on shared clsact" || pass "upload ownership removed by cleanup on shared clsact"
 [ -f "$STATE/data/qos.devices.up" ] && fail "device upload records survived cleanup on shared clsact" || pass "device upload records removed by cleanup on shared clsact"
 
+# --- a re-apply leaves exactly one node at the pref -----------------------
+# `filter replace` without a handle creates a NEW u32 node per apply
+# instead of replacing the old one (diag 20261204-094003: three pref-999
+# police nodes, 256/256/1024, kernel enforcing the oldest while the
+# status reported 1024). Applies delete the module's node at the pref
+# before adding, and verify exactly one node carries the new rate. The
+# mock models the kernel here (replace appends a node), so these
+# assertions FAIL on the old engine.
+printf 'qdisc clsact ffff: parent ffff:fff1\n' > "$TC_STATE/ingress.wlan1"
+rm -f "$TC_STATE/ingressfilters.wlan1" "$TC_STATE/calls" "$STATE/data/qos.owner.up" "$STATE/data/global.up.conf" "$STATE/data/qos.devices.up"
+run_script qos_engine.sh apply-global-up 256 wlan1 >/dev/null 2>&1 && pass "first upload apply works" || fail "first upload apply failed"
+run_script qos_engine.sh apply-global-up 256 wlan1 >/dev/null 2>&1 && pass "second upload apply works" || fail "second upload apply failed"
+run_script qos_engine.sh apply-global-up 1024 wlan1 >/dev/null 2>&1 && pass "third upload apply works" || fail "third upload apply failed"
+up_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && up_count=$(grep -c "pref 999" "$TC_STATE/ingressfilters.wlan1" || true)
+assert_eq "$up_count" "1" "three upload applies leave exactly one pref-999 node"
+assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "1024Kbit" "the one remaining node carries the newest rate"
+assert_not_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "256Kbit" "no stale node survives a re-apply"
+# The same stacking happened on the download side (four identical nodes
+# at pref 101 on-device): re-applying a device limit must leave one
+# filter at its pref.
+run_script qos_engine.sh apply-global 512 wlan1 >/dev/null 2>&1
+run_script qos_engine.sh apply-device 192.168.43.5 256 wlan1 >/dev/null 2>&1 && pass "first device apply works" || fail "first device apply failed"
+run_script qos_engine.sh apply-device 192.168.43.5 128 wlan1 >/dev/null 2>&1 && pass "device limit changed" || fail "changing a device limit failed"
+dev_count=0; [ -f "$TC_STATE/filters.wlan1" ] && dev_count=$(grep -c "pref 100 " "$TC_STATE/filters.wlan1" || true)
+assert_eq "$dev_count" "1" "re-applying a device limit leaves exactly one filter at its pref"
+assert_contains "$(cat "$TC_STATE/classes.wlan1")" "128Kbit" "the device class carries the newest rate"
+# A device upload re-apply stacks the same way.
+run_script qos_engine.sh apply-device-up 192.168.43.5 256 wlan1 >/dev/null 2>&1
+run_script qos_engine.sh apply-device-up 192.168.43.5 512 wlan1 >/dev/null 2>&1
+dev_up_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && dev_up_count=$(grep -c "pref 10 " "$TC_STATE/ingressfilters.wlan1" || true)
+assert_eq "$dev_up_count" "1" "re-applying a device upload limit leaves exactly one node at its prio"
+assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "512Kbit" "the device upload node carries the newest rate"
+
+# --- doctor and status report duplicate nodes ----------------------------
+# Plant the pre-fix kernel state by hand (the fixed engine never creates
+# it): two pref-999 nodes, the oldest enforcing 256 while the record says
+# 1024. The doctor used to report 0 warnings on exactly this state.
+printf 'qdisc clsact ffff: parent ffff:fff1\n' > "$TC_STATE/ingress.wlan1"
+printf 'filter parent ffff: protocol ip pref 999 u32 match u32 0x0 0x0 police rate 256Kbit burst 3000b drop flowid :1\nfilter parent ffff: protocol ip pref 999 u32 match u32 0x0 0x0 police rate 1024Kbit burst 3000b drop flowid :1\n' > "$TC_STATE/ingressfilters.wlan1"
+printf 'LIMIT_KPS=1024\nLIMIT_KBIT=1024kbit\nIFACE=wlan1\nMODE=ingress-police\nTS=1\n' > "$STATE/data/global.up.conf"
+printf 'iface=wlan1\nroot=ffff:\nkind=ingress\n' > "$STATE/data/qos.owner.up"
+doc=$(run_script doctor.sh 2>&1 || true)
+assert_contains "$doc" "pref 999 holds 2 police nodes" "doctor warns about duplicate upload nodes"
+assert_contains "$doc" "effective 256 kbit/s (recorded 1024 kbit/s)" "doctor names the effective (oldest) rate"
+st=$(run_script qos_engine.sh status 2>&1)
+assert_contains "$st" "2 police nodes at pref 999" "status warns about duplicate upload nodes"
+assert_contains "$st" "effective 256 kbit/s (recorded 1024 kbit/s)" "status names the effective rate"
+# And the egress side: two identical device filters at pref 100.
+printf '192.168.43.5|256|1:100|wlan1|1\n' > "$STATE/data/qos.devices"
+printf 'filter parent 1: protocol ip pref 100 u32 match c0a82b05/ffffffff flowid 1:100\nfilter parent 1: protocol ip pref 100 u32 match c0a82b05/ffffffff flowid 1:100\n' > "$TC_STATE/filters.wlan1"
+printf 'qdisc htb 1: root refcnt 2 default 10 r2q 10\n' > "$TC_STATE/qdisc.wlan1"
+printf 'iface=wlan1\nroot=1:\nkind=htb\n' > "$STATE/data/qos.owner"
+doc=$(run_script doctor.sh 2>&1 || true)
+assert_contains "$doc" "pref 100 holds 2 filter nodes for 192.168.43.5" "doctor warns about duplicate device filters"
+st=$(run_script qos_engine.sh status 2>&1)
+assert_contains "$st" "2 filter nodes at pref 100 for 192.168.43.5" "status warns about duplicate device filters"
+rm -f "$TC_STATE/ingressfilters.wlan1" "$TC_STATE/filters.wlan1" "$STATE/data/global.up.conf" "$STATE/data/qos.owner.up" "$STATE/data/qos.devices"
+
+# --- a foreign filter in 10-99 does not block cleanup ---------------------
+# The old verification failed whenever ANY filter sat at a prio in
+# 10-99/999, so a foreign filter left the module's state undeletable.
+# Cleanup now verifies only the module's RECORDED prios are gone.
+printf 'qdisc clsact ffff: parent ffff:fff1\n' > "$TC_STATE/ingress.wlan1"
+rm -f "$TC_STATE/ingressfilters.wlan1" "$TC_STATE/calls"
+run_script qos_engine.sh apply-global-up 256 wlan1 >/dev/null 2>&1
+run_script qos_engine.sh apply-device-up 192.168.43.5 128 wlan1 >/dev/null 2>&1
+printf 'filter parent ffff: protocol ip pref 50 u32 match u32 0x0 0x0 police rate 100Kbit burst 3000b drop flowid :1\n' >> "$TC_STATE/ingressfilters.wlan1"
+run_script qos_engine.sh clear-global-up >/dev/null 2>&1 && pass "clear succeeds with a foreign filter at prio 50" || fail "clear failed on a foreign filter at prio 50"
+assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "pref 50" "foreign filter at prio 50 left untouched"
+assert_not_contains "$(cat "$TC_STATE/ingressfilters.wlan1" 2>/dev/null)" "pref 999" "module catch-all filter removed"
+assert_not_contains "$(cat "$TC_STATE/ingressfilters.wlan1" 2>/dev/null)" "pref 10 " "module device filter removed"
+[ -f "$STATE/data/qos.owner.up" ] && fail "upload ownership survived a clear blocked by nothing" || pass "upload ownership removed"
+rm -f "$TC_STATE/ingressfilters.wlan1"
+
 # --- the clsact hook takes the bare `ingress` selector --------------------
 # On-device, `parent ffff:` is rejected with EINVAL on Android's shared
 # clsact (Redmi Note 12 Pro 4G, kernel 4.14.357, tc iproute2-ss171113),
@@ -241,11 +316,11 @@ grep -q 'qdisc del dev wlan1 ingress' "$TC_STATE/calls" \
 printf 'qdisc clsact ffff: parent ffff:fff1\n' > "$TC_STATE/ingress.wlan1"
 rm -f "$TC_STATE/ingressfilters.wlan1" "$TC_STATE/calls" "$STATE/data/qos.owner.up" "$STATE/data/global.up.conf" "$STATE/data/qos.devices.up"
 run_script qos_engine.sh apply-global-up 512 wlan1 >/dev/null 2>&1 && pass "global upload applies on clsact" || fail "global upload failed on clsact"
-grep -q 'filter replace dev wlan1 ingress protocol ip prio 999' "$TC_STATE/calls" && pass "global upload install uses the ingress selector on clsact" || fail "global upload install did not use the ingress selector on clsact"
-grep -q 'filter replace dev wlan1 parent ffff:' "$TC_STATE/calls" && fail "global upload install used parent ffff: on clsact" || pass "global upload install never uses parent ffff: on clsact"
+grep -q 'filter add dev wlan1 ingress protocol ip prio 999' "$TC_STATE/calls" && pass "global upload install uses the ingress selector on clsact" || fail "global upload install did not use the ingress selector on clsact"
+grep -q 'filter add dev wlan1 parent ffff:' "$TC_STATE/calls" && fail "global upload install used parent ffff: on clsact" || pass "global upload install never uses parent ffff: on clsact"
 run_script qos_engine.sh apply-device-up 192.168.43.5 128 wlan1 >/dev/null 2>&1 && pass "device upload applies on clsact" || fail "device upload failed on clsact"
-grep -q 'filter replace dev wlan1 ingress protocol ip prio 10' "$TC_STATE/calls" && pass "device upload install uses the ingress selector on clsact" || fail "device upload install did not use the ingress selector on clsact"
-grep -q 'filter replace dev wlan1 parent ffff:' "$TC_STATE/calls" && fail "device upload install used parent ffff: on clsact" || pass "device upload install never uses parent ffff: on clsact"
+grep -q 'filter add dev wlan1 ingress protocol ip prio 10' "$TC_STATE/calls" && pass "device upload install uses the ingress selector on clsact" || fail "device upload install did not use the ingress selector on clsact"
+grep -q 'filter add dev wlan1 parent ffff:' "$TC_STATE/calls" && fail "device upload install used parent ffff: on clsact" || pass "device upload install never uses parent ffff: on clsact"
 # Verification reads back through the same selector.
 grep -q 'filter show dev wlan1 ingress' "$TC_STATE/calls" && pass "upload verification reads through the ingress selector" || fail "upload verification did not use the ingress selector"
 
@@ -253,8 +328,8 @@ grep -q 'filter show dev wlan1 ingress' "$TC_STATE/calls" && pass "upload verifi
 printf 'qdisc ingress ffff: parent ffff:fff1\n' > "$TC_STATE/ingress.wlan1"
 rm -f "$TC_STATE/ingressfilters.wlan1" "$TC_STATE/calls" "$STATE/data/qos.owner.up" "$STATE/data/global.up.conf" "$STATE/data/qos.devices.up"
 run_script qos_engine.sh apply-global-up 512 wlan1 >/dev/null 2>&1 && pass "global upload applies on a plain ingress qdisc" || fail "global upload failed on a plain ingress qdisc"
-grep -q 'filter replace dev wlan1 parent ffff: protocol ip prio 999' "$TC_STATE/calls" && pass "plain ingress qdisc keeps parent ffff:" || fail "plain ingress qdisc did not keep parent ffff:"
-grep -q 'filter replace dev wlan1 ingress protocol ip prio 999' "$TC_STATE/calls" && fail "plain ingress qdisc was addressed with the ingress selector" || pass "plain ingress qdisc never uses the ingress selector"
+grep -q 'filter add dev wlan1 parent ffff: protocol ip prio 999' "$TC_STATE/calls" && pass "plain ingress qdisc keeps parent ffff:" || fail "plain ingress qdisc did not keep parent ffff:"
+grep -q 'filter add dev wlan1 ingress protocol ip prio 999' "$TC_STATE/calls" && fail "plain ingress qdisc was addressed with the ingress selector" || pass "plain ingress qdisc never uses the ingress selector"
 
 # remove-device-up deletes through the same selector on clsact.
 printf 'qdisc clsact ffff: parent ffff:fff1\n' > "$TC_STATE/ingress.wlan1"

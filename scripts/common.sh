@@ -741,6 +741,116 @@ scgkeg_filter_has_ip() {
     return 0
 }
 
+# --- Duplicate u32 node detection -----------------------------------------
+# A `filter replace` without an explicit handle creates a NEW u32 node
+# instead of replacing the one already at that pref: three apply-global-up
+# calls left three pref-999 police nodes on-device (256, 256, 1024 kbit/s)
+# and the kernel enforced the OLDEST while the status reported the newest.
+# These helpers count the nodes at one pref and read the first one's rate
+# (the kernel matches nodes in order, so the first node is the effective
+# limit). They read both tc's layouts: real tc puts the police action on
+# the continuation line after the `filter ... pref N` line, while the test
+# mock prints the whole node on one line.
+
+# The ingress filter listing for IFACE, through the selector that matches
+# its hook (bare `ingress` on a shared clsact, `parent ffff:` on a plain
+# ingress qdisc).
+scgkeg_ingress_listing() {
+    scgkeg_set_ingress_parent "$1" 2>/dev/null
+    # shellcheck disable=SC2086
+    scgkeg_tc filter show dev "$1" $SCGKEG_INGRESS_PARENT 2>/dev/null | scgkeg_strip_noise
+}
+
+# Number of police actions at one pref on the ingress hook of IFACE.
+scgkeg_ingress_police_count() {
+    count_iface="$1"
+    count_prio="$2"
+    scgkeg_valid_iface "$count_iface" || return 1
+    scgkeg_valid_uint "$count_prio" || return 1
+    scgkeg_ingress_listing "$count_iface" 2>/dev/null | "$SCGKEG_AWK" -v want="$count_prio" '
+        /^filter / { cur = ""; for (i = 1; i <= NF; i++) if ($i == "pref" || $i == "prio") cur = $(i + 1) }
+        /police/ && /rate/ && cur == want { n++ }
+        END { print n + 0 }'
+}
+
+# kbit/s of the first (effective) police node at one pref on the ingress
+# hook of IFACE; nothing when the pref holds no police node.
+scgkeg_ingress_first_rate_kbit() {
+    rate_iface="$1"
+    rate_prio="$2"
+    scgkeg_valid_iface "$rate_iface" || return 1
+    scgkeg_valid_uint "$rate_prio" || return 1
+    text=$(scgkeg_ingress_listing "$rate_iface" 2>/dev/null | "$SCGKEG_AWK" -v want="$rate_prio" '
+        /^filter / { cur = ""; for (i = 1; i <= NF; i++) if ($i == "pref" || $i == "prio") cur = $(i + 1) }
+        /police/ && /rate/ && cur == want {
+            for (i = 1; i < NF; i++) if ($i == "rate") { print $(i + 1); exit }
+        }')
+    [ -n "$text" ] || return 1
+    scgkeg_rate_text_kbit "$text"
+}
+
+# Number of filter nodes at one pref on the egress root of IFACE. A node
+# line carries a flowid; the chain header and the hash-table header do not.
+scgkeg_egress_filter_count() {
+    ecount_iface="$1"
+    ecount_prio="$2"
+    scgkeg_valid_iface "$ecount_iface" || return 1
+    scgkeg_valid_uint "$ecount_prio" || return 1
+    scgkeg_tc filter show dev "$ecount_iface" parent "$SCGKEG_ROOT_HANDLE" 2>/dev/null | scgkeg_strip_noise | \
+        "$SCGKEG_AWK" -v want="$ecount_prio" '
+            /flowid/ && $0 ~ "(pref|prio)[[:space:]]+" want "([[:space:]]|$)" { n++ }
+            END { print n + 0 }'
+}
+
+# One line per module-owned pref that holds more than one node on IFACE:
+# "prio|count|effective_kbit|recorded_kbit|ip|classid" (ip and classid are
+# empty for the global catch-all). Duplicate egress nodes all point at the
+# same class, so their effective rate is the recorded one; the count is
+# what matters there. Prints nothing when every owned pref holds at most
+# one node. Callers turn the lines into their own warning format.
+scgkeg_ingress_duplicates() {
+    dup_iface="$1"
+    scgkeg_valid_iface "$dup_iface" || return 1
+    ingress_present "$dup_iface" 2>/dev/null || return 0
+    if [ -f "$SCGKEG_DATA_DIR/global.up.conf" ]; then
+        recorded=$(scgkeg_get_config "$SCGKEG_DATA_DIR/global.up.conf" LIMIT_KPS 2>/dev/null || true)
+        count=$(scgkeg_ingress_police_count "$dup_iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" 2>/dev/null || true)
+        if [ "${count:-0}" -gt 1 ]; then
+            effective=$(scgkeg_ingress_first_rate_kbit "$dup_iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" 2>/dev/null || true)
+            printf '%s|%s|%s|%s||\n' "$SCGKEG_INGRESS_GLOBAL_PRIO" "$count" "${effective:-}" "${recorded:-}"
+        fi
+    fi
+    if [ -f "$SCGKEG_DATA_DIR/qos.devices.up" ]; then
+        while IFS='|' read -r dip dkbps dprio dif _dts; do
+            [ -n "$dip" ] || continue
+            [ "$dif" = "$dup_iface" ] || continue
+            scgkeg_valid_uint "$dprio" || continue
+            count=$(scgkeg_ingress_police_count "$dup_iface" "$dprio" 2>/dev/null || true)
+            if [ "${count:-0}" -gt 1 ]; then
+                effective=$(scgkeg_ingress_first_rate_kbit "$dup_iface" "$dprio" 2>/dev/null || true)
+                printf '%s|%s|%s|%s|%s|\n' "$dprio" "$count" "${effective:-}" "${dkbps:-}" "$dip"
+            fi
+        done < "$SCGKEG_DATA_DIR/qos.devices.up"
+    fi
+    return 0
+}
+
+scgkeg_egress_duplicates() {
+    dup_iface="$1"
+    scgkeg_valid_iface "$dup_iface" || return 1
+    [ -f "$SCGKEG_DATA_DIR/qos.devices" ] || return 0
+    while IFS='|' read -r dip dkbps dclass dif _dts; do
+        [ -n "$dip" ] || continue
+        [ "$dif" = "$dup_iface" ] || continue
+        minor=${dclass#*:}
+        scgkeg_valid_uint "$minor" || continue
+        count=$(scgkeg_egress_filter_count "$dup_iface" "$minor" 2>/dev/null || true)
+        [ "${count:-0}" -gt 1 ] || continue
+        printf '%s|%s|%s|%s|%s|%s\n' "$minor" "$count" "${dkbps:-}" "${dkbps:-}" "$dip" "$dclass"
+    done < "$SCGKEG_DATA_DIR/qos.devices"
+    return 0
+}
+
 # --- Single-writer lock --------------------------------------------------
 # The supervisor, the WebUI bridge and a hand-run command all read-modify-write
 # the same state files. One directory lock with stale-owner recovery stops two

@@ -54,9 +54,32 @@ qos() {
     SCGKEG_TIMER_INTERNAL=1 scgkeg_run "$QOS" "$@"
 }
 
+# Timer expiry runs in the supervisor, whose children log to service.log —
+# a file the diagnostic bundle does not include. Expiry outcomes are also
+# written to the data log (scgkeg.log) so a diagnostic bundle can prove
+# the restore happened. When both logs are the same file, the line is
+# written once.
+expire_log() {
+    scgkeg_log "$*"
+    data_log="${SCGKEG_LOG_DIR:-}/scgkeg.log"
+    [ -n "$data_log" ] && [ "${SCGKEG_LOG_FILE:-}" != "$data_log" ] && \
+        printf '[%s] %s\n' "$("$SCGKEG_DATE" '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" "$*" >> "$data_log" 2>/dev/null || true
+}
+
 existing_previous() {
+    # The previous limit of a timer that is still running: the limit that
+    # was in force when it was set. A record whose time is already past is
+    # stale — the supervisor tick has not consumed it yet, but its timed
+    # limit is over, so the limit in force now is the baseline, not the
+    # stale record's previous. (On-device: timer 1, 512 for 60s
+    # previous=256, expired 09:36:41 without the tick consuming it; a
+    # second timer set at 09:37:13 inherited previous=256 although the
+    # live limit was 512.) Callers fall back to the current live limit
+    # when this returns nothing.
     [ -f "$TIMERS" ] || return 1
-    "$SCGKEG_AWK" -F'|' -v s="$1" -v k="$2" '$1 == s && $2 == k { print $5; found = 1; exit } END { exit !found }' "$TIMERS" 2>/dev/null
+    now=$(scgkeg_now)
+    scgkeg_valid_uint "$now" || return 1
+    "$SCGKEG_AWK" -F'|' -v s="$1" -v k="$2" -v now="$now" '$1 == s && $2 == k && $3 + 0 > now + 0 { print $5; found = 1; exit } END { exit !found }' "$TIMERS" 2>/dev/null
 }
 
 current_global() {
@@ -158,25 +181,25 @@ expire_one() {
     scope="$1"; key="$2"; action="$3"; previous="$4"
     if [ "$scope" = "global" ]; then
         if [ "$previous" != "none" ] && qos apply-global "$previous" >/dev/null 2>&1; then
-            scgkeg_log "timer expired: global limit restored to ${previous}kbit/s"; return 0
+            expire_log "timer expired: global limit restored to ${previous}kbit/s"; return 0
         fi
         if [ "$previous" = "none" ] && qos clear-global >/dev/null 2>&1; then
-            scgkeg_log "timer expired: global limit removed"; return 0
+            expire_log "timer expired: global limit removed"; return 0
         fi
-        scgkeg_warn "timer expired but the previous global limit could not be restored; removing the timed limit"
-        qos clear-global >/dev/null 2>&1 || scgkeg_error "timer expired and the timed global limit could not be removed"
+        expire_log "WARNING: timer expired but the previous global limit could not be restored; removing the timed limit"
+        qos clear-global >/dev/null 2>&1 || expire_log "ERROR: timer expired and the timed global limit could not be removed"
         return 1
     fi
     if [ "$action" = "restore" ] && [ "$previous" != "none" ]; then
         if qos apply-device "$key" "$previous" >/dev/null 2>&1; then
-            scgkeg_log "timer expired: device $key restored to ${previous}kbit/s"; return 0
+            expire_log "timer expired: device $key restored to ${previous}kbit/s"; return 0
         fi
-        scgkeg_warn "timer expired but the previous limit of $key could not be restored; removing the timed limit"
+        expire_log "WARNING: timer expired but the previous limit of $key could not be restored; removing the timed limit"
     fi
     if qos remove-device "$key" >/dev/null 2>&1; then
-        scgkeg_log "timer expired: device limit removed for $key"; return 0
+        expire_log "timer expired: device limit removed for $key"; return 0
     fi
-    scgkeg_error "timer expired and the timed limit on $key could not be removed"
+    expire_log "ERROR: timer expired and the timed limit on $key could not be removed"
     return 1
 }
 
