@@ -41,6 +41,10 @@ SCGKEG_LOG_KEEP_LINES="${SCGKEG_LOG_KEEP_LINES:-400}"
 
 KSU_BUSYBOX="${KSU_BUSYBOX:-/data/adb/ksu/bin/busybox}"
 
+# The ROM's tc. Overridable for tests; on the reference device this is
+# iproute2-ss171113. See scgkeg_tc_resolve() for the selection order.
+SCGKEG_SYSTEM_TC="${SCGKEG_SYSTEM_TC:-/system/bin/tc}"
+
 # Root handle used by SCGKEG on the hotspot interface. Everything this module
 # installs lives under this handle, which is what makes ownership verifiable.
 SCGKEG_ROOT_HANDLE="${SCGKEG_ROOT_HANDLE:-1:}"
@@ -161,6 +165,9 @@ SCGKEG_KILL="${SCGKEG_KILL:-$(find_cmd kill /system/bin/kill)}"
 # shellcheck disable=SC2209 # kill is the fallback command name
 scgkeg_cmd_usable "$SCGKEG_KILL" || SCGKEG_KILL=kill
 SCGKEG_IW="${SCGKEG_IW:-$(find_cmd iw /system/bin/iw)}"
+# Used only to verify the bundled tc against bin/tc.sha256; a missing tool
+# means the checksum cannot be checked here, never a silent pass.
+SCGKEG_SHA256SUM="${SCGKEG_SHA256SUM:-$(find_cmd sha256sum /system/bin/sha256sum)}"
 
 scgkeg_init_state() {
     "$SCGKEG_MKDIR" -p "$SCGKEG_CONFIG_DIR" "$SCGKEG_DATA_DIR" \
@@ -316,30 +323,50 @@ scgkeg_iface_exists() {
 }
 
 # Resolve the traffic-control binary once per process.
-#   SCGKEG_TC_CMD  command string (may contain a space, e.g. busybox tc)
-#   SCGKEG_TC_KIND iproute2 | busybox
-#   SCGKEG_TC_HTB  1 when htb classes and u32 filters are supported
+#   SCGKEG_TC_CMD    command string (may contain a space, e.g. busybox tc)
+#   SCGKEG_TC_KIND   iproute2 | busybox
+#   SCGKEG_TC_HTB    1 when htb classes and u32 filters are supported
+#   SCGKEG_TC_SOURCE env | system | bundled | busybox | path
+#
+# Selection order: an explicit SCGKEG_TC override first (tests and manual
+# debugging), then the ROM's /system/bin/tc when it exists — on the reference
+# device that is iproute2, and a system binary that is kept current by the
+# ROM must win over a bundled copy that can go stale. The bundled
+# $SCGKEG_ROOT/bin/tc is a FALLBACK for phones whose ROM ships no usable
+# iproute2 tc, not a replacement for the system one. KernelSU BusyBox tc
+# and PATH tc follow, in that order.
 #
 # BusyBox's tc applet only implements a subset (pfifo/tbf/sfq and friends); it
 # has no htb class support and no u32 match, so per-device shaping requires a
 # real iproute2 tc. A static tc can be dropped into the module's bin/ folder.
+# See bin/README.md: no verified bundled binary ships yet, and a fully
+# static tc cannot load qdisc plugins at all — the bundled form is a dynamic
+# build with its q_*.so / f_*.so plugins next to it.
 scgkeg_tc_resolve() {
     [ -n "${SCGKEG_TC_RESOLVED:-}" ] && return 0
     SCGKEG_TC_RESOLVED=1
     SCGKEG_TC_CMD=""
     SCGKEG_TC_KIND=""
     SCGKEG_TC_HTB=0
+    # shellcheck disable=SC2034 # read by qos_engine.sh capabilities and doctor.sh
+    SCGKEG_TC_SOURCE=""
 
     if [ -n "${SCGKEG_TC:-}" ] && [ -x "${SCGKEG_TC}" ]; then
         SCGKEG_TC_CMD="$SCGKEG_TC"
+        SCGKEG_TC_SOURCE="env"
+    elif [ -x "$SCGKEG_SYSTEM_TC" ]; then
+        SCGKEG_TC_CMD="$SCGKEG_SYSTEM_TC"
+        SCGKEG_TC_SOURCE="system"
     elif [ -x "$SCGKEG_ROOT/bin/tc" ]; then
         SCGKEG_TC_CMD="$SCGKEG_ROOT/bin/tc"
-    elif [ -x /system/bin/tc ]; then
-        SCGKEG_TC_CMD=/system/bin/tc
+        SCGKEG_TC_SOURCE="bundled"
     elif [ -x "$KSU_BUSYBOX" ] && "$KSU_BUSYBOX" --list 2>/dev/null | "$SCGKEG_GREP" -qx tc; then
         SCGKEG_TC_CMD="$KSU_BUSYBOX tc"
+        SCGKEG_TC_SOURCE="busybox"
     elif command -v tc >/dev/null 2>&1; then
         SCGKEG_TC_CMD=$(command -v tc)
+        # shellcheck disable=SC2034 # read by qos_engine.sh capabilities and doctor.sh
+        SCGKEG_TC_SOURCE="path"
     fi
 
     [ -n "$SCGKEG_TC_CMD" ] || return 1
@@ -355,9 +382,67 @@ scgkeg_tc_resolve() {
     return 0
 }
 
+# Hex SHA-256 of a file, or failure when the file is missing, the tool is
+# unusable, or the output is not a 64-digit hex digest. Never prints a
+# partial or unvalidated value.
+scgkeg_sha256_file() {
+    [ -f "${1:-}" ] || return 1
+    scgkeg_cmd_usable "$SCGKEG_SHA256SUM" || return 1
+    sha_out=$("$SCGKEG_SHA256SUM" "$1" 2>/dev/null) || return 1
+    sha_hash=${sha_out%% *}
+    case "$sha_hash" in *[!0-9a-f]*) return 1 ;; esac
+    [ "${#sha_hash}" -eq 64 ] || return 1
+    printf '%s\n' "$sha_hash"
+}
+
+# The checksum a bundled tc must match, from bin/tc.sha256 (first field,
+# validated as 64 lowercase hex digits). Fails when the record is missing
+# or malformed: a missing or malformed record means "no usable record",
+# never "verified".
+scgkeg_bundled_tc_sha() {
+    bundled_record="$SCGKEG_ROOT/bin/tc.sha256"
+    [ -f "$bundled_record" ] || return 1
+    IFS=' ' read -r bundled_hash _bundled_rest < "$bundled_record" 2>/dev/null || true
+    case "$bundled_hash" in *[!0-9a-f]*) return 1 ;; esac
+    [ "${#bundled_hash}" -eq 64 ] || return 1
+    printf '%s\n' "$bundled_hash"
+}
+
+# Status of the bundled tc slot, as one word plus optional fields:
+#   absent                        no bin/tc
+#   verified <sha256>             bin/tc matches bin/tc.sha256
+#   mismatch <actual> <expected>  bin/tc does not match the record
+#   unverified                    bin/tc present, no usable checksum record
+#   unchecked                     bin/tc + record present, no sha256sum tool
+# The doctor and the test suite read this; the resolver does not consult
+# it, so a checksum failure is reported, not silently worked around.
+scgkeg_bundled_tc_status() {
+    bundled_bin="$SCGKEG_ROOT/bin/tc"
+    [ -x "$bundled_bin" ] || { printf 'absent\n'; return 0; }
+    bundled_expected=$(scgkeg_bundled_tc_sha) || { printf 'unverified\n'; return 0; }
+    bundled_actual=$(scgkeg_sha256_file "$bundled_bin") || { printf 'unchecked\n'; return 0; }
+    if [ "$bundled_actual" = "$bundled_expected" ]; then
+        printf 'verified %s\n' "$bundled_actual"
+    else
+        printf 'mismatch %s %s\n' "$bundled_actual" "$bundled_expected"
+    fi
+    return 0
+}
+
 # Intentionally unquoted: the command may be "busybox tc".
 scgkeg_tc() {
     scgkeg_tc_resolve || return 127
+    # The bundled tc is a dynamic build whose qdisc/filter plugins are
+    # .so files shipped next to it (bin/q_htb.so, bin/f_u32.so, ...).
+    # iproute2 looks for them in its compiled-in LIBDIR unless TC_LIB_DIR
+    # points elsewhere (tc/tc_util.c: get_tc_lib), and /usr/lib/tc does
+    # not exist on Android — without this the bundled tc starts but
+    # cannot display or change any qdisc. An explicitly set TC_LIB_DIR
+    # is respected: the caller may point the plugins elsewhere.
+    if [ "$SCGKEG_TC_CMD" = "$SCGKEG_ROOT/bin/tc" ] && [ -z "${TC_LIB_DIR:-}" ]; then
+        TC_LIB_DIR="$SCGKEG_ROOT/bin"
+        export TC_LIB_DIR
+    fi
     $SCGKEG_TC_CMD "$@"
 }
 

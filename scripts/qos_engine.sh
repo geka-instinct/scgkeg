@@ -109,6 +109,8 @@ capabilities() (
     printf 'tc_available=%s\n' "$tc_ok"
     printf 'tc_command=%s\n' "${SCGKEG_TC_CMD:-none}"
     printf 'tc_kind=%s\n' "${SCGKEG_TC_KIND:-none}"
+    printf 'tc_source=%s\n' "${SCGKEG_TC_SOURCE:-none}"
+    printf 'tc_bundled=%s\n' "$(scgkeg_bundled_tc_status)"
     printf 'tc_htb=%s\n' "${SCGKEG_TC_HTB:-0}"
     printf 'ip_command=%s\n' "$SCGKEG_IP"
     printf 'ip_available=%s\n' "$(scgkeg_cmd_usable "$SCGKEG_IP" && printf 1 || printf 0)"
@@ -122,7 +124,7 @@ capabilities() (
 require_tc() {
     scgkeg_require_root || return 1
     if ! scgkeg_tc_resolve; then
-        write_error "no traffic-control binary found (no bundled bin/tc, no /system/bin/tc, no busybox tc applet)"
+        write_error "no traffic-control binary found (no /system/bin/tc, no bundled bin/tc, no busybox tc applet)"
         return 1
     fi
     if ! scgkeg_tc_ready; then

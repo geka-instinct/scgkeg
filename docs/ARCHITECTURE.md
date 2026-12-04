@@ -78,8 +78,23 @@ addresses can never share a class. The old `100 + (last octet % 100)` scheme
 collided.
 
 When only BusyBox `tc` is available the engine installs a TBF root instead and
-refuses per-device shaping with a message naming the missing capability. A
-static iproute2 binary in `bin/tc` takes precedence over `/system/bin/tc`.
+refuses per-device shaping with a message naming the missing capability. The
+binary is resolved once per process by `scgkeg_tc_resolve()` (`scripts/common.sh`)
+in this order: `SCGKEG_TC` override, `/system/bin/tc`, the bundled
+`bin/tc`, KernelSU BusyBox `tc`, `PATH tc`. The ROM's tc is preferred when
+present because a system binary kept current by the ROM must win over a
+bundled copy that can go stale; the bundled binary is a fallback for phones
+whose ROM ships no usable iproute2 `tc`. A fully static `tc` cannot work —
+`tc` loads its qdisc/filter plugins (`q_htb.so`, `f_u32.so`, …) with
+`dlopen` — so the bundled form is a dynamic build plus its plugins, and
+the engine sets `TC_LIB_DIR` to the module's `bin/` when it runs the
+bundled binary. A bundled binary is only trusted with a checksum record
+(`bin/tc.sha256`); `scgkeg_bundled_tc_status()` reports `verified` /
+`mismatch` / `unverified` / `unchecked` / `absent`, the doctor reports it
+as `bundled-tc`, and `build.sh` refuses to package a binary whose checksum
+is missing or mismatched. No verified bundled binary ships yet (V2-J
+deferred the binary itself — see `bin/README.md` for the build assessment
+and what is missing).
 
 ### Ownership model
 
