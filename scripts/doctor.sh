@@ -209,6 +209,30 @@ check_qdisc() {
     fi
 }
 
+check_fq_codel() {
+    [ -n "$iface" ] || return
+    [ "$(scgkeg_root_qdisc_kind "$iface" 2>/dev/null || true)" = "htb" ] || return
+    # The engine records what the last leaf install found; a kernel
+    # without fq_codel is a warning, not a failure — the classes still
+    # shape, they just queue without an AQM.
+    recorded=""
+    [ -f "$SCGKEG_DATA_DIR/qos.fq_codel" ] && recorded=$(scgkeg_get_config "$SCGKEG_DATA_DIR/qos.fq_codel" supported 2>/dev/null || true)
+    leaves=$(scgkeg_fq_codel_leaf_count "$iface" 2>/dev/null || true)
+    if [ "$recorded" = "0" ]; then
+        warn fq-codel "fq_codel is not supported by this kernel: HTB classes work without a leaf qdisc, but queues can grow under load (latency)"
+        return
+    fi
+    if [ "${leaves:-0}" -gt 0 ]; then
+        ok fq-codel "$leaves fq_codel leaf(s) under HTB classes"
+        return
+    fi
+    if [ "$recorded" = "1" ]; then
+        warn fq-codel "fq_codel is supported but no leaf qdisc is installed; the next reconcile restores it"
+        return
+    fi
+    ok fq-codel "availability not probed yet (no leaf install attempted)"
+}
+
 check_policy() {
     if [ ! -f "$SCGKEG_DATA_DIR/global.conf" ]; then
         ok policy "no saved policy"
@@ -319,6 +343,7 @@ check_interface
 check_ingress
 check_filter_duplicates
 check_qdisc
+check_fq_codel
 check_policy
 check_offload
 check_ipv6

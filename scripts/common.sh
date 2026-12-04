@@ -64,6 +64,10 @@ SCGKEG_UNLIMITED_KBPS="${SCGKEG_UNLIMITED_KBPS:-100000}"
 # quantum is supplied the kernel uses it verbatim and skips that warning
 # check, so leaf classes stay quiet at any rate.
 SCGKEG_HTB_QUANTUM_BYTES="${SCGKEG_HTB_QUANTUM_BYTES:-1500}"
+# How long a recorded "fq_codel is not supported" stays trusted before the
+# engine probes again (a kernel module loaded later, or a new boot, can
+# gain fq_codel support). A positive record never ages out.
+SCGKEG_FQ_CODEL_REPROBE_SECONDS="${SCGKEG_FQ_CODEL_REPROBE_SECONDS:-86400}"
 SCGKEG_DEVICE_MINOR_BASE="${SCGKEG_DEVICE_MINOR_BASE:-100}"
 SCGKEG_DEVICE_MINOR_MAX="${SCGKEG_DEVICE_MINOR_MAX:-999}"
 
@@ -849,6 +853,48 @@ scgkeg_egress_duplicates() {
         printf '%s|%s|%s|%s|%s|%s\n' "$minor" "$count" "${dkbps:-}" "${dkbps:-}" "$dip" "$dclass"
     done < "$SCGKEG_DATA_DIR/qos.devices"
     return 0
+}
+
+# --- fq_codel leaf qdiscs ------------------------------------------------
+# Every HTB class this module installs (the default class 1:10 and each
+# per-device class 1:1xx) gets a fq_codel leaf qdisc, so the queue that
+# builds up under a limit is managed by an AQM instead of growing
+# unbounded (the v1.3.3-mv1 diagnostic showed ~182 KB HTB backlog /
+# ~1.6 s queueing at 880 kbit/s with no leaf). A leaf lives at parent
+# <classid> with handle <minor>:, e.g. class 1:10 carries
+# `qdisc fq_codel 10: parent 1:10`. The leaf is best-effort and
+# capability-gated: on a kernel without fq_codel the class still works
+# without one. SCGKEG_FQ_CODEL_OVERRIDE forces the capability (1 =
+# supported, 0 = unsupported) for tests; the engine records the probed
+# outcome in data/qos.fq_codel.
+
+# The handle a leaf qdisc takes under CLASSID ("1:10" -> "10:").
+scgkeg_leaf_handle_for() {
+    printf '%s:\n' "${1#*:}"
+}
+
+# True when `tc qdisc show` lists a fq_codel leaf under CLASSID on IFACE.
+# The root line of a default fq_codel qdisc has no parent field, so it
+# can never match here.
+scgkeg_leaf_fq_codel_ok() {
+    leaf_iface="${1:-}"
+    leaf_class="${2:-}"
+    scgkeg_valid_iface "$leaf_iface" || return 1
+    [ -n "$leaf_class" ] || return 1
+    scgkeg_tc qdisc show dev "$leaf_iface" 2>/dev/null | scgkeg_strip_noise | \
+        "$SCGKEG_AWK" -v id="$leaf_class" '
+            $1 == "qdisc" && $2 == "fq_codel" && $4 == "parent" && $5 == id { found = 1 }
+            END { exit !found }'
+}
+
+# Number of fq_codel leaves parented under an HTB class (1:*) on IFACE.
+scgkeg_fq_codel_leaf_count() {
+    count_iface="${1:-}"
+    scgkeg_valid_iface "$count_iface" || return 1
+    scgkeg_tc qdisc show dev "$count_iface" 2>/dev/null | scgkeg_strip_noise | \
+        "$SCGKEG_AWK" '
+            $1 == "qdisc" && $2 == "fq_codel" && $4 == "parent" && $5 ~ /^1:/ { n++ }
+            END { print n + 0 }'
 }
 
 # --- Single-writer lock --------------------------------------------------
