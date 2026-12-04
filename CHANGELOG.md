@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **Tool resolution is now complete (S-30).** `tr`, `head`, `ls`, `cp`,
+  `uname`, `getprop`, `dmesg`, `logcat` and `settings` are resolved through
+  the existing `find_cmd` layer like the other 16 tools, and every bare
+  call in `common.sh`, `hotspot.sh`, `qos_engine.sh`, `doctor.sh`,
+  `diag_export.sh`, `device_manager.sh` and `database.sh` now uses the
+  resolved command — including the bare `rm -rf` in `database.sh`, the
+  bare `rm -f` in `hotspot.sh`, and the bare `sed`/`uname`/`getprop` in
+  `doctor.sh`. `find_cmd` also probes `/system/xbin` and `/vendor/bin`
+  before falling back to the KernelSU BusyBox shim, and a bundled `bin/tc`
+  is validated with `bin/tc -V` at resolve time so a wrong-architecture
+  binary falls through to the next candidate instead of failing every
+  call. The three lifecycle scripts (`service.sh`, `post-fs-data.sh`,
+  `uninstall.sh`) resolve `date` the same way before `common.sh` is
+  available, and print the literal timestamp `no-date` instead of
+  silently emptying every log line when no `date` binary exists.
+  Doctor's dependency list is now generated from the real command
+  inventory (`SCGKEG_DEP_INVENTORY` in `common.sh`) and the `eval` that
+  read the resolved variables is replaced by a `case` mapping; the diag
+  bundle also probes `/storage/emulated/0/Download` when `/sdcard` is
+  absent. No behaviour change on the reference device: every resolved
+  tool behaves identically where it already worked.
+
 ## v1.3.5 — duplicate u32 nodes, timer previous, update.json automation
 
 ### Fixed

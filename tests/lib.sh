@@ -12,7 +12,7 @@ FIXTURE="$TMP/fixture"
 NET="$TMP/net"
 
 mkdir -p "$BIN" "$FIXTURE" "$STATE" "$NET"
-for mock in ip tc iw id getprop uname logcat dmesg ksud; do
+for mock in ip tc iw id getprop uname logcat dmesg ksud settings; do
     [ -f "$PROJECT_ROOT/tests/mocks/$mock" ] || continue
     cp "$PROJECT_ROOT/tests/mocks/$mock" "$BIN/"
     chmod 0755 "$BIN/$mock"
@@ -37,6 +37,7 @@ export SCGKEG_UNAME="$BIN/uname"
 export SCGKEG_LOGCAT="$BIN/logcat"
 export SCGKEG_DMESG="$BIN/dmesg"
 export SCGKEG_KSUD="$BIN/ksud"
+export SCGKEG_SETTINGS="$BIN/settings"
 export SCGKEG_DIAG_DIR="$TMP/download"
 export SCGKEG_DIAG_STAMP="20260101-000000"
 

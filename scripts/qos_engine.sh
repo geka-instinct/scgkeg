@@ -745,7 +745,7 @@ device_up_prio_for() (
 device_up_alloc_prio() (
     used=""
     if [ -f "$DEVICE_UP_FILE" ]; then
-        used=$("$SCGKEG_AWK" -F'|' '{ print $3 }' "$DEVICE_UP_FILE" 2>/dev/null | tr '\n' ' ')
+        used=$("$SCGKEG_AWK" -F'|' '{ print $3 }' "$DEVICE_UP_FILE" 2>/dev/null | "$SCGKEG_TR" '\n' ' ')
     fi
     prio=$SCGKEG_INGRESS_PRIO_MIN
     while [ "$prio" -le "$SCGKEG_INGRESS_PRIO_MAX" ]; do
@@ -846,7 +846,7 @@ device_minor_for() (
 device_alloc_minor() (
     used=""
     if [ -f "$DEVICE_FILE" ]; then
-        used=$("$SCGKEG_AWK" -F'|' '{ print $3 }' "$DEVICE_FILE" 2>/dev/null | tr '\n' ' ')
+        used=$("$SCGKEG_AWK" -F'|' '{ print $3 }' "$DEVICE_FILE" 2>/dev/null | "$SCGKEG_TR" '\n' ' ')
     fi
     minor=$SCGKEG_DEVICE_MINOR_BASE
     while [ "$minor" -le "$SCGKEG_DEVICE_MINOR_MAX" ]; do
@@ -1327,13 +1327,13 @@ status() (
         fi
     fi
     if [ -f "$DEVICE_FILE" ]; then
-        device_count=$("$SCGKEG_WC" -l < "$DEVICE_FILE" 2>/dev/null | tr -d ' ')
+        device_count=$("$SCGKEG_WC" -l < "$DEVICE_FILE" 2>/dev/null | "$SCGKEG_TR" -d ' ')
     else
         device_count=0
     fi
     printf 'Device policies: %s\n' "${device_count:-0}"
     if [ -f "$DEVICE_UP_FILE" ]; then
-        upload_count=$("$SCGKEG_WC" -l < "$DEVICE_UP_FILE" 2>/dev/null | tr -d ' ')
+        upload_count=$("$SCGKEG_WC" -l < "$DEVICE_UP_FILE" 2>/dev/null | "$SCGKEG_TR" -d ' ')
     else
         upload_count=0
     fi
@@ -1343,7 +1343,7 @@ status() (
     # the limit look complete.
     v6=$(scgkeg_ipv6_unshaped 2>/dev/null || true)
     if [ -n "$v6" ]; then
-        printf 'IPv6: WARNING — %s client(s) with a global IPv6 address; IPv6 traffic is not shaped (IPv4 limits only)\n' "$(printf '%s\n' "$v6" | "$SCGKEG_WC" -l | tr -d ' ')"
+        printf 'IPv6: WARNING — %s client(s) with a global IPv6 address; IPv6 traffic is not shaped (IPv4 limits only)\n' "$(printf '%s\n' "$v6" | "$SCGKEG_WC" -l | "$SCGKEG_TR" -d ' ')"
         printf '%s\n' "$v6" | "$SCGKEG_SED" -n 's/^/  unshaped IPv6: /p'
     else
         printf 'IPv6: no client with a global IPv6 address seen (limits are IPv4-only)\n'

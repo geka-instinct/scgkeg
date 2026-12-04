@@ -31,8 +31,38 @@ fi
 mkdir -p "$CONFIG_DIR" "$DATA_DIR" "$RUN_DIR" "$LOG_DIR" "$BACKUP_DIR" 2>/dev/null || exit 1
 
 LOG_FILE="$LOG_DIR/boot.log"
+
+# Resolve `date` the way common.sh does (PATH, then the system locations,
+# then KernelSU BusyBox): this script runs before common.sh is available,
+# and a missing `date` used to silently empty every log timestamp (audit
+# 13.7). When no date binary exists at all the timestamp is the literal
+# string "no-date", so the gap is visible instead of silent.
+BOOT_DATE=$(command -v date 2>/dev/null || true)
+if [ -z "$BOOT_DATE" ]; then
+    for _date_path in /system/bin/date /system/xbin/date /vendor/bin/date; do
+        if [ -x "$_date_path" ]; then BOOT_DATE="$_date_path"; break; fi
+    done
+fi
+if [ -z "$BOOT_DATE" ] && [ -x "$KSU_BUSYBOX" ]; then
+    # shellcheck disable=SC2086 # word-splitting the applet list is intended
+    for _bb_applet in $("$KSU_BUSYBOX" --list 2>/dev/null || true); do
+        [ "$_bb_applet" = "date" ] && BOOT_DATE="$KSU_BUSYBOX date"
+    done
+fi
+unset _date_path _bb_applet
+
+# Timestamp for log lines: the resolved `date`, or "no-date" when none exists.
+boot_stamp() {
+    if [ -n "$BOOT_DATE" ]; then
+        # shellcheck disable=SC2086 # BOOT_DATE may be "busybox date"
+        $BOOT_DATE '+%Y-%m-%d %H:%M:%S' 2>/dev/null || printf 'no-date\n'
+    else
+        printf 'no-date\n'
+    fi
+}
+
 log() {
-    printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" "$*" >> "$LOG_FILE" 2>/dev/null || true
+    printf '[%s] %s\n' "$(boot_stamp)" "$*" >> "$LOG_FILE" 2>/dev/null || true
 }
 
 chmod 0700 "$STATE_DIR" "$CONFIG_DIR" "$DATA_DIR" "$RUN_DIR" "$LOG_DIR" "$BACKUP_DIR" 2>/dev/null || true

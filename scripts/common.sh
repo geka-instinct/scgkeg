@@ -95,6 +95,11 @@ SCGKEG_AP_GRACE_CYCLES="${SCGKEG_AP_GRACE_CYCLES:-3}"
 # these is normal and safe; replacing anything else is treated as foreign.
 SCGKEG_DEFAULT_QDISCS="noqueue pfifo_fast fq_codel fq pfifo mq mqprio"
 
+# Extra directories probed for system tools (audit 7.5): some ROMs keep
+# tools in /system/xbin or /vendor/bin instead of /system/bin. Overridable
+# so the fallback is testable without those directories existing.
+SCGKEG_TOOL_EXTRA_DIRS="${SCGKEG_TOOL_EXTRA_DIRS:-/system/xbin /vendor/bin}"
+
 find_cmd() {
     common_cmd="$1"
     common_fallback="$2"
@@ -108,6 +113,15 @@ find_cmd() {
         printf '%s\n' "$common_fallback"
         return 0
     fi
+    # Not at the usual place: some ROMs keep tools in /system/xbin or
+    # /vendor/bin (audit 7.5). Probe those before falling back to BusyBox.
+    # shellcheck disable=SC2086 # the directory list is space-separated
+    for common_dir in $SCGKEG_TOOL_EXTRA_DIRS; do
+        if [ -x "$common_dir/$common_cmd" ]; then
+            printf '%s\n' "$common_dir/$common_cmd"
+            return 0
+        fi
+    done
     # Not on PATH and not at the usual place: KernelSU always ships a BusyBox,
     # so use its applet through a tiny wrapper that is a real executable path.
     common_bb="${KSU_BUSYBOX:-/data/adb/ksu/bin/busybox}"
@@ -161,6 +175,64 @@ SCGKEG_KILL="${SCGKEG_KILL:-$(find_cmd kill /system/bin/kill)}"
 # shellcheck disable=SC2209 # kill is the fallback command name
 scgkeg_cmd_usable "$SCGKEG_KILL" || SCGKEG_KILL=kill
 SCGKEG_IW="${SCGKEG_IW:-$(find_cmd iw /system/bin/iw)}"
+# The tools that used to be called bare (audit §13): tr in 12+ places,
+# head, ls/cp in database.sh, uname/getprop in doctor.sh. Resolved the
+# same way as the other tools, so a device that lacks one degrades instead
+# of misbehaving silently (a missing tr used to empty log-size and counter
+# parsing without a word).
+SCGKEG_TR="${SCGKEG_TR:-$(find_cmd tr /system/bin/tr)}"
+SCGKEG_HEAD="${SCGKEG_HEAD:-$(find_cmd head /system/bin/head)}"
+SCGKEG_LS="${SCGKEG_LS:-$(find_cmd ls /system/bin/ls)}"
+SCGKEG_CP="${SCGKEG_CP:-$(find_cmd cp /system/bin/cp)}"
+SCGKEG_UNAME="${SCGKEG_UNAME:-$(find_cmd uname /system/bin/uname)}"
+SCGKEG_GETPROP="${SCGKEG_GETPROP:-$(find_cmd getprop /system/bin/getprop)}"
+SCGKEG_DMESG="${SCGKEG_DMESG:-$(find_cmd dmesg /system/bin/dmesg)}"
+SCGKEG_LOGCAT="${SCGKEG_LOGCAT:-$(find_cmd logcat /system/bin/logcat)}"
+SCGKEG_SETTINGS="${SCGKEG_SETTINGS:-$(find_cmd settings /system/bin/settings)}"
+
+# Every external command the module depends on, as one inventory (audit
+# §18). Doctor checks this list instead of a hardcoded subset, so a device
+# missing a tool the module actually calls cannot pass doctor unnoticed.
+# `tc` is not here: it has its own resolver and its own doctor check
+# (check_tc). `ip` and `iw` are not here either: doctor checks `ip`
+# separately as required and `iw` as optional. `sh` is the interpreter
+# itself, and `getenforce` is informational only.
+# shellcheck disable=SC2034 # read by doctor.sh
+SCGKEG_DEP_INVENTORY="date awk sed grep cut cat mkdir mv rm sleep id tail wc chmod cmp kill tr head ls cp uname getprop dmesg logcat settings"
+
+# Map an inventory name to the resolved command for it. A `case` mapping,
+# not eval: eval with a constructed variable name behaves differently
+# across shells (ash vs mksh vs bash, audit 13.9).
+scgkeg_dep_cmd() {
+    case "${1:-}" in
+        date) printf '%s\n' "$SCGKEG_DATE" ;;
+        awk) printf '%s\n' "$SCGKEG_AWK" ;;
+        sed) printf '%s\n' "$SCGKEG_SED" ;;
+        grep) printf '%s\n' "$SCGKEG_GREP" ;;
+        cut) printf '%s\n' "$SCGKEG_CUT" ;;
+        cat) printf '%s\n' "$SCGKEG_CAT" ;;
+        mkdir) printf '%s\n' "$SCGKEG_MKDIR" ;;
+        mv) printf '%s\n' "$SCGKEG_MV" ;;
+        rm) printf '%s\n' "$SCGKEG_RM" ;;
+        sleep) printf '%s\n' "$SCGKEG_SLEEP" ;;
+        id) printf '%s\n' "$SCGKEG_ID" ;;
+        tail) printf '%s\n' "$SCGKEG_TAIL" ;;
+        wc) printf '%s\n' "$SCGKEG_WC" ;;
+        chmod) printf '%s\n' "$SCGKEG_CHMOD" ;;
+        cmp) printf '%s\n' "$SCGKEG_CMP" ;;
+        kill) printf '%s\n' "$SCGKEG_KILL" ;;
+        tr) printf '%s\n' "$SCGKEG_TR" ;;
+        head) printf '%s\n' "$SCGKEG_HEAD" ;;
+        ls) printf '%s\n' "$SCGKEG_LS" ;;
+        cp) printf '%s\n' "$SCGKEG_CP" ;;
+        uname) printf '%s\n' "$SCGKEG_UNAME" ;;
+        getprop) printf '%s\n' "$SCGKEG_GETPROP" ;;
+        dmesg) printf '%s\n' "$SCGKEG_DMESG" ;;
+        logcat) printf '%s\n' "$SCGKEG_LOGCAT" ;;
+        settings) printf '%s\n' "$SCGKEG_SETTINGS" ;;
+        *) return 1 ;;
+    esac
+}
 
 scgkeg_init_state() {
     "$SCGKEG_MKDIR" -p "$SCGKEG_CONFIG_DIR" "$SCGKEG_DATA_DIR" \
@@ -176,7 +248,7 @@ scgkeg_init_state() {
 # every cycle would otherwise fill /data over weeks.
 scgkeg_rotate_log() {
     [ -f "$SCGKEG_LOG_FILE" ] || return 0
-    size=$("$SCGKEG_WC" -c < "$SCGKEG_LOG_FILE" 2>/dev/null | tr -d ' ')
+    size=$("$SCGKEG_WC" -c < "$SCGKEG_LOG_FILE" 2>/dev/null | "$SCGKEG_TR" -d ' ')
     case "$size" in ''|*[!0-9]*) return 0 ;; esac
     [ "$size" -gt "$SCGKEG_LOG_MAX_BYTES" ] || return 0
     "$SCGKEG_TAIL" -n "$SCGKEG_LOG_KEEP_LINES" "$SCGKEG_LOG_FILE" > "$SCGKEG_LOG_FILE.cut" 2>/dev/null || return 0
@@ -332,7 +404,11 @@ scgkeg_tc_resolve() {
 
     if [ -n "${SCGKEG_TC:-}" ] && [ -x "${SCGKEG_TC}" ]; then
         SCGKEG_TC_CMD="$SCGKEG_TC"
-    elif [ -x "$SCGKEG_ROOT/bin/tc" ]; then
+    elif [ -x "$SCGKEG_ROOT/bin/tc" ] && "$SCGKEG_ROOT/bin/tc" -V >/dev/null 2>&1; then
+        # A bundled tc is only "resolved" when it actually runs: a
+        # wrong-architecture binary would otherwise be picked up here and
+        # then fail every call with "cannot execute binary file" (audit
+        # 7.11). On failure fall through to the next candidate.
         SCGKEG_TC_CMD="$SCGKEG_ROOT/bin/tc"
     elif [ -x /system/bin/tc ]; then
         SCGKEG_TC_CMD=/system/bin/tc
@@ -502,7 +578,7 @@ scgkeg_duration_seconds() {
         ''|*[!0-9smhdSMHD]*) return 1 ;;
     esac
     number=$(printf '%s' "$text" | "$SCGKEG_SED" 's/[^0-9].*$//')
-    unit=$(printf '%s' "$text" | "$SCGKEG_SED" 's/^[0-9]*//' | tr 'SMHD' 'smhd')
+    unit=$(printf '%s' "$text" | "$SCGKEG_SED" 's/^[0-9]*//' | "$SCGKEG_TR" 'SMHD' 'smhd')
     scgkeg_valid_uint "$number" || return 1
     case "$unit" in
         s) mult=1 ;;
@@ -593,7 +669,7 @@ scgkeg_ipv4_hex() {
         ''|*[!0-9.]*) return 1 ;;
     esac
     # shellcheck disable=SC2046 # intentional split of the dotted address
-    set -- $(printf '%s' "$address" | tr '.' ' ')
+    set -- $(printf '%s' "$address" | "$SCGKEG_TR" '.' ' ')
     [ $# -eq 4 ] || return 1
     for octet in "$@"; do
         scgkeg_valid_uint "$octet" || return 1
@@ -605,7 +681,7 @@ scgkeg_ipv4_hex() {
 # "256Kbit" / "1Mbit" / "512Kibit" / "300Kbps" / "256" -> kbit/s. tc picks the
 # unit it prints, so verification compares numbers and never the text.
 scgkeg_rate_text_kbit() {
-    text=$(printf '%s' "${1:-}" | tr 'A-Z' 'a-z')
+    text=$(printf '%s' "${1:-}" | "$SCGKEG_TR" 'A-Z' 'a-z')
     [ -n "$text" ] || return 1
     unit=""
     case "$text" in

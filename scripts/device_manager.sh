@@ -112,7 +112,7 @@ refresh() {
     "$SCGKEG_MV" -f "$TMP_FILE" "$DEVICES_FILE" 2>/dev/null || return 1
     "$SCGKEG_CHMOD" 0600 "$DEVICES_FILE" 2>/dev/null || true
     [ "$changed" -eq 0 ] || \
-        scgkeg_log "device database refreshed: records=$("$SCGKEG_WC" -l < "$DEVICES_FILE" 2>/dev/null | tr -d ' ')"
+        scgkeg_log "device database refreshed: records=$("$SCGKEG_WC" -l < "$DEVICES_FILE" 2>/dev/null | "$SCGKEG_TR" -d ' ')"
 }
 
 # TIMER is computed at read time from the absolute expiry, never stored.

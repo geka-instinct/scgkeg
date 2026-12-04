@@ -345,7 +345,7 @@ collect_clients() {
     output="$2"
     : > "$output" || return 1
     gateway=$(upstream_gateway 2>/dev/null || true)
-    own=$(iface_addresses "$iface" 2>/dev/null | tr '\n' ' ')
+    own=$(iface_addresses "$iface" 2>/dev/null | "$SCGKEG_TR" '\n' ' ')
 
     # A client is a private address seen on the access point. The upstream
     # gateway is excluded by address, and the interface's own addresses are
@@ -451,7 +451,7 @@ reconcile() {
     "$SCGKEG_CHMOD" 0600 "$CLIENTS_FILE" 2>/dev/null || true
 
     purge_gateway_record "$iface"
-    count=$("$SCGKEG_WC" -l < "$CLIENTS_FILE" 2>/dev/null | tr -d ' ')
+    count=$("$SCGKEG_WC" -l < "$CLIENTS_FILE" 2>/dev/null | "$SCGKEG_TR" -d ' ')
     [ -n "$previous" ] && [ "$previous" != "$iface" ] && \
         scgkeg_log "hotspot interface changed: $previous -> $iface"
     # A 30 s cycle that finds the same interface and the same client count has
@@ -480,9 +480,9 @@ show_status() {
     if [ -n "$iface" ]; then
         printf 'Link: %s\n' "$("$SCGKEG_IP" -o link show dev "$iface" 2>/dev/null | "$SCGKEG_SED" -n '1p')"
         collect_clients "$iface" "$DISCOVERY_TMP" 2>/dev/null || true
-        printf 'Clients: %s\n' "$("$SCGKEG_WC" -l < "$DISCOVERY_TMP" 2>/dev/null | tr -d ' ')"
+        printf 'Clients: %s\n' "$("$SCGKEG_WC" -l < "$DISCOVERY_TMP" 2>/dev/null | "$SCGKEG_TR" -d ' ')"
         "$SCGKEG_CAT" "$DISCOVERY_TMP" 2>/dev/null || true
-        rm -f "$DISCOVERY_TMP" 2>/dev/null || true
+        "$SCGKEG_RM" -f "$DISCOVERY_TMP" 2>/dev/null || true
     fi
 }
 
@@ -501,7 +501,7 @@ case "${1:-reconcile}" in
         iface=$(select_iface) || exit 1
         collect_clients "$iface" "$DISCOVERY_TMP" || exit 1
         "$SCGKEG_CAT" "$DISCOVERY_TMP"
-        rm -f "$DISCOVERY_TMP" 2>/dev/null || true
+        "$SCGKEG_RM" -f "$DISCOVERY_TMP" 2>/dev/null || true
         ;;
     reconcile)
         reconcile

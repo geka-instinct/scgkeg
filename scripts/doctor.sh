@@ -52,7 +52,7 @@ check_files() {
     done
     if [ -z "$missing" ]; then ok scripts "all worker scripts present in $ROOTDIR/scripts"; else bad scripts "missing:$missing"; fi
     if [ -f "$ROOTDIR/module.prop" ]; then
-        ok module.prop "$(sed -n 's/^version=//p' "$ROOTDIR/module.prop" 2>/dev/null)"
+        ok module.prop "$("$SCGKEG_SED" -n 's/^version=//p' "$ROOTDIR/module.prop" 2>/dev/null)"
     else
         bad module.prop "module.prop not found in $ROOTDIR"
     fi
@@ -61,12 +61,15 @@ check_files() {
 check_tools() {
     if [ -x "$KSU_BUSYBOX" ]; then ok busybox "$KSU_BUSYBOX"; else warn busybox "not found at $KSU_BUSYBOX"; fi
     if scgkeg_cmd_usable "$SCGKEG_IP"; then ok ip "$SCGKEG_IP"; else bad ip "not executable: $SCGKEG_IP"; fi
-    # Every other command the module calls, with where it came from. The text
-    # tools fall back to KernelSU's BusyBox when the system lacks them, so a
-    # missing one is only a warning if even that fallback is absent.
-    for dep in awk sed grep cut cat mkdir mv rm sleep id tail wc chmod cmp kill date; do
-        dep_cmd=""
-        eval "dep_cmd=\${SCGKEG_$(printf '%s' "$dep" | tr 'a-z' 'A-Z'):-}"
+    # Every other command the module calls, from the real inventory
+    # (SCGKEG_DEP_INVENTORY in common.sh, audit §18) — not a hardcoded
+    # subset. A device missing `tr` used to pass doctor and then misbehave;
+    # a missing tool now fails the check instead. The text tools fall back
+    # to KernelSU's BusyBox when the system lacks them, so a missing one
+    # means even that fallback is absent.
+    # shellcheck disable=SC2086 # the inventory is a space-separated list
+    for dep in $SCGKEG_DEP_INVENTORY; do
+        dep_cmd=$(scgkeg_dep_cmd "$dep" 2>/dev/null || true)
         if scgkeg_cmd_usable "$dep_cmd"; then
             case "$dep_cmd" in
                 */shim/*) ok "dep-$dep" "KernelSU BusyBox applet (system has none)" ;;
@@ -182,7 +185,7 @@ check_filter_duplicates() {
 
 check_interface() {
     iface=$(scgkeg_run "$ROOTDIR/scripts/hotspot.sh" detect 2>/dev/null)
-    upstream=$(scgkeg_run "$ROOTDIR/scripts/hotspot.sh" status 2>/dev/null | "$SCGKEG_SED" -n 's/^Upstream (default route): //p' | head -1)
+    upstream=$(scgkeg_run "$ROOTDIR/scripts/hotspot.sh" status 2>/dev/null | "$SCGKEG_SED" -n 's/^Upstream (default route): //p' | "$SCGKEG_SED" -n '1p')
     [ "$upstream" = "<none>" ] && upstream=""
     if [ -n "$iface" ]; then
         ok hotspot-interface "$iface (upstream: ${upstream:-none})"
@@ -264,9 +267,9 @@ check_state() {
         ok last-error "no recorded QoS error"
     fi
     devices=0
-    [ -f "$SCGKEG_DATA_DIR/devices.conf" ] && devices=$("$SCGKEG_WC" -l < "$SCGKEG_DATA_DIR/devices.conf" 2>/dev/null | tr -d ' ')
+    [ -f "$SCGKEG_DATA_DIR/devices.conf" ] && devices=$("$SCGKEG_WC" -l < "$SCGKEG_DATA_DIR/devices.conf" 2>/dev/null | "$SCGKEG_TR" -d ' ')
     ok devices "${devices:-0} record(s)"
-    size=$("$SCGKEG_WC" -c < "$SCGKEG_LOG_FILE" 2>/dev/null | tr -d ' ')
+    size=$("$SCGKEG_WC" -c < "$SCGKEG_LOG_FILE" 2>/dev/null | "$SCGKEG_TR" -d ' ')
     ok log "service log ${size:-0} bytes"
     # Today's errors stay visible even after qos.error was cleared by a later success.
     today=$(scgkeg_epoch_ymd "$(scgkeg_now)" 2>/dev/null || true)
@@ -287,7 +290,7 @@ check_state() {
 check_ipv6() {
     v6=$(scgkeg_ipv6_unshaped 2>/dev/null || true)
     if [ -n "$v6" ]; then
-        warn ipv6-unshaped "IPv6 traffic is not shaped (limits are IPv4-only): $(printf '%s\n' "$v6" | "$SCGKEG_AWK" -F'|' '{ print $2 }' | tr '\n' ' ')"
+        warn ipv6-unshaped "IPv6 traffic is not shaped (limits are IPv4-only): $(printf '%s\n' "$v6" | "$SCGKEG_AWK" -F'|' '{ print $2 }' | "$SCGKEG_TR" '\n' ' ')"
     else
         ok ipv6 "no client with a global IPv6 address seen (limits are IPv4-only)"
     fi
@@ -304,9 +307,12 @@ check_offload() {
 }
 
 check_env() {
-    ok kernel "$(uname -r 2>/dev/null)"
+    kernel_ver=$("$SCGKEG_UNAME" -r 2>/dev/null || true)
+    ok kernel "${kernel_ver:-<unknown>}"
     if command -v getenforce >/dev/null 2>&1; then ok selinux "$(getenforce 2>/dev/null)"; fi
-    ok android "$(getprop ro.build.version.release 2>/dev/null) / sdk $(getprop ro.build.version.sdk 2>/dev/null)"
+    release=$("$SCGKEG_GETPROP" ro.build.version.release 2>/dev/null || true)
+    sdk=$("$SCGKEG_GETPROP" ro.build.version.sdk 2>/dev/null || true)
+    ok android "${release:-<unknown>} / sdk ${sdk:-<unknown>}"
 }
 
 printf 'SCGKEG doctor — module %s\n' "$ROOTDIR"

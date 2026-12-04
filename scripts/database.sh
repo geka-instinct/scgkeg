@@ -127,7 +127,7 @@ backup() {
     "$SCGKEG_MKDIR" -p "$dir" || return 1
     for file in global.conf devices.conf qos.devices settings.conf device.bind timers.conf global.up.conf qos.devices.up; do
         target=$(valid_file "$file") || return 1
-        [ -f "$target" ] && cp -f "$target" "$dir/$file" 2>/dev/null || true
+        [ -f "$target" ] && "$SCGKEG_CP" -f "$target" "$dir/$file" 2>/dev/null || true
     done
     printf '%s\n' "$SCHEMA_VERSION" > "$dir/schema.version" || return 1
     "$SCGKEG_CHMOD" 0700 "$dir" 2>/dev/null || true
@@ -138,16 +138,16 @@ backup() {
 
 prune_backups() {
     [ -d "$BACKUP_DIR" ] || return 0
-    dirs=$(ls -1dt "$BACKUP_DIR"/* 2>/dev/null || true)
+    dirs=$("$SCGKEG_LS" -1dt "$BACKUP_DIR"/* 2>/dev/null || true)
     count=0
     for dir in $dirs; do
         count=$((count + 1))
-        [ "$count" -gt 5 ] && rm -rf "$dir" 2>/dev/null || true
+        [ "$count" -gt 5 ] && "$SCGKEG_RM" -rf "$dir" 2>/dev/null || true
     done
 }
 
 repair() {
-    newest=$(ls -1dt "$BACKUP_DIR"/* 2>/dev/null | "$SCGKEG_SED" -n '1p')
+    newest=$("$SCGKEG_LS" -1dt "$BACKUP_DIR"/* 2>/dev/null | "$SCGKEG_SED" -n '1p')
     [ -d "$newest" ] || return 1
     [ -f "$newest/schema.version" ] || return 1
     [ "$("$SCGKEG_CAT" "$newest/schema.version" 2>/dev/null)" = "$SCHEMA_VERSION" ] || return 1
@@ -155,7 +155,7 @@ repair() {
         source="$newest/$file"
         target=$(valid_file "$file") || return 1
         [ -f "$source" ] || continue
-        cp -f "$source" "${target}.repair" 2>/dev/null || return 1
+        "$SCGKEG_CP" -f "$source" "${target}.repair" 2>/dev/null || return 1
         "$SCGKEG_MV" -f "${target}.repair" "$target" 2>/dev/null || return 1
     done
     scgkeg_log "database repaired from backup: $newest"
