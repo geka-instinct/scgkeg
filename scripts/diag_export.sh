@@ -195,6 +195,10 @@ if [ -d "$SCGKEG_DATA_DIR" ]; then
         diag_file "data" "$data_file"
     done
 fi
+# Explicit lines for the rollback records, so the bundle shows them even
+# if the data/ loop above changes: data/qos.snapshot (the pre-apply
+# policy) and data/qos.rollback.log (one line per rollback).
+diag_file "rollback log" "$SCGKEG_DATA_DIR/qos.rollback.log"
 
 diag_section "Saved settings"
 # The path is printed with the contents: a previous bundle said "(no
@@ -253,6 +257,12 @@ done
 diag_section "Engine"
 diag_run "capabilities" "$SCGKEG_SH" "$SCGKEG_ROOT/scripts/qos_engine.sh" capabilities
 diag_run "status" "$SCGKEG_SH" "$SCGKEG_ROOT/scripts/qos_engine.sh" status
+# The connectivity test once, with the same targets the engine uses
+# (upstream gateway + one reachable client). It only reads, and its
+# verdict shows whether a rollback could have fired on this phone.
+diag_gw=$(scgkeg_run "$SCGKEG_ROOT/scripts/hotspot.sh" gateway 2>/dev/null || true)
+diag_client=$("$SCGKEG_AWK" -F'|' '$3 == "REACHABLE" && ($5 == "" || $5 == "ipv4") { print $1; exit }' "$SCGKEG_DATA_DIR/clients.snapshot" 2>/dev/null || true)
+diag_run "connectivity test" "$SCGKEG_SH" "$SCGKEG_ROOT/scripts/connectivity.sh" test "$diag_gw" "$diag_client"
 
 diag_section "Hardware offload and traffic proof"
 diag_run "offload status" "$SCGKEG_SH" "$SCGKEG_ROOT/scripts/offload.sh" status

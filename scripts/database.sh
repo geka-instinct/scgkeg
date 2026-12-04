@@ -40,6 +40,10 @@ SCHEMA_VERSION=1
 SCHEMA_FILE="$SCGKEG_CONFIG_DIR/schema.version"
 BACKUP_DIR="$SCGKEG_STATE_DIR/backup"
 
+# The pre-apply snapshot (data/qos.snapshot) is engine state, not
+# versioned config: it describes the policy in force before one apply,
+# and a stale snapshot must never roll back a newer policy. It is not in
+# valid_file on purpose — backup/repair never touch it.
 valid_file() {
     case "$1" in
         global|global.conf) printf '%s/global.conf\n' "$SCGKEG_DATA_DIR" ;;

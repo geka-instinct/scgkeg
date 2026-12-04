@@ -102,6 +102,21 @@ case "$obj:$action" in
         exit 0
         ;;
     class:replace|class:add)
+        # Failure injection for the rollback tests (V2-N4): a file in
+        # TC_STATE naming a rate makes class installs at that rate fail
+        # (fail-rate, like a kernel rejection) or install at the wrong
+        # rate so the read-back verification fails (wrong-rate). Absent
+        # by default: no test that does not opt in is affected.
+        if [ -f "$state/fail-rate" ]; then
+            fail_rate=$(cat "$state/fail-rate" 2>/dev/null)
+            req_rate=$(printf '%s' "$rate" | sed 's/[kK]bit$//')
+            [ "$req_rate" = "$fail_rate" ] && { printf 'RTNETLINK answers: Invalid argument\n' >&2; exit 1; }
+        fi
+        if [ -f "$state/wrong-rate" ]; then
+            wrong_rate=$(cat "$state/wrong-rate" 2>/dev/null)
+            req_rate=$(printf '%s' "$rate" | sed 's/[kK]bit$//')
+            [ "$req_rate" = "$wrong_rate" ] && rate="1kbit"
+        fi
         tmp="$state/classes.$dev.new"
         if [ -f "$state/classes.$dev" ]; then
             grep -v "class htb $classid " "$state/classes.$dev" > "$tmp" 2>/dev/null || : > "$tmp"

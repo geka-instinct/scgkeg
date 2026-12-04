@@ -190,6 +190,13 @@ export const api = {
   async clearGlobal() {
     return run("qos_engine.sh", ["clear-global"]);
   },
+  // Emergency cleanup (V2-N4): removes the module's own rules and the
+  // policy files that describe them. Manual only, and long-running: the
+  // dashboard button for it waits for PR #4's async job runner, so it
+  // does not freeze the page the way a sync apply used to.
+  async emergencyCleanup() {
+    return run("qos_engine.sh", ["emergency-cleanup"]);
+  },
   async applyGlobalUpload(rate, iface = "") {
     const args = ["apply-global-up", assertRate(rate)];
     const validated = assertInterface(iface);

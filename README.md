@@ -102,8 +102,9 @@ decimals are allowed (`1.5M` = 1536 kbit/s).
 
 | Script | Commands |
 |---|---|
-| `hotspot.sh` | `detect`, `list`, `reconcile`, `status` |
-| `qos_engine.sh` | `capabilities`, `apply-global RATE [IFACE]`, `clear-global`, `apply-global-up RATE [IFACE]`, `clear-global-up`, `apply-device IP RATE [IFACE]`, `remove-device IP`, `apply-device-up IP RATE [IFACE]`, `remove-device-up IP`, `reconcile`, `cleanup`, `status` |
+| `hotspot.sh` | `detect`, `gateway`, `list`, `reconcile`, `status` |
+| `qos_engine.sh` | `capabilities`, `apply-global RATE [IFACE]`, `clear-global`, `apply-global-up RATE [IFACE]`, `clear-global-up`, `apply-device IP RATE [IFACE]`, `remove-device IP`, `apply-device-up IP RATE [IFACE]`, `remove-device-up IP`, `reconcile`, `cleanup`, `emergency-cleanup`, `status` |
+| `connectivity.sh` | `test [GATEWAY] [CLIENT-IP]`, `probe` |
 | `device_manager.sh` | `refresh`, `list`, `apply IP RATE [IFACE]`, `remove IP`, `clear`, `status` |
 | `analytics.sh` | `sample`, `status`, `history raw\|daily`, `prune` |
 | `database.sh` | `init`, `get FILE KEY`, `set FILE KEY VALUE`, `delete FILE KEY`, `list FILE`, `backup`, `repair`, `migrate` |
@@ -147,6 +148,26 @@ re-applies the saved policy only if the live state drifted, and samples
 analytics. Nothing is re-applied while the kernel already matches, so the qdisc
 is not churned and flash is not rewritten every cycle. The loop only writes a
 log line when something actually changed.
+
+**Connection protection & automatic rollback.** Before an apply changes
+anything, the engine snapshots the policy in force (`data/qos.snapshot`),
+then runs a connectivity test (upstream gateway + one reachable client,
+`scripts/connectivity.sh`), applies the policy, verifies the kernel rules by
+read-back, and runs the connectivity test again. If the kernel verification
+fails, or the connectivity test fails when the identical baseline passed,
+the previous policy is restored — policy files and kernel state together,
+under the same lock — and the reason is logged to `data/qos.rollback.log`
+and `data/qos.error`. A failed baseline or an inconclusive test never rolls
+back: the test cannot tell a broken apply from a broken upstream, so the new
+policy stays and the warning is logged. The test proves local reachability
+only, never "the client has internet", and never judges whether a limit
+holds — that is `proof.sh`. `settings.conf: rollback_auto=0` disables
+automatic rollback (warnings only). If restoring the previous policy itself
+fails, the fallback is fail open to no-limit, loudly, and the policy files
+keep describing the previous policy so the next tick retries the restore.
+`qos_engine.sh emergency-cleanup` (manual only) removes the module's own
+rules and the policy files that describe them, and never touches a foreign
+qdisc or filter.
 
 ## WebUI
 

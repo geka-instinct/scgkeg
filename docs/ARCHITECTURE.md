@@ -27,6 +27,7 @@ KernelSU / KernelSU-Next
 scripts/common.sh         paths, logging, validation, rate parsing, tc resolution
 scripts/hotspot.sh        interface selection, neighbour snapshot
 scripts/qos_engine.sh     the only component that runs tc
+scripts/connectivity.sh   local reachability test (gateway + one client)
 scripts/device_manager.sh device records, delegates policy to qos_engine
 scripts/analytics.sh      interface counters, daily aggregates
 scripts/database.sh       versioned KEY=value persistence, backup/repair
@@ -98,6 +99,96 @@ cannot prove it owns.
 (`tc class show`/`tc qdisc show` for the expected rate). Equal state means no
 mutation at all. This replaced a 5 s loop that replaced the qdisc on every tick.
 
+### Connection protection & automatic rollback (V2-N4)
+
+Every user- or timer-initiated apply (the four `apply-*` commands) runs one
+shared guarded sequence, holding the state lock throughout:
+
+```
+snapshot -> baseline connectivity test -> install -> kernel verification
+         -> connectivity test -> commit, or rollback
+```
+
+**Snapshot.** `data/qos.snapshot` is written before any `tc` mutation,
+including before `apply_global` deletes the root qdisc on a previous
+interface. It holds the epoch, trigger, interface, requested rate, verbatim
+copies of the seven policy files (`global.conf`, `qos.devices`,
+`global.up.conf`, `qos.devices.up`, `qos.owner`, `qos.owner.up`,
+`device.bind` — `ABSENT` when a file does not exist) and a capped live
+kernel capture for diagnosis. Single-slot, atomic temp-file + rename,
+mode 0600. `timers.conf` is deliberately not snapshotted or restored: timer
+records are owned by `timers.sh`, and a rollback must never rewrite them.
+The snapshot is engine state, not versioned config: `database.sh`
+backup/repair never touches it, so a stale snapshot can never roll back a
+newer policy. An apply whose snapshot cannot be written is refused.
+
+**Kernel verification vs connectivity verification.** These are separate
+stages with separate verdicts, and the separation is load-bearing. Kernel
+verification is the existing read-back invariant (class rate, filter
+presence, exactly-one-node counts) — unchanged. Connectivity verification
+is `scripts/connectivity.sh test`, two local reachability checks: T1 pings
+the upstream gateway (`hotspot.sh gateway`), T2 pings one REACHABLE client
+from `data/clients.snapshot`. It proves local reachability only — never
+"the client has internet", and never whether a limit holds. A limit
+bypassed by IPA offload passes the connectivity test, correctly: bypass is
+a shaping failure, and `proof.sh` stays the tool that judges it. The test
+is bounded (`ping -c 2 -W 1` per target, one retry after 1 s, a watchdog
+ceiling that kills a hung ping and reports `inconclusive`), because it runs
+inside the 20 s state lock.
+
+**The differential rule.** Rollback fires on (a) kernel-verification
+failure after install, or (b) a connectivity failure when the identical
+baseline passed. A failed baseline or an inconclusive test (no usable
+ping, no gateway, no reachable client, a usage error, a hung ping) never
+rolls back: the test cannot tell a broken apply from a broken upstream, so
+the new policy stays and the warning is logged. `settings.conf:
+rollback_auto=0` disables automatic rollback (warnings only, default 1).
+
+**Rollback.** Restores the policy files from the snapshot first, then the
+kernel state by re-running the normal apply/clear functions with the
+snapshotted rates (never raw `tc` replays), with `SCGKEG_TIMER_INTERNAL=1`
+so no timer record is cancelled or rewritten, then sweeps what the failed
+apply installed that the restore cannot reach (a root qdisc or police
+filter on an interface the previous policy does not cover; a class/filter
+for a device the snapshot has no record for — each deletion gated on proof
+the apply put it there). Files-first ordering matters: if the process dies
+mid-rollback, the next tick's reconcile converges toward the restored
+(previous) policy files, not the bad policy. A rollback that finds the
+live state still matches the snapshot (the apply was refused before any
+mutation, e.g. a foreign qdisc) does nothing and reports the refusal.
+Reconcile's own repairs are not guarded: reconcile re-applies the saved
+policy, which already passed verification when installed.
+
+**If the restore itself fails.** The fallback is fail open to no-limit,
+loudly: the owned kernel rules are cleared and verified gone, `qos.error`
+says the rollback failed and the rules were cleared, and the policy files
+keep describing the previous policy so the next supervisor tick retries
+the restore. This is PROVISIONAL — a safety trade-off (a half-installed
+tree of unknown shape is worse than no shaping), pending the user's
+explicit call.
+
+**Records.** One structured line per rollback in `data/qos.rollback.log`
+(last 50 kept):
+`epoch|trigger|iface|requested_kbps|previous_kbps|reason|baseline|after|restore_ok`.
+The same reason goes to `data/qos.error` (so the WebUI shows it) and to
+`data/scgkeg.log`. `status` prints the last rollback line; `doctor.sh`
+reports it as WARN (a rollback is the module working as designed, never a
+FAIL), checks the connectivity test itself (`connectivity.sh probe`,
+FAIL when ping cannot run), and warns on a snapshot older than the newest
+policy file. The diag bundle includes the snapshot, the rollback log, and
+one run of the connectivity test.
+
+**Emergency cleanup.** `qos_engine.sh emergency-cleanup` (manual only —
+CLI, plus a WebUI API method; the dashboard button waits for PR #4's async
+job runner) is `cleanup()` exposed as a command: remove the module's own
+rules and the policy files that describe them, then verify nothing owned
+remains. It never touches a foreign qdisc or filter, never deletes a
+shared clsact hook, and on failure keeps the state files so a later run
+can retry. The policy files are cleared too: a cleanup the supervisor
+silently re-installs within one tick would be worse than useless. A police
+filter at a module prio that survives the cleanup is foreign and is
+reported, not deleted.
+
 ## Persistence
 
 `/data/adb/ksu/scgkeg`, `0700` directories and `0600` files:
@@ -111,6 +202,8 @@ mutation at all. This replaced a 5 s loop that replaced the qdisc on every tick.
 | `data/qos.devices` | `ip\|kbps\|classid\|iface\|ts` |
 | `data/qos.owner` | `iface`, `root`, `kind` |
 | `data/qos.error` | last failure message |
+| `data/qos.snapshot` | pre-apply snapshot (V2-N4): epoch, trigger, iface, requested rate, verbatim policy files, kernel capture |
+| `data/qos.rollback.log` | one line per rollback / emergency cleanup, last 50 (V2-N4) |
 | `data/clients.snapshot` | `ip\|mac\|state\|iface\|family` |
 | `data/analytics.samples` | `ts\|iface\|rx\|tx`, 24 h retention |
 | `data/analytics.daily` | `day\|iface\|rx_bytes\|tx_bytes`, 30 d retention |

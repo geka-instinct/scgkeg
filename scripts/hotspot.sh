@@ -497,6 +497,9 @@ case "${1:-reconcile}" in
     detect)
         select_iface || exit 1
         ;;
+    gateway)
+        upstream_gateway || exit 1
+        ;;
     list)
         iface=$(select_iface) || exit 1
         collect_clients "$iface" "$DISCOVERY_TMP" || exit 1
@@ -510,7 +513,7 @@ case "${1:-reconcile}" in
         show_status
         ;;
     *)
-        printf 'Usage: %s {detect|explain|list|reconcile|status}\n' "$0" >&2
+        printf 'Usage: %s {detect|gateway|explain|list|reconcile|status}\n' "$0" >&2
         exit 2
         ;;
 esac
