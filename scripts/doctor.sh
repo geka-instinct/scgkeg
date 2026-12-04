@@ -47,7 +47,7 @@ check_root() {
 
 check_files() {
     missing=""
-    for script in common.sh hotspot.sh qos_engine.sh device_manager.sh timers.sh proof.sh offload.sh analytics.sh database.sh doctor.sh; do
+    for script in common.sh hotspot.sh qos_engine.sh device_manager.sh timers.sh proof.sh offload.sh analytics.sh database.sh doctor.sh discovery.sh; do
         [ -f "$ROOTDIR/scripts/$script" ] || missing="$missing $script"
     done
     if [ -z "$missing" ]; then ok scripts "all worker scripts present in $ROOTDIR/scripts"; else bad scripts "missing:$missing"; fi
@@ -304,10 +304,25 @@ check_offload() {
 }
 
 check_env() {
-    ok kernel "$(uname -r 2>/dev/null)"
+    # The recorded environment (C-C1): measure once when there is no
+    # record yet, then report the recorded facts — never bare uname or
+    # getprop (audit 3.2). The interface is known by now, so the record
+    # also carries that interface's MTU when it is first measured.
+    if [ ! -f "$SCGKEG_ENVIRONMENT_FILE" ]; then
+        scgkeg_run "$ROOTDIR/scripts/discovery.sh" detect "$iface" >/dev/null 2>&1 || true
+    fi
+    ok kernel "$(env_value kernel_release) (GKI: $(env_value kernel_gki))"
+    ok android "$(env_value android_release) / sdk $(env_value sdk)"
+    ok soc "$(env_value soc) (sources: $(env_value soc_sources); agree: $(env_value soc_agree))"
+    ok wifi-driver "$(env_value wifi_driver) / $(env_value wifi_chipset) (sources: $(env_value wifi_driver_sources))"
+    ok root-manager "$(env_value root_manager) $(env_value root_manager_version)"
+    ok tc "$(env_value tc_path) $(env_value tc_version_raw) (kind: $(env_value tc_kind))"
+    ok pagesize "$(env_value pagesize)"
     if command -v getenforce >/dev/null 2>&1; then ok selinux "$(getenforce 2>/dev/null)"; fi
-    ok android "$(getprop ro.build.version.release 2>/dev/null) / sdk $(getprop ro.build.version.sdk 2>/dev/null)"
 }
+
+# One recorded environment value (C-C1), or empty when there is no record.
+env_value() { scgkeg_get_config "$SCGKEG_ENVIRONMENT_FILE" "$1" 2>/dev/null; }
 
 printf 'SCGKEG doctor — module %s\n' "$ROOTDIR"
 printf 'State: %s\n\n' "$SCGKEG_STATE_DIR"

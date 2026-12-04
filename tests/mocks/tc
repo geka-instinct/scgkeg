@@ -60,6 +60,12 @@ ingress_parent() {
 }
 
 case "$obj:$action" in
+    -V:)
+        # `tc -V` prints the iproute2 snapshot version (the reference
+        # device's tc reports iproute2-ss171113).
+        printf 'tc utility, iproute2-ss171113\n'
+        exit 0
+        ;;
     qdisc:show)
         if [ -z "$dev" ]; then printf 'qdisc noqueue 0: root\n'; exit 0; fi
         if [ -f "$state/qdisc.$dev" ]; then cat "$state/qdisc.$dev"; else printf 'qdisc fq_codel 0: root refcnt 2 limit 10240p\n'; fi

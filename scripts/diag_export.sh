@@ -181,6 +181,12 @@ printf '\nksu dir:\n' >> "$DIAG_TMP"
 # 3. module state and configuration
 # ---------------------------------------------------------------------------
 diag_section "Module state"
+# The recorded runtime environment (C-C1): measure once when there is no
+# record yet, so the bundle always carries data/environment even on a
+# device where doctor.sh has never run.
+if [ ! -f "$SCGKEG_DATA_DIR/environment" ]; then
+    "$SCGKEG_SH" "$SCGKEG_ROOT/scripts/discovery.sh" detect >/dev/null 2>&1 || true
+fi
 diag_run "state tree" "$SCGKEG_LS" -laR "$SCGKEG_STATE_DIR"
 
 if [ -d "$SCGKEG_CONFIG_DIR" ]; then
