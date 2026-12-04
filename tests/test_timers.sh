@@ -48,6 +48,48 @@ run_script qos_engine.sh apply-global 700 wlan1 >/dev/null 2>&1
 [ -f "$D/timers.conf" ] && fail "manual change left the timer" || pass "a manual global change cancels the timer"
 assert_contains "$(classes)" "700Kbit" "manual rate kept"
 
+# --- a timed limit set after an expired one uses the LIVE limit ------------
+# The old previous() reused the previous limit of a timer record that had
+# already expired but had not been consumed by the tick yet: timer 1 (512
+# for 60s, previous=256) expired without a restore, and a second timer set
+# afterwards inherited previous=256 although the live limit was 512. Only
+# a record that is still running lends its previous limit; an expired one
+# is ignored and the live limit becomes the new previous.
+run_script qos_engine.sh apply-global 256 wlan1 >/dev/null 2>&1
+run_script timers.sh global 512 10m >/dev/null 2>&1
+assert_contains "$(cat "$D/timers.conf")" "|restore|256" "first timer records the limit it replaces"
+past=$(( $(date +%s) - 5 ))
+sed -i "s/^global|global|[0-9]*|/global|global|$past|/" "$D/timers.conf"
+run_script timers.sh global 128 10m >/dev/null 2>&1
+assert_contains "$(cat "$D/timers.conf")" "|restore|512" "re-timing after expiry records the live limit, not the stale previous"
+past=$(( $(date +%s) - 5 ))
+sed -i "s/^global|global|[0-9]*|/global|global|$past|/" "$D/timers.conf"
+run_script timers.sh tick
+assert_contains "$(classes)" "512Kbit" "expiry of the re-timed limit restores the live limit"
+[ -f "$D/timers.conf" ] && fail "expired record left behind" || pass "expired record removed after re-time"
+# The same stale-previous rule applies to device timers: the live device
+# limit at re-time is the expired timer's rate (100), not the limit from
+# before the first timer (300).
+run_script qos_engine.sh apply-device 192.168.43.5 300 wlan1 >/dev/null 2>&1
+run_script timers.sh device 192.168.43.5 100 5m >/dev/null 2>&1
+past=$(( $(date +%s) - 5 ))
+sed -i "s/^device|192.168.43.5|[0-9]*|/device|192.168.43.5|$past|/" "$D/timers.conf"
+run_script timers.sh device 192.168.43.5 80 5m >/dev/null 2>&1
+assert_contains "$(cat "$D/timers.conf")" "|restore|100" "device re-timing after expiry records the live limit"
+run_script timers.sh cancel 192.168.43.5 >/dev/null 2>&1
+
+# --- the expiry restore is logged where the diagnostic bundle looks ------
+# The tick runs in the supervisor, whose log (service.log) the bundle does
+# not include; the restore is also written to the data log (scgkeg.log).
+rm -f "$STATE/log/scgkeg.log"
+run_script qos_engine.sh apply-global 256 wlan1 >/dev/null 2>&1
+run_script timers.sh global 512 10m >/dev/null 2>&1
+past=$(( $(date +%s) - 5 ))
+sed -i "s/^global|global|[0-9]*|/global|global|$past|/" "$D/timers.conf"
+run_script timers.sh tick
+assert_contains "$(cat "$STATE/log/scgkeg.log" 2>/dev/null)" "timer expired: global limit restored to 256kbit/s" "the restore is logged to the data log"
+assert_contains "$(cat "$STATE/log/test.log" 2>/dev/null)" "timer expired: global limit restored to 256kbit/s" "the restore is still logged to the main log"
+
 # --- timed device limit with restore / remove -------------------------------
 run_script qos_engine.sh apply-device 192.168.43.5 300 wlan1 >/dev/null 2>&1
 run_script timers.sh device 192.168.43.5 100 5m >/dev/null 2>&1 && pass "timed device limit set" || fail "timed device failed"

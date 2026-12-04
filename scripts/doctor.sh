@@ -145,6 +145,41 @@ check_ingress() {
     ok tc-ingress "probe filter installed, verified and removed on $iface (ingress policing works)"
 }
 
+check_filter_duplicates() {
+    [ -n "$iface" ] || return
+    scgkeg_tc_ready || return
+    # A pref with several police nodes enforces the OLDEST while the status
+    # reports the newest rate (diag 20261204-094003: three pref-999 nodes,
+    # 256/256/1024, kernel enforcing 256). The doctor used to report 0
+    # warnings on exactly that state; the count and the effective rate
+    # are what make the mismatch visible.
+    dups=$(scgkeg_ingress_duplicates "$iface" 2>/dev/null || true)
+    # shellcheck disable=SC2086
+    for line in $dups; do
+        prio=${line%%|*}; rest=${line#*|}
+        count=${rest%%|*}; rest=${rest#*|}
+        effective=${rest%%|*}; rest=${rest#*|}
+        recorded=${rest%%|*}; rest=${rest#*|}
+        ip=${rest%%|*}
+        if [ -n "$ip" ]; then
+            warn upload-duplicates "pref $prio holds $count police nodes for $ip; effective ${effective:-unknown} kbit/s (recorded ${recorded:-unknown} kbit/s) — re-apply the limit to leave exactly one node"
+        else
+            warn upload-duplicates "pref $prio holds $count police nodes; effective ${effective:-unknown} kbit/s (recorded ${recorded:-unknown} kbit/s) — re-apply the limit to leave exactly one node"
+        fi
+    done
+    edups=$(scgkeg_egress_duplicates "$iface" 2>/dev/null || true)
+    # shellcheck disable=SC2086
+    for line in $edups; do
+        prio=${line%%|*}; rest=${line#*|}
+        count=${rest%%|*}; rest=${rest#*|}
+        effective=${rest%%|*}; rest=${rest#*|}
+        recorded=${rest%%|*}; rest=${rest#*|}
+        ip=${rest%%|*}; rest=${rest#*|}
+        classid=${rest%%|*}
+        warn device-duplicates "pref $prio holds $count filter nodes for $ip (class $classid, ${recorded:-unknown} kbit/s) — re-apply the limit to leave exactly one node"
+    done
+}
+
 check_interface() {
     iface=$(scgkeg_run "$ROOTDIR/scripts/hotspot.sh" detect 2>/dev/null)
     upstream=$(scgkeg_run "$ROOTDIR/scripts/hotspot.sh" status 2>/dev/null | "$SCGKEG_SED" -n 's/^Upstream (default route): //p' | head -1)
@@ -282,6 +317,7 @@ check_tools
 check_tc
 check_interface
 check_ingress
+check_filter_duplicates
 check_qdisc
 check_policy
 check_offload

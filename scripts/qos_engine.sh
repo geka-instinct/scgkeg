@@ -502,6 +502,52 @@ ingress_global_prio_taken() (
     printf '%s\n' "$listing" | "$SCGKEG_GREP" -Eqi "(pref|prio)[[:space:]]+$SCGKEG_INGRESS_GLOBAL_PRIO([[:space:]]|$)"
 )
 
+# Install one upload police filter. The caller deletes the module's old
+# node at the pref first: a `filter replace` without a handle creates a
+# NEW u32 node instead of replacing the old one, so a plain replace
+# stacks duplicates. `filter add` is also the form verified on-device
+# (v1.3.4 only verified `add`); after the pre-delete the pref is empty,
+# so `add` cannot fail with EEXIST.
+install_global_up_filter() (
+    iface="$1"; kbps="$2"; burst="$3"
+    scgkeg_set_ingress_parent "$iface"
+    # shellcheck disable=SC2086
+    scgkeg_tc filter add dev "$iface" $SCGKEG_INGRESS_PARENT protocol ip \
+        prio "$SCGKEG_INGRESS_GLOBAL_PRIO" u32 match u32 0 0 \
+        police rate "${kbps}kbit" burst "$burst" drop 2>"$ERROR_FILE"
+)
+
+install_device_up_filter() (
+    iface="$1"; prio="$2"; address="$3"; kbps="$4"; burst="$5"
+    scgkeg_set_ingress_parent "$iface"
+    # shellcheck disable=SC2086
+    scgkeg_tc filter add dev "$iface" $SCGKEG_INGRESS_PARENT protocol ip \
+        prio "$prio" u32 match ip src "$address"/32 \
+        police rate "${kbps}kbit" burst "$burst" drop 2>"$ERROR_FILE"
+)
+
+# True when the catch-all pref holds exactly one police node and it
+# carries the requested rate. The old check (any node matches) passed
+# with three stacked nodes while the kernel enforced the oldest.
+ingress_global_single() (
+    iface="$1"; kbps="$2"
+    [ "$(scgkeg_ingress_police_count "$iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" 2>/dev/null)" = "1" ] || return 1
+    ingress_global_matches "$iface" "$kbps"
+)
+
+# True when the device pref holds exactly one police node, it matches the
+# device address, and it carries the requested rate.
+ingress_device_single() (
+    iface="$1"; prio="$2"; address="$3"; kbps="$4"
+    [ "$(scgkeg_ingress_police_count "$iface" "$prio" 2>/dev/null)" = "1" ] || return 1
+    rate=$(scgkeg_ingress_first_rate_kbit "$iface" "$prio" 2>/dev/null || true)
+    [ -n "$rate" ] && [ "$rate" = "$kbps" ] || return 1
+    scgkeg_set_ingress_parent "$iface"
+    # shellcheck disable=SC2086
+    scgkeg_tc filter show dev "$iface" $SCGKEG_INGRESS_PARENT 2>/dev/null | \
+        "$SCGKEG_GREP" -q "src $address"
+)
+
 apply_global_up() (
     rate="$1"
     iface="${2:-$(ingress_iface_from_state 2>/dev/null || true)}"
@@ -526,16 +572,32 @@ apply_global_up() (
     fi
 
     burst=$(scgkeg_police_burst_bytes "$kbps")
-    # shellcheck disable=SC2086
-    scgkeg_tc filter replace dev "$iface" $SCGKEG_INGRESS_PARENT protocol ip \
-        prio "$SCGKEG_INGRESS_GLOBAL_PRIO" u32 match u32 0 0 \
-        police rate "${kbps}kbit" burst "$burst" drop 2>"$ERROR_FILE" || {
+    # Delete-then-add. A `filter replace` without a handle creates a NEW
+    # u32 node instead of replacing the old one: three applies left three
+    # pref-999 nodes on-device (256, 256, 1024) and the kernel enforced the
+    # oldest, 256, while the status reported 1024. The foreign-filter
+    # guard above has already refused when the slot is not ours, so this
+    # delete only ever removes our own node; deleting a filter that is
+    # already gone is expected (EINVAL) and is ignored.
+    scgkeg_ingress_del "$iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" 2>/dev/null || true
+    if ! install_global_up_filter "$iface" "$kbps" "$burst"; then
         write_error "failed to install upload police filter on $iface: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
         return 1
-    }
-    if ! ingress_global_matches "$iface" "$kbps"; then
-        write_error "verification failed: upload police filter on $iface does not show ${kbps}kbit"
-        return 1
+    fi
+    if ! ingress_global_single "$iface" "$kbps"; then
+        # The pre-delete should have left the pref empty. If a duplicate
+        # survived it, clear the pref and install once more before giving
+        # up, instead of reporting a limit the kernel does not enforce.
+        scgkeg_log "upload police filter on $iface pref $SCGKEG_INGRESS_GLOBAL_PRIO is not a single ${kbps}kbit node; reinstalling once"
+        scgkeg_ingress_del "$iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" 2>/dev/null || true
+        if ! install_global_up_filter "$iface" "$kbps" "$burst"; then
+            write_error "failed to reinstall upload police filter on $iface: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
+            return 1
+        fi
+        if ! ingress_global_single "$iface" "$kbps"; then
+            write_error "verification failed: upload police filter on $iface is not a single ${kbps}kbit node at pref $SCGKEG_INGRESS_GLOBAL_PRIO"
+            return 1
+        fi
     fi
 
     save_owner_up "$iface" || { write_error "could not save upload ownership state"; return 1; }
@@ -550,17 +612,31 @@ TS=$(scgkeg_now)" || return 1
     return 0
 )
 
-# True when no filter at a prio this module owns (10-99 per-device, 999
-# catch-all) is left on the ingress hook. Filters at other prios belong to
-# Android or another tool and are left alone.
-ingress_police_filters_gone() (
+# True when none of the module's RECORDED upload filters remains on the
+# ingress hook of IFACE: the per-device prios recorded for that interface
+# plus the catch-all 999 when IFACE is the owner interface in $2. A
+# foreign filter at a module prio (10-99, 999) no longer blocks the
+# verification: it is not ours to delete, and the old check (any filter
+# in 10-99/999) made cleanup fail — and keep the module's state files —
+# whenever another tool owned a filter in that range.
+ingress_recorded_filters_gone() (
     iface="$1"
+    owner="${2:-}"
     scgkeg_valid_iface "$iface" || return 1
     scgkeg_set_ingress_parent "$iface"
     # shellcheck disable=SC2086
     listing=$(scgkeg_tc filter show dev "$iface" $SCGKEG_INGRESS_PARENT 2>/dev/null | scgkeg_strip_noise)
     [ -n "$listing" ] || return 0
-    printf '%s\n' "$listing" | "$SCGKEG_GREP" -Eqi "(pref|prio)[[:space:]]+([1-9][0-9]|999)([[:space:]]|$)" && return 1
+    if [ -f "$DEVICE_UP_FILE" ]; then
+        while IFS='|' read -r dip dkbps dprio dif dts; do
+            [ "$dif" = "$iface" ] || continue
+            [ -n "$dprio" ] || continue
+            printf '%s\n' "$listing" | "$SCGKEG_GREP" -Eqi "(pref|prio)[[:space:]]+$dprio([[:space:]]|$)" && return 1
+        done < "$DEVICE_UP_FILE"
+    fi
+    if [ "$owner" = "$iface" ]; then
+        printf '%s\n' "$listing" | "$SCGKEG_GREP" -Eqi "(pref|prio)[[:space:]]+$SCGKEG_INGRESS_GLOBAL_PRIO([[:space:]]|$)" && return 1
+    fi
     return 0
 )
 
@@ -618,7 +694,7 @@ remove_owned_upload_filters() (
         [ -n "$dif" ] || continue
         scgkeg_iface_exists "$dif" || continue
         ingress_present "$dif" || continue
-        if ! ingress_police_filters_gone "$dif"; then
+        if ! ingress_recorded_filters_gone "$dif" "$owner"; then
             write_error "upload police filters still present on $dif after removal"
             "$SCGKEG_RM" -f "$ifaces_list" 2>/dev/null || true
             return 1
@@ -700,18 +776,26 @@ apply_device_up() (
     [ -n "$prio" ] || prio=$(device_up_alloc_prio) || { write_error "no free upload filter slot available"; return 1; }
     burst=$(scgkeg_police_burst_bytes "$kbps")
 
-    # shellcheck disable=SC2086
-    scgkeg_tc filter replace dev "$iface" $SCGKEG_INGRESS_PARENT protocol ip \
-        prio "$prio" u32 match ip src "$address"/32 \
-        police rate "${kbps}kbit" burst "$burst" drop 2>"$ERROR_FILE" || {
+    # Delete-then-add, like the global upload filter: a `filter replace`
+    # without a handle stacks a new node per apply instead of replacing
+    # the old one. The prio comes from this module's own record, so the
+    # delete only ever removes our own node for this device.
+    scgkeg_ingress_del "$iface" "$prio" 2>/dev/null || true
+    if ! install_device_up_filter "$iface" "$prio" "$address" "$kbps" "$burst"; then
         write_error "failed to install upload filter for $address: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
         return 1
-    }
-    # shellcheck disable=SC2086
-    if ! scgkeg_tc filter show dev "$iface" $SCGKEG_INGRESS_PARENT 2>/dev/null | \
-        "$SCGKEG_GREP" -q "src $address"; then
-        write_error "verification failed: no upload filter on $iface matches $address"
-        return 1
+    fi
+    if ! ingress_device_single "$iface" "$prio" "$address" "$kbps"; then
+        scgkeg_log "upload filter for $address on $iface prio $prio is not a single ${kbps}kbit node; reinstalling once"
+        scgkeg_ingress_del "$iface" "$prio" 2>/dev/null || true
+        if ! install_device_up_filter "$iface" "$prio" "$address" "$kbps" "$burst"; then
+            write_error "failed to reinstall upload filter for $address: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
+            return 1
+        fi
+        if ! ingress_device_single "$iface" "$prio" "$address" "$kbps"; then
+            write_error "verification failed: upload filter on $iface for $address is not a single ${kbps}kbit node at prio $prio"
+            return 1
+        fi
     fi
 
     temp="${DEVICE_UP_FILE}.new.$$"
@@ -820,12 +904,18 @@ apply_device() (
     # protocol ip), so an IPv6 filter would ship untested and could break
     # the IPv4 path it shares. Detection and warning live in doctor.sh and
     # in status(); full IPv6 shaping is still open (CHANGELOG).
-    scgkeg_tc filter replace dev "$iface" parent "$SCGKEG_ROOT_HANDLE" protocol ip prio "$minor" u32 \
-        match ip dst "$address"/32 flowid "$classid" 2>>"$ERROR_FILE" || {
+    # Delete-then-add for the filter, like the upload side: a `filter
+    # replace` without a handle appends a new u32 node (four identical
+    # nodes at pref 101 were found on-device). The class itself is
+    # replaced in place by classid, so only the filter needs this.
+    # Deleting a filter that is already gone is expected (EINVAL).
+    scgkeg_tc filter del dev "$iface" parent "$SCGKEG_ROOT_HANDLE" prio "$minor" u32 2>/dev/null || true
+    if ! scgkeg_tc filter add dev "$iface" parent "$SCGKEG_ROOT_HANDLE" protocol ip prio "$minor" u32 \
+        match ip dst "$address"/32 flowid "$classid" 2>>"$ERROR_FILE"; then
         scgkeg_tc class del dev "$iface" classid "$classid" 2>/dev/null || true
         write_error "failed to install device filter for $address: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
         return 1
-    }
+    fi
     if ! scgkeg_class_rate_ok "$iface" "$classid" "$kbps"; then
         write_error "verification failed: class $classid on $iface does not carry ${kbps}kbit"
         return 1
@@ -833,6 +923,20 @@ apply_device() (
     if ! scgkeg_filter_has_ip "$iface" "$SCGKEG_ROOT_HANDLE" "$address" "$classid"; then
         write_error "verification failed: no filter on $iface sends $address to $classid"
         return 1
+    fi
+    if [ "$(scgkeg_egress_filter_count "$iface" "$minor" 2>/dev/null)" != "1" ]; then
+        scgkeg_log "device filter for $address on $iface prio $minor is not a single node; reinstalling once"
+        scgkeg_tc filter del dev "$iface" parent "$SCGKEG_ROOT_HANDLE" prio "$minor" u32 2>/dev/null || true
+        scgkeg_tc filter add dev "$iface" parent "$SCGKEG_ROOT_HANDLE" protocol ip prio "$minor" u32 \
+            match ip dst "$address"/32 flowid "$classid" 2>>"$ERROR_FILE" || {
+            scgkeg_tc class del dev "$iface" classid "$classid" 2>/dev/null || true
+            write_error "failed to reinstall device filter for $address: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
+            return 1
+        }
+        if [ "$(scgkeg_egress_filter_count "$iface" "$minor" 2>/dev/null)" != "1" ]; then
+            write_error "verification failed: $address does not have exactly one filter node at pref $minor on $iface"
+            return 1
+        fi
     fi
 
     temp="${DEVICE_FILE}.new.$$"
@@ -859,7 +963,10 @@ reapply_devices() (
         [ -n "$dclass" ] || continue
         scgkeg_tc class replace dev "$iface" parent "1:$SCGKEG_TOTAL_CLASS" classid "$dclass" \
             htb rate "${dkbps}kbit" ceil "${dkbps}kbit" quantum "$SCGKEG_HTB_QUANTUM_BYTES" 2>/dev/null || continue
-        scgkeg_tc filter replace dev "$iface" parent "$SCGKEG_ROOT_HANDLE" protocol ip \
+        # Delete-then-add: a bare `filter replace` stacks a new node per
+        # call, and this runs on every global apply.
+        scgkeg_tc filter del dev "$iface" parent "$SCGKEG_ROOT_HANDLE" prio "${dclass#1:}" u32 2>/dev/null || true
+        scgkeg_tc filter add dev "$iface" parent "$SCGKEG_ROOT_HANDLE" protocol ip \
             prio "${dclass#1:}" u32 match ip dst "$dip"/32 flowid "$dclass" 2>/dev/null || true
     done < "$DEVICE_FILE"
     return 0
@@ -1111,7 +1218,10 @@ reconcile() (
             device_state_ok "$active" "$dip" "$dclass" "$dkbps" && continue
             scgkeg_tc class replace dev "$active" parent "1:$SCGKEG_TOTAL_CLASS" classid "$dclass" \
                 htb rate "${dkbps}kbit" ceil "${dkbps}kbit" quantum "$SCGKEG_HTB_QUANTUM_BYTES" 2>/dev/null || continue
-            scgkeg_tc filter replace dev "$active" parent "$SCGKEG_ROOT_HANDLE" protocol ip \
+            # Delete-then-add: a bare `filter replace` stacks a new node
+            # per repair cycle instead of replacing the lost one.
+            scgkeg_tc filter del dev "$active" parent "$SCGKEG_ROOT_HANDLE" prio "${dclass#1:}" u32 2>/dev/null || true
+            scgkeg_tc filter add dev "$active" parent "$SCGKEG_ROOT_HANDLE" protocol ip \
                 prio "${dclass#1:}" u32 match ip dst "$dip"/32 flowid "$dclass" 2>/dev/null || true
             if device_state_ok "$active" "$dip" "$dclass" "$dkbps"; then
                 scgkeg_log "device policy restored: ip=$dip class=$dclass rate=${dkbps}kps iface=$active"
@@ -1173,6 +1283,17 @@ status() (
         scgkeg_tc class show dev "$active" 2>/dev/null | "$SCGKEG_SED" -n '1,20p'
         printf 'Filters:\n'
         scgkeg_tc filter show dev "$active" parent "$SCGKEG_ROOT_HANDLE" 2>/dev/null | "$SCGKEG_SED" -n '1,20p'
+        edups=$(scgkeg_egress_duplicates "$active" 2>/dev/null || true)
+        # shellcheck disable=SC2086
+        for line in $edups; do
+            prio=${line%%|*}; rest=${line#*|}
+            count=${rest%%|*}; rest=${rest#*|}
+            effective=${rest%%|*}; rest=${rest#*|}
+            recorded=${rest%%|*}; rest=${rest#*|}
+            ip=${rest%%|*}; rest=${rest#*|}
+            classid=${rest%%|*}
+            printf 'Device duplicates: WARNING — %s filter nodes at pref %s for %s (class %s, %s kbit/s)\n' "$count" "$prio" "$ip" "$classid" "${recorded:-unknown}"
+        done
     else
         printf 'Verified state: unavailable\n'
     fi
@@ -1183,6 +1304,24 @@ status() (
             scgkeg_set_ingress_parent "$active"
             # shellcheck disable=SC2086
             scgkeg_tc filter show dev "$active" $SCGKEG_INGRESS_PARENT 2>/dev/null | "$SCGKEG_SED" -n '1,12p'
+            # A pref with more than one police node enforces the OLDEST
+            # node while the status reports the newest rate: say so with
+            # the count and the effective rate instead of showing the
+            # listing and letting the reader guess.
+            dups=$(scgkeg_ingress_duplicates "$active" 2>/dev/null || true)
+            # shellcheck disable=SC2086
+            for line in $dups; do
+                prio=${line%%|*}; rest=${line#*|}
+                count=${rest%%|*}; rest=${rest#*|}
+                effective=${rest%%|*}; rest=${rest#*|}
+                recorded=${rest%%|*}; rest=${rest#*|}
+                ip=${rest%%|*}
+                if [ -n "$ip" ]; then
+                    printf 'Upload duplicates: WARNING — %s police nodes at pref %s for %s; effective %s kbit/s (recorded %s kbit/s)\n' "$count" "$prio" "$ip" "${effective:-unknown}" "${recorded:-unknown}"
+                else
+                    printf 'Upload duplicates: WARNING — %s police nodes at pref %s; effective %s kbit/s (recorded %s kbit/s)\n' "$count" "$prio" "${effective:-unknown}" "${recorded:-unknown}"
+                fi
+            done
         else
             printf 'Ingress qdisc: none\n'
         fi

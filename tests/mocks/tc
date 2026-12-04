@@ -151,11 +151,15 @@ case "$obj:$action" in
         # kernel: `filter show dev IF ingress` lists either one.
         if ingress_parent "$parent" || [ "$ingress" = "1" ]; then
             file="$state/ingressfilters.$dev"
-            if [ -f "$file" ]; then
-                grep -v "pref $prio " "$file" > "$file.new" 2>/dev/null || : > "$file.new"
-            else
-                : > "$file.new"
-            fi
+            # The kernel creates a NEW u32 node for a `filter replace`
+            # without an explicit handle: it does not replace the node
+            # already sitting at that pref. On-device, three
+            # apply-global-up calls left three pref-999 police nodes
+            # (256, 256, 1024 kbit/s) and the kernel enforced the
+            # oldest. The mock appends like the kernel; the engine has
+            # to delete before adding if it wants exactly one node.
+            : > "$file.new" 2>/dev/null || true
+            [ -f "$file" ] && cat "$file" >> "$file.new" 2>/dev/null
             if [ "$all_match" = "1" ]; then
                 match="u32 match u32 0x0 0x0"
             else
@@ -167,11 +171,12 @@ case "$obj:$action" in
             exit 0
         fi
         tmp="$state/filters.$dev.new"
-        if [ -f "$state/filters.$dev" ]; then
-            grep -v "pref $prio " "$state/filters.$dev" > "$tmp" 2>/dev/null || : > "$tmp"
-        else
-            : > "$tmp"
-        fi
+        # Same kernel behaviour on the egress side: a `filter replace`
+        # without a handle appends a new node at the pref (four identical
+        # nodes at pref 101 were seen on-device). Appending here is what
+        # makes the duplicate-node regression tests fail on the old engine.
+        : > "$tmp" 2>/dev/null || true
+        [ -f "$state/filters.$dev" ] && cat "$state/filters.$dev" >> "$tmp" 2>/dev/null
         # Real tc prints a u32 match as hex unless pretty mode (-p) is on.
         addr=${dst%%/*}
         if [ "$pretty" = "1" ]; then
