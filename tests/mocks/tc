@@ -200,8 +200,9 @@ case "$obj:$action" in
                     src=$(printf '%s' "$line" | awk '{ for (i=1;i<=NF;i++) if ($i=="src") print $(i+1) }')
                     rate=$(printf '%s' "$line" | awk '{ for (i=1;i<=NF;i++) if ($i=="rate") print $(i+1) }')
                     burst=$(printf '%s' "$line" | awk '{ for (i=1;i<=NF;i++) if ($i=="burst") print $(i+1) }')
-                    bytes=$(awk -v p="$pref" '$1 == p { print $2 }' "$state/ingressstats.$dev" 2>/dev/null)
-                    drops=$(awk -v p="$pref" '$1 == p { print $3 }' "$state/ingressstats.$dev" 2>/dev/null)
+                      bytes=$(awk -v p="$pref" '{ gsub("[|]", " "); if ($1 == p) print $2 }' "$state/ingressstats.$dev" 2>/dev/null)
+                      pkts=$(awk -v p="$pref" '{ gsub("[|]", " "); if ($1 == p) print (NF >= 4 ? $3 : 10) }' "$state/ingressstats.$dev" 2>/dev/null)
+                    drops=$(awk -v p="$pref" '{ gsub("[|]", " "); if ($1 == p) print (NF >= 4 ? $4 : $3) }' "$state/ingressstats.$dev" 2>/dev/null)
                     printf 'filter protocol ip pref %s u32 chain 0\n' "$pref"
                     printf 'filter protocol ip pref %s u32 chain 0 fh 800::800 order 2048 key ht 800 bkt 0 terminal flowid ??? not_in_hw\n' "$pref"
                     if [ -n "$src" ]; then
@@ -212,7 +213,7 @@ case "$obj:$action" in
                     fi
                     printf ' police 0x1 rate %s burst %s mtu 2Kb action drop overhead 0b\n' "$rate" "$burst"
                     printf '\tref 1 bind 1\n'
-                    [ -n "$bytes" ] && printf ' Sent %s bytes 10 pkt (dropped %s, overlimits 0 requeues 0)\n' "$bytes" "${drops:-0}"
+                    [ -n "$bytes" ] && printf ' Sent %s bytes %s pkt (dropped %s, overlimits 0 requeues 0)\n' "$bytes" "${pkts:-10}" "${drops:-0}"
                 done < "$state/ingressfilters.$dev"
                 exit 0
             fi
