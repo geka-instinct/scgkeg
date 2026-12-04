@@ -98,6 +98,21 @@ cannot prove it owns.
 (`tc class show`/`tc qdisc show` for the expected rate). Equal state means no
 mutation at all. This replaced a 5 s loop that replaced the qdisc on every tick.
 
+### Timer restore promptness
+
+The supervisor only runs `timers.sh tick` once per cycle (default INTERVAL
+30 s), so a restore could fire up to ~30 s after expiry. The tick cadence
+is deliberately not shortened (battery/CPU on a phone). Instead, storing a
+timed limit arms a detached one-shot waker (`timers.sh _wake`) that sleeps
+until that timer's absolute expiry and then ticks once, so the restore
+fires within a second or two. The tick stays the authority and the backstop:
+if the waker dies (reboot, kill) or the state lock is busy when it wakes,
+the tick still expires the timer on its next cycle. The waker takes the
+lock only after its sleep, never across it, and is spawned with the
+inherited `SCGKEG_LOCK_HELD` flag cleared so its tick runs under a lock it
+took itself. A waker whose timer was removed early, or re-timed to a later
+expiry, finds nothing due and is a no-op; it never re-arms itself.
+
 ## Persistence
 
 `/data/adb/ksu/scgkeg`, `0700` directories and `0600` files:

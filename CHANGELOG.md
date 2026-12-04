@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A timed limit now restores within ~1-2 s of expiry instead of up to
+  ~30 s late.** Diagnostic `scgkeg-diag-20261204-094003` showed a global
+  timer (512 kbit/s for 60 s, previous 256) that expired 09:36:41 while the
+  limit was still 512 at 09:37:06: the supervisor only runs `timers.sh
+  tick` once per cycle (default INTERVAL 30 s), so the restore could only
+  fire at the next tick, racing the user's manual intervention at 09:37:13.
+  Shortening the tick cadence was rejected (battery/CPU on a phone), so
+  `store()` now arms a detached one-shot waker per timed set: it sleeps
+  until the timer's expiry and then runs `timers.sh _wake`, which ticks
+  once. The supervisor tick stays the authority and the backstop — timer
+  records are absolute epochs, so if the waker dies (reboot, kill) or the
+  state lock is busy when it wakes, the tick still expires the timer on
+  its next cycle, exactly as before. The waker takes the lock only after
+  its sleep (never across it, so it cannot block other operations), is
+  spawned with the inherited `SCGKEG_LOCK_HELD` flag cleared so its tick
+  runs under a lock it took itself, exits after one tick, and is a no-op
+  when the timer was removed early or re-timed to a later expiry. Restore
+  semantics are unchanged (PR #3's previous-inheritance fix stands).
+
 ## v1.3.5 — duplicate u32 nodes, timer previous, update.json automation
 
 ### Fixed
