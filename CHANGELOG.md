@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Upload capability probe (U1 — Phase 1, Universal Discovery Engine).**
+  `scripts/datapath_probe.sh` measures whether the installed upload
+  police actually sees the client upload, by comparing counters over a
+  30 s window (police Sent bytes vs hotspot interface TX bytes, with
+  upstream egress Sent and police drops as supporting numbers), and
+  records the verdict in `data/offload.probe`: `enforced` (police sees
+  ≥80% of the upload), `bypassed` (<50%), `partial` (50–80%, with the
+  fraction — never claimed as enforcement), or `inconclusive` (idle
+  traffic or a counter reset mid-window — the window is discarded, never
+  a verdict from an empty window). `doctor.sh probe-upload [PREF]
+  [WINDOW]` runs it on demand; the supervisor runs it once automatically
+  after an upload limit is applied and a client is connected
+  (backgrounded, so it never blocks an apply); the last result is shown
+  by `doctor.sh` and included in the diagnostic bundle. The probe is
+  read-only and installs nothing; the police pref is an input (command
+  line, `data/offload.pref`, or the installed default), not an
+  assumption. On-device verification is still pending: the verdicts have
+  only been exercised against mocked counters (`tests/test_probe.sh`),
+  not against live client traffic on a phone.
+
 ## v1.3.5 — duplicate u32 nodes, timer previous, update.json automation
 
 ### Fixed
