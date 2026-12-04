@@ -72,7 +72,14 @@ read_counters() {
 }
 
 today() {
-    "$SCGKEG_DATE" '+%Y-%m-%d' 2>/dev/null || printf 'unknown'
+    # UTC day, via the single definition in common.sh (scgkeg_epoch_ymd):
+    # the old local `date '+%Y-%m-%d'` folded a sample taken at 00:30 local
+    # (UTC+2) into the wrong day — it is 22:30 UTC the previous day, and the
+    # log line for the same instant carries the UTC date. Returns 'unknown'
+    # when the clock cannot be read, as before.
+    now=$(scgkeg_now 2>/dev/null || true)
+    scgkeg_valid_uint "$now" || { printf 'unknown\n'; return 0; }
+    scgkeg_epoch_ymd "$now" 2>/dev/null || printf 'unknown\n'
 }
 
 # Fold deltas into one row per day+interface instead of appending a row per

@@ -27,6 +27,16 @@ else
     pass "no GNU-only date parsing"
 fi
 
+# C-C12: log timestamps must be UTC. A log call without -u would reintroduce
+# the midnight disagreement between logs (local) and day boundaries (UTC).
+# (diag_export.sh is exempt: its stamp carries an explicit %z offset.)
+if grep -R -n -e "SCGKEG_DATE\" '+%Y-%m-%d %H:%M:%S'" -e "date '+%Y-%m-%d %H:%M:%S'" \
+        "$PROJECT_ROOT/scripts" "$PROJECT_ROOT"/*.sh >/dev/null 2>&1; then
+    fail "local-time log format found (log timestamps must use date -u)"
+else
+    pass "all log timestamps use UTC"
+fi
+
 if grep -R -n 'innerHTML *= *`[^`]*\${' "$PROJECT_ROOT"/webroot/js >/dev/null 2>&1; then
     fail "innerHTML receives interpolated data (HTML injection risk)"
 else

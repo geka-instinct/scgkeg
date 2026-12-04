@@ -127,6 +127,21 @@ appends a raw sample, folds the delta into today's row for that interface, and
 prunes at most once an hour. Interface totals are never presented as per-device
 usage.
 
+## Time base
+
+All timestamps are UTC; all day boundaries are UTC.
+
+Log lines (`scgkeg_log`, the lifecycle scripts' `log()`, the timer expiry
+log), `analytics.sh today()`, the doctor's log-error check and `fmt_epoch`
+all use the same UTC day, defined once by `scgkeg_epoch_ymd()` (UTC by
+arithmetic — toybox `date` has no portable epoch-to-day option). Before this
+unification the logs used local time while the day boundaries were UTC, so
+near midnight the components disagreed: an event at 00:30 local (UTC+2) was
+logged under the local date but belonged to the previous UTC day, and
+analytics folded it into the wrong day. There is no timezone configuration
+option; on the reference device (UTC+2) log timestamps now read two hours
+earlier than before, which is the fix, not a regression.
+
 ## WebUI contract
 
 `api.js` resolves the module directory (`/data/adb/modules/scgkeg`, falling back

@@ -33,7 +33,7 @@ fi
 mkdir -p "$RUN_DIR" "$LOG_DIR" 2>/dev/null || true
 
 log() {
-    printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" "$*" >> "$LOG_FILE" 2>/dev/null || true
+    printf '[%s] %s\n' "$(date -u '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" "$*" >> "$LOG_FILE" 2>/dev/null || true
 }
 
 run_sh() {
@@ -88,7 +88,7 @@ if [ "$CLEANUP_OK" = "1" ]; then
         log "WARNING: could not remove persistent state directory $STATE_DIR"
     fi
 else
-    printf 'cleanup failed at %s\n' "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" > "$RUN_DIR/cleanup.pending" 2>/dev/null || true
+    printf 'cleanup failed at %s\n' "$(date -u '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" > "$RUN_DIR/cleanup.pending" 2>/dev/null || true
     log "state kept at $STATE_DIR because traffic-control cleanup did not complete; reinstall and run cleanup again"
 fi
 
