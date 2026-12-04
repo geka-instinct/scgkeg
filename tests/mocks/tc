@@ -190,7 +190,23 @@ case "$obj:$action" in
         ;;
     filter:show)
         if ingress_parent "$parent" || [ "$ingress" = "1" ]; then
-            [ -f "$state/ingressfilters.$dev" ] && cat "$state/ingressfilters.$dev"
+            if [ -f "$state/ingressfilters.$dev" ]; then
+                if [ "$stats" = "1" ] && [ -f "$state/ingressstats.$dev" ]; then
+                    # `tc -s filter show dev IF ingress` prints the police
+                    # counters per node (bytes / packets / drops): the diag
+                    # needs them to tell a bypassed filter from a broken
+                    # rate. Counters live in ingressstats.$dev, one
+                    # `pref|bytes|packets|dropped` line per node.
+                    while IFS= read -r line; do
+                        printf '%s\n' "$line"
+                        _pref=$(printf '%s' "$line" | sed -n 's/.*pref \([0-9][0-9]*\).*/\1/p')
+                        _s=$(awk -v p="$_pref" -F'|' '$1 == p { print $2, $3, $4 }' "$state/ingressstats.$dev" 2>/dev/null)
+                        [ -n "$_s" ] && printf ' Sent %s bytes %s pkt (dropped %s, overlimits 0 requeues 0)\n' $_s
+                    done < "$state/ingressfilters.$dev"
+                else
+                    cat "$state/ingressfilters.$dev"
+                fi
+            fi
             exit 0
         fi
         [ -f "$state/filters.$dev" ] && cat "$state/filters.$dev"

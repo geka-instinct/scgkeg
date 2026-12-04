@@ -224,15 +224,22 @@ that path. So nothing in this module ever says offload is "confirmed off".
 What it does say, in `offload.sh status`, in `doctor.sh` and in `proof.sh`:
 
 - `Confirmed: no — software cannot confirm; run proof.sh`.
-- When the setting was changed (`data/offload.changed`: epoch plus the
-  dmesg timestamp of the last IPA enable line at that moment) and when the
-  hotspot last started (`run/hotspot_started`, written by `hotspot.sh
-  reconcile` on a new interface).
+- When the setting was changed (`data/offload.changed`: epoch, the value
+  that was set, plus the dmesg timestamp of the last IPA enable line at
+  that moment) and when the hotspot last started (`run/hotspot_started`,
+  written by `hotspot.sh reconcile` on a new interface).
 - A `restart hotspot` warning when an IPA `enable=1` line appears in dmesg
   after the guard was set (`offload.sh restart-needed`, exit 0). With no
   change record — set before v1.3.3-mv1, or set by hand — any IPA line in
   the log triggers the same warning, because the setting only takes effect
   when the hotspot next starts.
+
+The guard is re-asserted by `qos_engine.sh reconcile` on every supervisor
+cycle, so a hotspot restart is covered within one cycle while limits exist
+(`ensure` is silent while the setting is already 1). When `ensure` cannot
+set the value it logs what the `settings` command actually said — the
+observed value, the put exit status and output, and the read-back result —
+instead of one bare warning.
 
 The Measure verdict (`proof.sh`) is the only confirmation that a limit
 holds: packets counted in the class at or below the limit. A "holding"

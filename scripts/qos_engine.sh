@@ -1238,6 +1238,12 @@ reconcile() (
             apply_global_up "$up_rate" "$active" >/dev/null 2>&1 || true
         fi
     fi
+    # The IPA offload path is switched on when the hotspot starts, before
+    # any limit is applied — so a restart can leave the setting lost while
+    # limits still exist. Re-assert the guard every cycle: ensure() is
+    # silent while the setting is already 1, and only logs when it has to
+    # set, restore or report a failure.
+    offload_guard
     return 0
 )
 

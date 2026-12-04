@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **The offload guard now says why it failed.** Diagnostic `scgkeg-diag-20261204-114309` showed one bare warning — "could not disable tethering hardware offload" — with no way to tell whether the `settings` read, the write or the read-back had failed: both commands discarded their output. `offload.sh ensure` now captures the `settings get`/`put` exit status and output, and the warning carries the observed value, the put result and the read-back result; the success line records the observed value too, and `data/offload.changed` records the value that was set (the diag had no change record at all).
+- **The guard is re-asserted on every supervisor cycle.** The IPA offload path switches on when the hotspot starts, before any limit is applied — so a restart could leave the setting lost while limits still exist, and the guard only ran after an apply/remove. `qos_engine.sh reconcile` now re-asserts the guard; `ensure` is silent while the setting is already 1, so this adds no log lines to a healthy cycle.
+- **The diagnostic bundle now carries the police counters.** The ingress section only read `tc filter show dev IF ingress` (no `-s`), so the police node's packet/byte/drop counters were invisible and a diag could not tell a bypassed filter from a broken rate — exactly the question the 2026-12-04 upload test left open (256 kbit/s installed, fast.com read 5.8 Mbps). The bundle now also dumps `tc -s filter show dev IF ingress` for every interface.
+
 ## v1.3.5 — duplicate u32 nodes, timer previous, update.json automation
 
 ### Fixed

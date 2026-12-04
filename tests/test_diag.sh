@@ -22,6 +22,11 @@ while [ "$i" -le 900 ]; do
     i=$((i + 1))
 done
 
+# The bundle must carry the police counters (`tc -s filter ... ingress`):
+# without them a diag cannot tell a bypassed filter from a broken rate.
+run_script qos_engine.sh apply-global-up 256 wlan1 >/dev/null 2>&1
+printf '999|123456|789|12\n' > "$TC_STATE/ingressstats.wlan1"
+
 out=$(run_script diag_export.sh 2>&1)
 rc=$?
 assert_eq "$rc" "0" "diag_export exits 0"
@@ -41,6 +46,8 @@ assert_contains "$body" "KernelSU v1.0.0-test" "bundle records the root manager 
 assert_contains "$body" "===== Traffic control =====" "bundle has a traffic-control section"
 assert_contains "$body" "tc qdisc dev wlan1" "bundle dumps the qdisc of the hotspot interface"
 assert_contains "$body" "tc filter dev wlan1 (ingress)" "bundle dumps ingress filters"
+assert_contains "$body" "tc -s filter dev wlan1 (ingress counters)" "bundle dumps ingress filter counters"
+assert_contains "$body" "Sent 123456 bytes 789 pkt (dropped 12" "police counters are in the bundle"
 assert_contains "$body" "===== Saved settings =====" "bundle has a saved-settings section"
 assert_contains "$body" "allow_replace_foreign=0" "saved settings are read from the config directory"
 assert_contains "$body" "===== Engine =====" "bundle has an engine section"
