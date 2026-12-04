@@ -249,6 +249,29 @@ su -c 'sh /data/adb/modules/scgkeg/scripts/qos_engine.sh status'
 su -c 'sh /data/adb/modules/scgkeg/scripts/qos_engine.sh clear-global-up'
 ```
 
+## IPv6 (dual-stack)
+
+Limits are dual-stack. A device limit installs an IPv6 filter next to its
+IPv4 filter, one per global IPv6 address of the device (the neighbour
+table is the source of truth, so a rotating privacy address is followed:
+the new address gets a filter, the old one loses it). Download shares one
+HTB class with IPv4, so IPv4+IPv6 download together cannot exceed the
+device rate. Upload is policed per protocol — the IPv4 and IPv6 police
+nodes each enforce the policy rate, so a device using both protocols can
+upload up to twice the rate in total.
+
+Whether the phone's `tc` accepts IPv6 filters at all is probed live
+before any install: a throwaway filter matching only `2001:db8::1` is
+installed, verified and removed. If the probe fails, IPv4 limits work
+unchanged and IPv6 is reported as `ipv6-unsupported`, never as shaped.
+`status` and the doctor report per-device coverage (`full` / `PARTIAL` /
+`unsupported`); setting `strict_dual_stack=1` in `settings.conf` makes
+the doctor fail a partially limited device instead of warning. Only
+global unicast addresses (`2000::/3`) are shaped — link-local, ULA and
+multicast are excluded. On-device verification of the IPv6 path is still
+pending (device testing is paused); IPv6 upload enforcement waits for
+the IPA-offload verdict, like IPv4 upload.
+
 ## Updates
 
 `module.prop` carries `updateJson`, which points at `update.json` in this repo,
@@ -258,8 +281,18 @@ and the download URL cannot drift apart.
 
 ## Limitations
 
-- Per-device limits need iproute2 `tc` and match IPv4 destinations only.
-- Upload limits are policing (drop), not shaping, and match IPv4 sources only.
+- Per-device limits need iproute2 `tc` and are dual-stack: an IPv6 filter
+  per global IPv6 address sits next to the IPv4 filter at the same class
+  (download) or prio (upload).
+- Upload limits are policing (drop), not shaping. Upload is capped per
+  protocol: the IPv4 and IPv6 police nodes each enforce the policy rate,
+  so a device using both protocols can upload up to twice the rate in
+  total. Download has no such asymmetry — both protocols share one HTB
+  class.
+- Whether the phone's `tc` accepts IPv6 filters is probed live at apply
+  time; if it does not, IPv4 limits still work and IPv6 is reported as
+  unsupported, never as shaped. On-device verification of the IPv6 path
+  is still pending (device testing is paused).
 - Analytics are interface totals. Per-device byte counts would need
   `tc -s class show` parsing or nftables accounting; not implemented.
 - Global and per-device limits share one HTB root; changing the global limit

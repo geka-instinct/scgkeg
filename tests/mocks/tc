@@ -4,6 +4,18 @@
 #
 # Covers the egress side (htb root, classes, u32 filters) and the ingress side
 # (ingress qdisc plus police filters), which is what upload limits use.
+#
+# IPv6 (V2-F): the mock models `protocol ipv6` / `match ip6 dst|src` filters
+# per protocol. Filters are stored per (pref, protocol): a v4 and a v6 node
+# may share one pref (same slot, D4), and a pref-scoped `filter del` without
+# a protocol removes only the `protocol ip` nodes — whether the real kernel's
+# pref-scoped del removes both protocols is unestablished (feasibility Q3),
+# so the engine always names the protocol (and the match, for a single
+# address) when it deletes an IPv6 filter. The mock prints an ip6 match in
+# its pretty form (`match ip6 dst <addr>/128`); what ss171113 really prints
+# is unestablished (feasibility Q2), so verification greps the pretty form.
+# A `$TC_STATE/fail-ipv6` file makes any `protocol ipv6` filter install fail,
+# which is how the tests force a partial-coverage apply.
 state="${TC_STATE:?TC_STATE not set}"
 mkdir -p "$state" 2>/dev/null
 raw="$*"
@@ -18,7 +30,7 @@ obj=$1
 action=$2
 if [ $# -ge 2 ]; then shift 2; else shift $#; fi
 
-dev=""; handle=""; classid=""; parent=""; rate=""; burst=""; prio=""; dst=""; src=""; kind=""
+dev=""; classid=""; parent=""; rate=""; burst=""; prio=""; dst=""; src=""; kind=""; proto="ip"
 ingress=0
 case "$raw" in *' ingress'*) ingress=1 ;; esac
 case "$raw" in '-p '*|*' -p '*) pretty=1 ;; *) pretty=0 ;; esac
@@ -27,7 +39,7 @@ case "$raw" in *'u32 0 0'*) all_match=1 ;; *) all_match=0 ;; esac
 while [ $# -gt 0 ]; do
     case "$1" in
         dev) dev=$2; shift 2 ;;
-        handle) handle=$2; shift 2 ;;
+        handle) shift 2 ;;
         classid) classid=$2; shift 2 ;;
         parent) parent=$2; shift 2 ;;
         rate) rate=$2; shift 2 ;;
@@ -35,6 +47,7 @@ while [ $# -gt 0 ]; do
         prio|pref) prio=$2; shift 2 ;;
         dst) dst=$2; shift 2 ;;
         src) src=$2; shift 2 ;;
+        protocol) proto=$2; shift 2 ;;
         htb|tbf|fq_codel|netem|pfifo_fast|noqueue|ingress) kind=$1; shift ;;
         *) shift ;;
     esac
@@ -54,7 +67,7 @@ normalise_rate() {
 
 ingress_parent() {
     case "${1:-}" in
-        ffff:*|ffff:) return 0 ;;
+        ffff:*) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -144,6 +157,13 @@ case "$obj:$action" in
     filter:replace|filter:add)
         # The real u32 parser rejects an empty major in a flowid (": What is :1").
         case " $* " in *" flowid :"*) printf 'What is ":1"?\n' >&2; exit 1 ;; esac
+        # Test-only failure injection: with fail-ipv6 present, a protocol
+        # ipv6 install is rejected the way a kernel without ip6 u32 support
+        # would reject it, so the engine's partial-coverage path is testable.
+        if [ "$proto" = "ipv6" ] && [ -f "$state/fail-ipv6" ]; then
+            printf 'RTNETLINK answers: Invalid argument\n' >&2
+            exit 2
+        fi
         # The ingress hook is addressed two ways: `parent ffff:` on a plain
         # ingress qdisc, and the bare `ingress` selector on Android's shared
         # clsact (on-device, `parent ffff:` is rejected with EINVAL there).
@@ -158,15 +178,20 @@ case "$obj:$action" in
             # (256, 256, 1024 kbit/s) and the kernel enforced the
             # oldest. The mock appends like the kernel; the engine has
             # to delete before adding if it wants exactly one node.
+            # The same append-per-protocol applies to IPv6 siblings:
+            # a v4 and a v6 node may share one pref, each appended in
+            # its own protocol.
             : > "$file.new" 2>/dev/null || true
             [ -f "$file" ] && cat "$file" >> "$file.new" 2>/dev/null
             if [ "$all_match" = "1" ]; then
                 match="u32 match u32 0x0 0x0"
+            elif [ "$proto" = "ipv6" ]; then
+                match="u32 match ip6 src ${src:-::/128}"
             else
                 match="u32 match ip src ${src:-0.0.0.0/32}"
             fi
-            printf 'filter parent ffff: protocol ip pref %s %s police rate %s burst %sb drop flowid :1\n' \
-                "$prio" "$match" "$(normalise_rate "$rate")" "${burst:-0}" >> "$file.new"
+            printf 'filter parent ffff: protocol %s pref %s %s police rate %s burst %sb drop flowid :1\n' \
+                "$proto" "$prio" "$match" "$(normalise_rate "$rate")" "${burst:-0}" >> "$file.new"
             mv "$file.new" "$file"
             exit 0
         fi
@@ -177,12 +202,21 @@ case "$obj:$action" in
         # makes the duplicate-node regression tests fail on the old engine.
         : > "$tmp" 2>/dev/null || true
         [ -f "$state/filters.$dev" ] && cat "$state/filters.$dev" >> "$tmp" 2>/dev/null
+        if [ "$proto" = "ipv6" ]; then
+            # The real ss171113 print form for an ip6 match is
+            # unestablished (feasibility Q2); the mock prints the pretty
+            # form, and verification greps exactly that.
+            printf 'filter parent %s protocol ipv6 pref %s u32 match ip6 dst %s flowid 1:%s\n' "$parent" "$prio" "$dst" "$prio" >> "$tmp"
+            mv "$tmp" "$state/filters.$dev"
+            exit 0
+        fi
         # Real tc prints a u32 match as hex unless pretty mode (-p) is on.
         addr=${dst%%/*}
         if [ "$pretty" = "1" ]; then
             match="match ip dst $addr/32"
         else
-            match="match $(printf '%02x%02x%02x%02x' $(printf '%s' "$addr" | tr '.' ' '))/ffffffff"
+            hex=$(printf '%s' "$addr" | awk -F. '{ printf "%02x%02x%02x%02x", $1, $2, $3, $4 }')
+            match="match $hex/ffffffff"
         fi
         printf 'filter parent %s protocol ip pref %s u32 %s flowid 1:%s\n' "$parent" "$prio" "$match" "$prio" >> "$tmp"
         mv "$tmp" "$state/filters.$dev"
@@ -200,13 +234,25 @@ case "$obj:$action" in
         if ingress_parent "$parent" || [ "$ingress" = "1" ]; then
             file="$state/ingressfilters.$dev"
             if [ -f "$file" ]; then
-                grep -v "pref $prio " "$file" > "$file.new" 2>/dev/null || : > "$file.new"
+                if [ -n "$src" ]; then
+                    # A match-scoped delete removes one address only: a
+                    # device with two IPv6 addresses has two nodes at one
+                    # pref, and a pref-scoped delete would take the
+                    # sibling too.
+                    grep -vF "ip6 src $src" "$file" > "$file.new" 2>/dev/null || : > "$file.new"
+                else
+                    grep -v "protocol $proto pref $prio " "$file" > "$file.new" 2>/dev/null || : > "$file.new"
+                fi
                 mv "$file.new" "$file"
             fi
             exit 0
         fi
         if [ -f "$state/filters.$dev" ]; then
-            grep -v "pref $prio " "$state/filters.$dev" > "$state/f.new" 2>/dev/null || : > "$state/f.new"
+            if [ -n "$dst" ]; then
+                grep -vF "ip6 dst $dst" "$state/filters.$dev" > "$state/f.new" 2>/dev/null || : > "$state/f.new"
+            else
+                grep -v "protocol $proto pref $prio " "$state/filters.$dev" > "$state/f.new" 2>/dev/null || : > "$state/f.new"
+            fi
             mv "$state/f.new" "$state/filters.$dev"
         fi
         exit 0

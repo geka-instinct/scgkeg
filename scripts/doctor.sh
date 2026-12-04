@@ -145,6 +145,23 @@ check_ingress() {
     ok tc-ingress "probe filter installed, verified and removed on $iface (ingress policing works)"
 }
 
+check_tc_ipv6() {
+    if [ -z "$iface" ]; then
+        ok tc-ipv6 "not probed: no hotspot interface detected"
+        return
+    fi
+    if scgkeg_tc_ipv6 "$iface"; then
+        ok tc-ipv6 "protocol ipv6 / match ip6 filters accepted (probe installed, verified and removed on $iface)"
+    else
+        rc=$?
+        if [ "$rc" = "1" ]; then
+            warn ipv6-unsupported "tc/kernel rejects protocol ipv6 filters: ${SCGKEG_TC_IPV6_ERROR:-(no detail)} — IPv4 limits still apply; IPv6 traffic is unshaped"
+        else
+            ok tc-ipv6 "not probed: no htb root or ingress hook on $iface to probe on"
+        fi
+    fi
+}
+
 check_filter_duplicates() {
     [ -n "$iface" ] || return
     scgkeg_tc_ready || return
@@ -152,31 +169,37 @@ check_filter_duplicates() {
     # reports the newest rate (diag 20261204-094003: three pref-999 nodes,
     # 256/256/1024, kernel enforcing 256). The doctor used to report 0
     # warnings on exactly that state; the count and the effective rate
-    # are what make the mismatch visible.
-    dups=$(scgkeg_ingress_duplicates "$iface" 2>/dev/null || true)
+    # are what make the mismatch visible. Both protocols: a v4 and a v6
+    # node may share one pref by design, so each protocol is counted on
+    # its own.
     # shellcheck disable=SC2086
-    for line in $dups; do
-        prio=${line%%|*}; rest=${line#*|}
-        count=${rest%%|*}; rest=${rest#*|}
-        effective=${rest%%|*}; rest=${rest#*|}
-        recorded=${rest%%|*}; rest=${rest#*|}
-        ip=${rest%%|*}
-        if [ -n "$ip" ]; then
-            warn upload-duplicates "pref $prio holds $count police nodes for $ip; effective ${effective:-unknown} kbit/s (recorded ${recorded:-unknown} kbit/s) — re-apply the limit to leave exactly one node"
-        else
-            warn upload-duplicates "pref $prio holds $count police nodes; effective ${effective:-unknown} kbit/s (recorded ${recorded:-unknown} kbit/s) — re-apply the limit to leave exactly one node"
-        fi
+    for dup_proto in ip ipv6; do
+        dups=$(scgkeg_ingress_duplicates "$iface" "$dup_proto" 2>/dev/null || true)
+        for line in $dups; do
+            prio=${line%%|*}; rest=${line#*|}
+            count=${rest%%|*}; rest=${rest#*|}
+            effective=${rest%%|*}; rest=${rest#*|}
+            recorded=${rest%%|*}; rest=${rest#*|}
+            ip=${rest%%|*}
+            if [ -n "$ip" ]; then
+                warn upload-duplicates "pref $prio holds $count police nodes for $ip; effective ${effective:-unknown} kbit/s (recorded ${recorded:-unknown} kbit/s) — re-apply the limit to leave exactly one node"
+            else
+                warn upload-duplicates "pref $prio holds $count police nodes; effective ${effective:-unknown} kbit/s (recorded ${recorded:-unknown} kbit/s) — re-apply the limit to leave exactly one node"
+            fi
+        done
     done
-    edups=$(scgkeg_egress_duplicates "$iface" 2>/dev/null || true)
     # shellcheck disable=SC2086
-    for line in $edups; do
-        prio=${line%%|*}; rest=${line#*|}
-        count=${rest%%|*}; rest=${rest#*|}
-        effective=${rest%%|*}; rest=${rest#*|}
-        recorded=${rest%%|*}; rest=${rest#*|}
-        ip=${rest%%|*}; rest=${rest#*|}
-        classid=${rest%%|*}
-        warn device-duplicates "pref $prio holds $count filter nodes for $ip (class $classid, ${recorded:-unknown} kbit/s) — re-apply the limit to leave exactly one node"
+    for dup_proto in ip ipv6; do
+        edups=$(scgkeg_egress_duplicates "$iface" "$dup_proto" 2>/dev/null || true)
+        for line in $edups; do
+            prio=${line%%|*}; rest=${line#*|}
+            count=${rest%%|*}; rest=${rest#*|}
+            effective=${rest%%|*}; rest=${rest#*|}
+            recorded=${rest%%|*}; rest=${rest#*|}
+            ip=${rest%%|*}; rest=${rest#*|}
+            classid=${rest%%|*}
+            warn device-duplicates "pref $prio holds $count filter nodes for $ip (class $classid, ${recorded:-unknown} kbit/s) — re-apply the limit to leave exactly one node"
+        done
     done
 }
 
@@ -243,8 +266,14 @@ check_policy() {
         fi
     fi
     if scgkeg_tc_ready && [ "$(scgkeg_root_qdisc_kind "$iface" 2>/dev/null || true)" = "htb" ]; then
+        # Only the IPv4 filters are counted here: each IPv6 sibling also
+        # carries a flowid, but it is recorded in qos.devices.v6, not in
+        # qos.devices, so counting it would report a drift that is not one.
+        # The protocol is tracked per filter block, so the count works
+        # whether the kernel prints `flowid` on the filter header line or
+        # on a continuation line.
         live=$(scgkeg_tc filter show dev "$iface" parent "$SCGKEG_ROOT_HANDLE" 2>/dev/null | \
-            scgkeg_strip_noise | "$SCGKEG_GREP" -c 'flowid' 2>/dev/null)
+            scgkeg_strip_noise | "$SCGKEG_AWK" '/filter/ && /protocol ip / { p = "ip" } /filter/ && /protocol ipv6/ { p = "ipv6" } /flowid/ && p == "ip" { n++ } END { print n + 0 }')
         [ -n "$live" ] || live=0
         if [ "$live" -eq "$recorded" ]; then
             ok devices "recorded and live: $recorded"
@@ -285,12 +314,61 @@ check_state() {
 }
 
 check_ipv6() {
-    v6=$(scgkeg_ipv6_unshaped 2>/dev/null || true)
-    if [ -n "$v6" ]; then
-        warn ipv6-unshaped "IPv6 traffic is not shaped (limits are IPv4-only): $(printf '%s\n' "$v6" | "$SCGKEG_AWK" -F'|' '{ print $2 }' | tr '\n' ' ')"
-    else
-        ok ipv6 "no client with a global IPv6 address seen (limits are IPv4-only)"
+    # Coverage, not presence: for each device with a policy, every known
+    # global IPv6 address must have a verified filter at the policy rate.
+    # Three states, kept distinct: `ipv6-unsupported` (the capability
+    # probe failed — reported by check_tc_ipv6 above, not repeated here),
+    # `ipv6-unshaped` (an address exists with no filter), and `ipv6-shaped`
+    # (every known address covered). Under Strict Dual-Stack Enforcement
+    # an uncovered address on a limited device is a FAILURE, not a
+    # warning: the module must never claim a device is fully limited when
+    # one protocol is unshaped.
+    strict=0
+    scgkeg_strict_dual_stack && strict=1
+    reported=0
+    if [ -n "$iface" ] && [ -f "$SCGKEG_DATA_DIR/device.bind" ]; then
+        tmp="$SCGKEG_RUN_DIR/doctor-ipv6.$$"
+        : > "$tmp" 2>/dev/null || tmp=/dev/null
+        for cov_mac in $("$SCGKEG_AWK" -F'|' '!seen[tolower($2)]++ { print tolower($2) }' "$SCGKEG_DATA_DIR/device.bind" 2>/dev/null); do
+            cov_line=$(scgkeg_ipv6_coverage "$iface" "$cov_mac" 2>/dev/null || printf 'unknown|')
+            printf '%s|%s\n' "$cov_mac" "$cov_line" >> "$tmp" 2>/dev/null || true
+        done
+        covered=0; partial=0
+        while IFS='|' read -r cov_mac cov_state cov_addrs; do
+            [ -n "$cov_mac" ] || continue
+            case "$cov_state" in
+                full) covered=$((covered + 1)) ;;
+                partial-ipv6)
+                    partial=$((partial + 1))
+                    if [ "$strict" = "1" ]; then
+                        bad ipv6-unshaped "device $cov_mac is only partially limited: no IPv6 filter for $cov_addrs (Strict Dual-Stack Enforcement: a device is never reported as fully limited while one protocol is unshaped)"
+                    else
+                        warn ipv6-unshaped "device $cov_mac is only partially limited: no IPv6 filter for $cov_addrs"
+                    fi
+                    ;;
+            esac
+        done < "$tmp"
+        [ "$tmp" != "/dev/null" ] && "$SCGKEG_RM" -f "$tmp" 2>/dev/null
+        if [ "$partial" -eq 0 ] && [ "$covered" -gt 0 ]; then
+            ok ipv6-shaped "every known global IPv6 address of a limited device is shaped (download shares one class with IPv4; upload is policed per protocol)"
+            reported=1
+        fi
+        [ "$partial" -gt 0 ] && reported=1
     fi
+    # Clients with no policy at all: their IPv6 traffic is unshaped, and
+    # the warning must name them. (A client whose policy covers its IPv6
+    # addresses is not listed here — it was counted above.)
+    v6=$(scgkeg_ipv6_unshaped 2>/dev/null || true)
+    if [ -n "$v6" ] && [ -f "$SCGKEG_DATA_DIR/device.bind" ]; then
+        v6=$(printf '%s\n' "$v6" | "$SCGKEG_AWK" -F'|' -v bind="$SCGKEG_DATA_DIR/device.bind" '
+            BEGIN { while ((getline line < bind) > 0) { split(line, f, "|"); macs[tolower(f[2])] = 1 } close(bind) }
+            !(tolower($1) in macs) { print }' 2>/dev/null || true)
+    fi
+    if [ -n "$v6" ]; then
+        warn ipv6-unshaped "IPv6 traffic is not shaped for clients with no limit (limits are IPv4-only for them): $(printf '%s\n' "$v6" | "$SCGKEG_AWK" -F'|' '{ print $2 }' | tr '\n' ' ')"
+        reported=1
+    fi
+    [ "$reported" = "1" ] || ok ipv6 "no client with a global IPv6 address seen"
 }
 
 check_offload() {
@@ -317,6 +395,7 @@ check_tools
 check_tc
 check_interface
 check_ingress
+check_tc_ipv6
 check_filter_duplicates
 check_qdisc
 check_policy

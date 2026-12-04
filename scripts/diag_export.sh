@@ -242,6 +242,8 @@ for iface in $ifaces; do
     diag_run "tc class dev $iface" "$SCGKEG_TC" class show dev "$iface"
     diag_run "tc filter dev $iface (egress)" "$SCGKEG_TC" filter show dev "$iface"
     diag_run "tc filter dev $iface (ingress)" "$SCGKEG_TC" filter show dev "$iface" ingress
+    diag_run "tc filter dev $iface protocol ipv6 (egress)" "$SCGKEG_TC" filter show dev "$iface" protocol ipv6
+    diag_run "tc filter dev $iface protocol ipv6 (ingress)" "$SCGKEG_TC" filter show dev "$iface" ingress protocol ipv6
     diag_run "tc -s qdisc dev $iface" "$SCGKEG_TC" -s qdisc show dev "$iface"
     diag_run "tc -s class dev $iface (bytes per class)" "$SCGKEG_TC" -s class show dev "$iface"
     diag_run "tc -s filter dev $iface (hits)" "$SCGKEG_TC" -s filter show dev "$iface"

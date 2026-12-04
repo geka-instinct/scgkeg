@@ -1,5 +1,50 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Full IPv6 per-device shaping (dual-stack, V2-F).** A device limit now
+  installs an IPv6 sibling filter next to its IPv4 filter, in both
+  directions, following the device's whole address set from the neighbour
+  snapshot (stable + temporary privacy addresses; only global unicast
+  `2000::/3` counts — link-local, `::1`, ULA and multicast are excluded).
+  Download: one `protocol ipv6 … match ip6 dst <addr>/128` filter per
+  address at the same prio and class as the IPv4 filter, so IPv4+IPv6
+  download share one cap. Upload: one police node per protocol at the
+  same prio, plus a second catch-all `protocol ipv6 prio 999` filter —
+  upload is therefore capped **per protocol** (up to twice the rate across
+  both protocols); this is inherent to police nodes and is documented,
+  not hidden. `reconcile()` follows address rotations (new address gets a
+  filter, rotated-away one loses it, IPv4 untouched). New state files
+  `data/qos.devices.v6`, `data/qos.devices.up.v6` and `data/devices.v6`;
+  the `tc` test double models `protocol ipv6` / `match ip6 dst|src`.
+- **Live IPv6 capability probe.** Whether `tc` ss171113 / kernel 4.14.357
+  accepts `match ip6` at all is unestablished, so every IPv6 install is
+  gated by a probe that installs, verifies and removes a throwaway filter
+  matching only `2001:db8::1` (RFC 3849). On failure IPv4 proceeds
+  untouched and IPv6 is reported as `ipv6-unsupported`, distinct from
+  `ipv6-unshaped`. The probe runs only when a device actually has a
+  global IPv6 address, so IPv4-only applies make no extra `tc` calls.
+- **Per-device IPv6 coverage reporting.** `status()` and the doctor report
+  live coverage (`full` / `PARTIAL` / `unsupported` / `unknown`) computed
+  from the snapshot plus a kernel read-back; the doctor keeps
+  `ipv6-shaped`, `ipv6-unshaped` and `ipv6-unsupported` as three distinct
+  states, and `proof.sh` names an uncovered address as an IPv6 bypass the
+  class counters cannot see. `strict_dual_stack=1` in `settings.conf`
+  (default off) makes the doctor fail a partially limited device instead
+  of warning, and a partial apply never prints a bare "Applied" success.
+  A failed IPv6 address leaves its verified siblings installed; only the
+  failed address is uncovered and retried by reconcile.
+- **On-device verification is pending** (device testing is paused):
+  whether the hotspot assigns global IPv6 at all, the exact `tc filter
+  show` rendering of an `ip6` match, whether the kernel actually matches
+  `ip6`, and IPv6 upload enforcement, which waits for the IPA-offload
+  verdict — the same bypass that defeats IPv4 upload policing would
+  defeat IPv6 upload policing. Upload-counter summation per MAC
+  (IPv4+IPv6 counters into one device row) is a V2-A-contract item to be
+  completed when V2-F meets the unmerged per-device accounting work.
+
 ## v1.3.5 — duplicate u32 nodes, timer previous, update.json automation
 
 ### Fixed
