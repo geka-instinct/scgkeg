@@ -242,6 +242,11 @@ for iface in $ifaces; do
     diag_run "tc class dev $iface" "$SCGKEG_TC" class show dev "$iface"
     diag_run "tc filter dev $iface (egress)" "$SCGKEG_TC" filter show dev "$iface"
     diag_run "tc filter dev $iface (ingress)" "$SCGKEG_TC" filter show dev "$iface" ingress
+    # The counters, not just the listing: without `tc -s filter ... ingress`
+    # a diag cannot tell a bypassed police filter from a broken rate — the
+    # 2026-12-04 upload test (256 kbit/s installed, fast.com read 5.8 Mbps)
+    # was unanswerable from the bundle for exactly this reason.
+    diag_run "tc -s filter dev $iface (ingress counters)" "$SCGKEG_TC" -s filter show dev "$iface" ingress
     diag_run "tc -s qdisc dev $iface" "$SCGKEG_TC" -s qdisc show dev "$iface"
     diag_run "tc -s class dev $iface (bytes per class)" "$SCGKEG_TC" -s class show dev "$iface"
     diag_run "tc -s filter dev $iface (hits)" "$SCGKEG_TC" -s filter show dev "$iface"

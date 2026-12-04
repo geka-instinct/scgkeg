@@ -96,6 +96,11 @@ th { color: var(--muted); font-weight: 600; font-size: 13px; }
 .actions { display: flex; gap: 6px; flex-wrap: wrap; }
 .rate-inline { width: 92px; padding: 7px 8px; }
 
+/* Device identity: vendor and model under the id, muted. Offline records
+ * are dimmed so they read as history, not connections. */
+.device-sub { display: block; font-size: 12px; color: var(--muted); margin-top: 2px; }
+tr.offline td { opacity: .55; }
+
 pre {
   white-space: pre-wrap;
   word-break: break-word;
