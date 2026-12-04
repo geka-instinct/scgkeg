@@ -68,12 +68,24 @@ SCGKEG_DEVICE_MINOR_BASE="${SCGKEG_DEVICE_MINOR_BASE:-100}"
 SCGKEG_DEVICE_MINOR_MAX="${SCGKEG_DEVICE_MINOR_MAX:-999}"
 
 # Upload (client -> internet) limits use ingress policing on the hotspot
-# interface. The ingress qdisc handle is fixed by the kernel; the catch-all
-# filter runs last so per-device filters are evaluated first.
+# interface. How the ingress hook is addressed depends on what owns it:
+# Android's shared clsact qdisc takes the bare `ingress` selector, while a
+# plain ingress qdisc the module installed itself takes `parent ffff:`.
+# `parent ffff:` is rejected with EINVAL on clsact (verified on-device:
+# Redmi Note 12 Pro 4G, kernel 4.14.357, tc iproute2-ss171113), while
+# `filter ... ingress ...` installs fine. The catch-all filter runs last
+# so per-device filters are evaluated first. SCGKEG_INGRESS_PARENT holds
+# the resolved selector for one interface (see scgkeg_set_ingress_parent)
+# and is expanded unquoted at the call site: one word (`ingress`) or two
+# (`parent ffff:`).
 SCGKEG_INGRESS_HANDLE="${SCGKEG_INGRESS_HANDLE:-ffff:}"
+SCGKEG_INGRESS_PARENT="${SCGKEG_INGRESS_PARENT:-}"
 SCGKEG_INGRESS_PRIO_MIN="${SCGKEG_INGRESS_PRIO_MIN:-10}"
 SCGKEG_INGRESS_PRIO_MAX="${SCGKEG_INGRESS_PRIO_MAX:-99}"
 SCGKEG_INGRESS_GLOBAL_PRIO="${SCGKEG_INGRESS_GLOBAL_PRIO:-999}"
+# Priority the doctor probe uses. Outside the module's own slots (10-99,
+# 999) and netd's tether-offload programs (2, 3) on the shared clsact hook.
+SCGKEG_INGRESS_PROBE_PRIO="${SCGKEG_INGRESS_PROBE_PRIO:-500}"
 
 # A single empty discovery cycle is normal right after boot: the access point
 # starts a few seconds later. The last good interface is kept this many cycles.
@@ -353,6 +365,52 @@ scgkeg_tc_ready() {
     scgkeg_tc_resolve || return 1
     scgkeg_tc qdisc show >/dev/null 2>&1
 }
+
+# Android attaches a clsact qdisc (also handle ffff:) to Wi-Fi interfaces. It
+# provides the same ingress hook, so its presence means "an ingress hook already
+# exists" and the module must attach filters to it instead of adding one.
+ingress_present() (
+    iface="${1:-}"
+    scgkeg_valid_iface "$iface" || return 1
+    scgkeg_tc qdisc show dev "$iface" 2>/dev/null | "$SCGKEG_GREP" -Eq 'qdisc (ingress|clsact)'
+)
+
+# clsact is Android's, not ours: it is shared with netd and must never be
+# deleted by this module.
+ingress_shared() (
+    iface="${1:-}"
+    scgkeg_valid_iface "$iface" || return 1
+    scgkeg_tc qdisc show dev "$iface" 2>/dev/null | "$SCGKEG_GREP" -q 'qdisc clsact'
+)
+
+# Resolve how tc filter commands address the ingress hook on IFACE and store
+# the result in SCGKEG_INGRESS_PARENT for the call site: the bare `ingress`
+# selector when the hook is Android's shared clsact, `parent ffff:` when it
+# is a plain ingress qdisc. Call this before every ingress filter command;
+# the hook can change (netd re-attaches clsact) between commands.
+scgkeg_set_ingress_parent() {
+    if ingress_shared "$1" 2>/dev/null; then
+        SCGKEG_INGRESS_PARENT="ingress"
+    else
+        SCGKEG_INGRESS_PARENT="parent ffff:"
+    fi
+}
+
+# Delete one police filter at PRIO on IFACE with the same selector the filter
+# was installed with. On a shared clsact the device-verified form is
+# `tc filter del dev IF ingress pref N` (no `u32`, `pref`); a plain ingress
+# qdisc keeps the old `parent ffff: prio N u32` form. Deleting a filter that
+# is already gone is the caller's problem: the kernel answers EINVAL and the
+# caller decides whether that is an error (removal path) or expected (cleanup).
+scgkeg_ingress_del() (
+    iface="$1"
+    prio="$2"
+    if ingress_shared "$iface" 2>/dev/null; then
+        scgkeg_tc filter del dev "$iface" ingress pref "$prio"
+    else
+        scgkeg_tc filter del dev "$iface" parent "$SCGKEG_INGRESS_HANDLE" prio "$prio" u32
+    fi
+)
 
 # First word after "qdisc" on the root line, e.g. fq_codel / htb / noqueue.
 scgkeg_root_qdisc_kind() {
@@ -688,6 +746,8 @@ scgkeg_filter_has_ip() {
 # the same state files. One directory lock with stale-owner recovery stops two
 # writers from interleaving. A child process that inherits SCGKEG_LOCK_HELD=1
 # is already covered by its parent's lock.
+# shellcheck disable=SC2120 # $1 is an optional timeout override; every
+# current caller relies on SCGKEG_LOCK_TIMEOUT instead.
 scgkeg_lock_take() {
     lock_timeout="${1:-${SCGKEG_LOCK_TIMEOUT:-20}}"
     [ "${SCGKEG_LOCK_HELD:-}" = "1" ] && return 0

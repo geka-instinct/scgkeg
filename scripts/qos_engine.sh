@@ -428,23 +428,6 @@ ingress_iface_from_state() (
     iface_from_state
 )
 
-# Android attaches a clsact qdisc (also handle ffff:) to Wi-Fi interfaces. It
-# provides the same ingress hook, so its presence means "an ingress hook already
-# exists" and the module must attach filters to it instead of adding one.
-ingress_present() (
-    iface="${1:-}"
-    scgkeg_valid_iface "$iface" || return 1
-    scgkeg_tc qdisc show dev "$iface" 2>/dev/null | "$SCGKEG_GREP" -Eq 'qdisc (ingress|clsact)'
-)
-
-# clsact is Android's, not ours: it is shared with netd and must never be
-# deleted by this module.
-ingress_shared() (
-    iface="${1:-}"
-    scgkeg_valid_iface "$iface" || return 1
-    scgkeg_tc qdisc show dev "$iface" 2>/dev/null | "$SCGKEG_GREP" -q 'qdisc clsact'
-)
-
 # The police action and u32 match exist only in iproute2; BusyBox tc cannot do
 # either, so refuse with a diagnostic rather than installing nothing.
 require_ingress_tc() {
@@ -484,7 +467,9 @@ kind=ingress"
 ingress_global_matches() (
     iface="$1"
     kbps="$2"
-    listing=$(scgkeg_tc filter show dev "$iface" parent "$SCGKEG_INGRESS_HANDLE" 2>/dev/null | scgkeg_strip_noise)
+    scgkeg_set_ingress_parent "$iface"
+    # shellcheck disable=SC2086
+    listing=$(scgkeg_tc filter show dev "$iface" $SCGKEG_INGRESS_PARENT 2>/dev/null | scgkeg_strip_noise)
     [ -n "$listing" ] || return 1
     printf '%s\n' "$listing" | "$SCGKEG_GREP" -Eqi "(pref|prio)[[:space:]]+$SCGKEG_INGRESS_GLOBAL_PRIO([[:space:]]|$)" || return 1
     printf '%s\n' "$listing" | "$SCGKEG_AWK" -v want="$kbps" '
@@ -510,7 +495,9 @@ ingress_global_matches() (
 ingress_global_prio_taken() (
     iface="$1"
     scgkeg_valid_iface "$iface" || return 1
-    listing=$(scgkeg_tc filter show dev "$iface" parent "$SCGKEG_INGRESS_HANDLE" 2>/dev/null | scgkeg_strip_noise)
+    scgkeg_set_ingress_parent "$iface"
+    # shellcheck disable=SC2086
+    listing=$(scgkeg_tc filter show dev "$iface" $SCGKEG_INGRESS_PARENT 2>/dev/null | scgkeg_strip_noise)
     [ -n "$listing" ] || return 1
     printf '%s\n' "$listing" | "$SCGKEG_GREP" -Eqi "(pref|prio)[[:space:]]+$SCGKEG_INGRESS_GLOBAL_PRIO([[:space:]]|$)"
 )
@@ -524,6 +511,7 @@ apply_global_up() (
     require_tc || return 1
     require_ingress_tc || return 1
     ingress_ensure_qdisc "$iface" || return 1
+    scgkeg_set_ingress_parent "$iface"
 
     # A `filter replace` at prio 999 would silently destroy whatever filter
     # already sits there, so refuse when the slot is taken and the module
@@ -538,7 +526,8 @@ apply_global_up() (
     fi
 
     burst=$(scgkeg_police_burst_bytes "$kbps")
-    scgkeg_tc filter replace dev "$iface" parent "$SCGKEG_INGRESS_HANDLE" protocol ip \
+    # shellcheck disable=SC2086
+    scgkeg_tc filter replace dev "$iface" $SCGKEG_INGRESS_PARENT protocol ip \
         prio "$SCGKEG_INGRESS_GLOBAL_PRIO" u32 match u32 0 0 \
         police rate "${kbps}kbit" burst "$burst" drop 2>"$ERROR_FILE" || {
         write_error "failed to install upload police filter on $iface: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
@@ -567,7 +556,9 @@ TS=$(scgkeg_now)" || return 1
 ingress_police_filters_gone() (
     iface="$1"
     scgkeg_valid_iface "$iface" || return 1
-    listing=$(scgkeg_tc filter show dev "$iface" parent "$SCGKEG_INGRESS_HANDLE" 2>/dev/null | scgkeg_strip_noise)
+    scgkeg_set_ingress_parent "$iface"
+    # shellcheck disable=SC2086
+    listing=$(scgkeg_tc filter show dev "$iface" $SCGKEG_INGRESS_PARENT 2>/dev/null | scgkeg_strip_noise)
     [ -n "$listing" ] || return 0
     printf '%s\n' "$listing" | "$SCGKEG_GREP" -Eqi "(pref|prio)[[:space:]]+([1-9][0-9]|999)([[:space:]]|$)" && return 1
     return 0
@@ -591,18 +582,22 @@ remove_owned_upload_filters() (
             [ -n "$dif" ] || continue
             scgkeg_iface_exists "$dif" || continue
             ingress_present "$dif" || continue
-            listing=$(scgkeg_tc filter show dev "$dif" parent "$SCGKEG_INGRESS_HANDLE" 2>/dev/null | scgkeg_strip_noise)
+            scgkeg_set_ingress_parent "$dif"
+            # shellcheck disable=SC2086
+            listing=$(scgkeg_tc filter show dev "$dif" $SCGKEG_INGRESS_PARENT 2>/dev/null | scgkeg_strip_noise)
             printf '%s\n' "$listing" | "$SCGKEG_GREP" -Eqi "(pref|prio)[[:space:]]+$dprio([[:space:]]|$)" || continue
-            scgkeg_tc filter del dev "$dif" parent "$SCGKEG_INGRESS_HANDLE" prio "$dprio" u32 2>"$ERROR_FILE" || {
+            scgkeg_ingress_del "$dif" "$dprio" 2>"$ERROR_FILE" || {
                 write_error "failed to delete upload police filter prio $dprio for $dip on $dif: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
                 return 1
             }
         done < "$DEVICE_UP_FILE"
     fi
     if [ -n "$owner" ] && scgkeg_iface_exists "$owner" && ingress_present "$owner"; then
-        listing=$(scgkeg_tc filter show dev "$owner" parent "$SCGKEG_INGRESS_HANDLE" 2>/dev/null | scgkeg_strip_noise)
+        scgkeg_set_ingress_parent "$owner"
+        # shellcheck disable=SC2086
+        listing=$(scgkeg_tc filter show dev "$owner" $SCGKEG_INGRESS_PARENT 2>/dev/null | scgkeg_strip_noise)
         if printf '%s\n' "$listing" | "$SCGKEG_GREP" -Eqi "(pref|prio)[[:space:]]+$SCGKEG_INGRESS_GLOBAL_PRIO([[:space:]]|$)"; then
-            scgkeg_tc filter del dev "$owner" parent "$SCGKEG_INGRESS_HANDLE" prio "$SCGKEG_INGRESS_GLOBAL_PRIO" u32 2>"$ERROR_FILE" || {
+            scgkeg_ingress_del "$owner" "$SCGKEG_INGRESS_GLOBAL_PRIO" 2>"$ERROR_FILE" || {
                 write_error "failed to delete upload police filter prio $SCGKEG_INGRESS_GLOBAL_PRIO on $owner: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
                 return 1
             }
@@ -699,18 +694,21 @@ apply_device_up() (
     require_tc || return 1
     require_ingress_tc || return 1
     ingress_ensure_qdisc "$iface" || return 1
+    scgkeg_set_ingress_parent "$iface"
 
     prio=$(device_up_prio_for "$address" 2>/dev/null || true)
     [ -n "$prio" ] || prio=$(device_up_alloc_prio) || { write_error "no free upload filter slot available"; return 1; }
     burst=$(scgkeg_police_burst_bytes "$kbps")
 
-    scgkeg_tc filter replace dev "$iface" parent "$SCGKEG_INGRESS_HANDLE" protocol ip \
+    # shellcheck disable=SC2086
+    scgkeg_tc filter replace dev "$iface" $SCGKEG_INGRESS_PARENT protocol ip \
         prio "$prio" u32 match ip src "$address"/32 \
         police rate "${kbps}kbit" burst "$burst" drop 2>"$ERROR_FILE" || {
         write_error "failed to install upload filter for $address: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
         return 1
     }
-    if ! scgkeg_tc filter show dev "$iface" parent "$SCGKEG_INGRESS_HANDLE" 2>/dev/null | \
+    # shellcheck disable=SC2086
+    if ! scgkeg_tc filter show dev "$iface" $SCGKEG_INGRESS_PARENT 2>/dev/null | \
         "$SCGKEG_GREP" -q "src $address"; then
         write_error "verification failed: no upload filter on $iface matches $address"
         return 1
@@ -744,7 +742,7 @@ remove_device_up() (
         if [ "$dip" = "$address" ]; then
             found=0
             if scgkeg_iface_exists "$dif"; then
-                scgkeg_tc filter del dev "$dif" parent "$SCGKEG_INGRESS_HANDLE" prio "$dprio" u32 2>/dev/null || true
+                scgkeg_ingress_del "$dif" "$dprio" 2>/dev/null || true
             fi
             scgkeg_log "device upload policy removed: ip=$address prio=$dprio iface=$dif"
         else
@@ -1182,7 +1180,9 @@ status() (
     if [ -n "$active" ] && scgkeg_iface_exists "$active" && scgkeg_tc_ready; then
         if ingress_present "$active"; then
             printf 'Ingress qdisc: present on %s\n' "$active"
-            scgkeg_tc filter show dev "$active" parent "$SCGKEG_INGRESS_HANDLE" 2>/dev/null | "$SCGKEG_SED" -n '1,12p'
+            scgkeg_set_ingress_parent "$active"
+            # shellcheck disable=SC2086
+            scgkeg_tc filter show dev "$active" $SCGKEG_INGRESS_PARENT 2>/dev/null | "$SCGKEG_SED" -n '1,12p'
         else
             printf 'Ingress qdisc: none\n'
         fi

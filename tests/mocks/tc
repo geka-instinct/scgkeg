@@ -144,7 +144,12 @@ case "$obj:$action" in
     filter:replace|filter:add)
         # The real u32 parser rejects an empty major in a flowid (": What is :1").
         case " $* " in *" flowid :"*) printf 'What is ":1"?\n' >&2; exit 1 ;; esac
-        if ingress_parent "$parent"; then
+        # The ingress hook is addressed two ways: `parent ffff:` on a plain
+        # ingress qdisc, and the bare `ingress` selector on Android's shared
+        # clsact (on-device, `parent ffff:` is rejected with EINVAL there).
+        # Both spellings land in the same ingress filter store, like the
+        # kernel: `filter show dev IF ingress` lists either one.
+        if ingress_parent "$parent" || [ "$ingress" = "1" ]; then
             file="$state/ingressfilters.$dev"
             if [ -f "$file" ]; then
                 grep -v "pref $prio " "$file" > "$file.new" 2>/dev/null || : > "$file.new"
@@ -179,7 +184,7 @@ case "$obj:$action" in
         exit 0
         ;;
     filter:show)
-        if ingress_parent "$parent"; then
+        if ingress_parent "$parent" || [ "$ingress" = "1" ]; then
             [ -f "$state/ingressfilters.$dev" ] && cat "$state/ingressfilters.$dev"
             exit 0
         fi
@@ -187,7 +192,7 @@ case "$obj:$action" in
         exit 0
         ;;
     filter:del)
-        if ingress_parent "$parent"; then
+        if ingress_parent "$parent" || [ "$ingress" = "1" ]; then
             file="$state/ingressfilters.$dev"
             if [ -f "$file" ]; then
                 grep -v "pref $prio " "$file" > "$file.new" 2>/dev/null || : > "$file.new"

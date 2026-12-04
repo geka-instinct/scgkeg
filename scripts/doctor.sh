@@ -98,11 +98,51 @@ check_tc() {
     else
         warn tc-htb "BusyBox tc has no htb/u32 support: the global limit works, per-device shaping does not. Put a static iproute2 tc at $ROOTDIR/bin/tc"
     fi
-    if [ "$SCGKEG_TC_HTB" = "1" ]; then
-        ok tc-ingress "ingress policing available (upload limits possible)"
-    else
+    # Ingress policing is verified by check_ingress() below, which installs
+    # a real probe filter on the hotspot interface: tc kind alone proves
+    # nothing about the hook (see the probe).
+}
+
+check_ingress() {
+    if [ "$SCGKEG_TC_HTB" != "1" ]; then
         warn tc-ingress "BusyBox tc has no police action: upload limits need iproute2 tc"
+        return
     fi
+    if [ -z "$iface" ]; then
+        warn tc-ingress "ingress policing not verified: no hotspot interface detected"
+        return
+    fi
+    scgkeg_set_ingress_parent "$iface"
+    # The probe slot must be free: never touch a filter that is already there.
+    # shellcheck disable=SC2086
+    listing=$(scgkeg_tc filter show dev "$iface" $SCGKEG_INGRESS_PARENT 2>/dev/null | scgkeg_strip_noise)
+    if printf '%s\n' "$listing" | "$SCGKEG_GREP" -Eqi "(pref|prio)[[:space:]]+$SCGKEG_INGRESS_PROBE_PRIO([[:space:]]|$)"; then
+        warn tc-ingress "probe slot pref $SCGKEG_INGRESS_PROBE_PRIO is already in use on $iface; ingress policing not probed"
+        return
+    fi
+    # shellcheck disable=SC2086
+    probe_err=$(scgkeg_tc filter add dev "$iface" $SCGKEG_INGRESS_PARENT protocol ip pref "$SCGKEG_INGRESS_PROBE_PRIO" u32 match u32 0 0 2>&1) || {
+        warn tc-ingress "probe filter did not install on $iface: $probe_err"
+        return
+    }
+    # shellcheck disable=SC2086
+    listing=$(scgkeg_tc filter show dev "$iface" $SCGKEG_INGRESS_PARENT 2>/dev/null | scgkeg_strip_noise)
+    if ! printf '%s\n' "$listing" | "$SCGKEG_GREP" -Eqi "(pref|prio)[[:space:]]+$SCGKEG_INGRESS_PROBE_PRIO([[:space:]]|$)"; then
+        warn tc-ingress "probe filter installed on $iface but does not show in the filter list"
+        scgkeg_ingress_del "$iface" "$SCGKEG_INGRESS_PROBE_PRIO" 2>/dev/null || true
+        return
+    fi
+    if ! scgkeg_ingress_del "$iface" "$SCGKEG_INGRESS_PROBE_PRIO" 2>/dev/null; then
+        warn tc-ingress "probe filter installed on $iface but could not be removed; pref $SCGKEG_INGRESS_PROBE_PRIO may still be present"
+        return
+    fi
+    # shellcheck disable=SC2086
+    listing=$(scgkeg_tc filter show dev "$iface" $SCGKEG_INGRESS_PARENT 2>/dev/null | scgkeg_strip_noise)
+    if printf '%s\n' "$listing" | "$SCGKEG_GREP" -Eqi "(pref|prio)[[:space:]]+$SCGKEG_INGRESS_PROBE_PRIO([[:space:]]|$)"; then
+        warn tc-ingress "probe filter still listed on $iface after removal"
+        return
+    fi
+    ok tc-ingress "probe filter installed, verified and removed on $iface (ingress policing works)"
 }
 
 check_interface() {
@@ -241,6 +281,7 @@ check_files
 check_tools
 check_tc
 check_interface
+check_ingress
 check_qdisc
 check_policy
 check_offload

@@ -1,5 +1,52 @@
 # Changelog
 
+## v1.3.4 — ingress policing uses the `ingress` selector on a shared clsact hook
+
+### Fixed
+
+- **Upload limits install on Android's shared clsact hook.** Every ingress
+  filter command used `parent ffff:`, the parent for a plain ingress qdisc,
+  and the kernel rejected it with `RTNETLINK answers: Invalid argument` on
+  the shared clsact qdisc netd attaches to the hotspot interface — so no
+  upload limit ever installed on the device, while download shaping worked.
+  Verified on-device (Redmi Note 12 Pro 4G, kernel 4.14.357-reforge, tc
+  iproute2-ss171113): `tc filter add dev wlan2 ingress protocol ip pref 500
+  u32 match u32 0 0` and the police variant (`police rate 512kbit burst 3000
+  drop`) both install with exit 0 and show `police 0x1 rate 512Kbit burst
+  2999b mtu 2Kb action drop`. A new `scgkeg_set_ingress_parent()` resolves
+  the selector per interface — the bare `ingress` selector on a shared
+  clsact, `parent ffff:` on a plain ingress qdisc — and every ingress
+  filter command (install, verify, delete, status, doctor probe, diagnostic
+  export) routes through it. Deletes use the matching form: `filter del dev
+  IF ingress pref N` on clsact (exactly the device-verified form), the old
+  `parent ffff: prio N u32` form on a plain ingress qdisc. The qdisc-add
+  path is unchanged, and the cleanup safety semantics are unchanged:
+  per-device filters before the catch-all, verification that owned filters
+  are gone, state files deleted only after verification, the shared clsact
+  and foreign filters never touched. Why the numeric `parent ffff:fff1`
+  still answers ENOENT while the `ingress` selector works is not
+  established and is not claimed here.
+- **Doctor proves ingress policing instead of inferring it.** `doctor.sh`
+  printed "ingress policing available" from the tc binary kind alone, which
+  was wrong on a device where every install failed. It now installs a real
+  probe filter (bare u32 at pref 500, outside the module's and netd's
+  slots), verifies it appears, deletes it, verifies it is gone, and reports
+  ok only if every step passes; a busy probe slot, a failed install, or no
+  hotspot interface is a warning with the reason, and the probe never
+  touches a filter that is already there. The diagnostic bundle's ingress
+  section likewise reads `tc filter show dev IF ingress` instead of
+  `parent ffff:`, which showed nothing on clsact.
+
+### Known limitations
+
+- Per-device upload matching (`match ip src /32`) and rate enforcement
+  under real upload load are still unproven on the device: only the
+  catch-all match and the install path were verified. The timer restore
+  for upload limits is likewise only proven for download limits so far.
+- `filter replace` with the `ingress` selector was not literally the
+  device-verified form (`filter add` was); the first on-device apply after
+  this release is the check for it.
+
 ## v1.3.3-mv1 — timers lock, soft-block burst, HTB quantum, honest offload, IPv6 warning, efficiency
 
 ### Fixed
