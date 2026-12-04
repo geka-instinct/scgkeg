@@ -63,7 +63,7 @@ printf '%s\n' "$ROOTDIR" > "$RUN_DIR/module_root" 2>/dev/null || true
 chmod 0600 "$RUN_DIR/module_root" 2>/dev/null || true
 
 missing=""
-for script in common.sh hotspot.sh qos_engine.sh device_manager.sh analytics.sh database.sh doctor.sh; do
+for script in common.sh hotspot.sh qos_engine.sh device_manager.sh analytics.sh database.sh doctor.sh webui_job.sh; do
     [ -f "$ROOTDIR/scripts/$script" ] || missing="$missing $script"
 done
 [ -z "$missing" ] || log "WARNING: missing module scripts:$missing"

@@ -1,5 +1,53 @@
 # Changelog
 
+## Unreleased — WebUI responsiveness, live countdowns, device identity
+
+### Fixed
+
+- **The WebUI no longer freezes on every button.** A limit apply used to
+  block the page for 10–15 s: the bridge call waited for the whole shell
+  command (state lock, tc calls, then a dashboard refresh that re-ran a
+  full hotspot detect and a device-list refresh), and a device-tab Apply
+  paid for three hotspot reconciles (apply, refresh, list). Long actions
+  now run as background jobs (`scripts/webui_job.sh start`, polled with
+  `status` — one `cat` of a small file): the start call returns in
+  milliseconds, the button shows the elapsed time while the job runs, and
+  the page — including the countdown below — stays responsive. The
+  dashboard also reads the cached interface (`hotspot.sh active`, one
+  `cat`) instead of re-running detect on every refresh, and
+  `device_manager.sh list` is a pure read now (the supervisor refreshes
+  every cycle; the Refresh button refreshes explicitly). No engine
+  behaviour changed: rates, filters and timers are applied exactly as
+  before, only the path that runs them.
+- **Timer countdowns tick live.** The dashboard and the device rows showed
+  a static "ends in Ns" that only moved after a manual Refresh. The page
+  now re-renders the remaining time from the timer's expiry epoch once a
+  second; when a countdown reaches zero it re-fetches the state (the
+  limit may have changed) and re-fetches once more after 15 s, covering
+  the supervisor tick that restores the previous limit up to a cycle
+  later. The Refresh button still works as before.
+- **The device list stops double-counting.** The dashboard counted every
+  record, including offline ones from a previous subnet, as "connected",
+  and `hotspot.sh status` counted the IPv6 link-local row of a phone as a
+  second client. The dashboard now counts live devices only (offline
+  records are shown as "+N offline"), offline rows are dimmed and show
+  when they were last seen, and the status count is one row per MAC (the
+  IPv4 row wins; a global IPv6 row is kept only when the MAC has no IPv4
+  row). The snapshot file itself is unchanged.
+
+### Added
+
+- **Per-device manufacturer and model line.** Each device row now shows
+  the vendor from the MAC OUI (`scripts/oui.txt`, 974 prefixes from the
+  IEEE registry, filtered to handset/mobile vendors), the DHCP hostname
+  the client sent (dnsmasq leases), and a confidence badge: confirmed
+  (real MAC, OUI hit), likely (a DHCP name, but no certain vendor),
+  unknown (neither). A locally-administered (randomized) MAC is shown as
+  "Random MAC" and never guessed — on a network where every client
+  randomizes, the line comes from the DHCP names alone. The model is only
+  ever a guess from that name (e.g. Redmi-Note-12); the codename is not
+  promised.
+
 ## v1.3.5 — duplicate u32 nodes, timer previous, update.json automation
 
 ### Fixed
