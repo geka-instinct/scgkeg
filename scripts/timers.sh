@@ -59,6 +59,18 @@ qos() {
 # written to the data log (scgkeg.log) so a diagnostic bundle can prove
 # the restore happened. When both logs are the same file, the line is
 # written once.
+#
+# Prompt restore: the supervisor only runs `tick` once per cycle (default
+# INTERVAL 30 s), so a restore could fire up to ~30 s after expiry — on
+# device a 512 kbit/s timer expired 09:36:41 and the limit was still 512 at
+# 09:37:06. Shortening the tick would cost battery on a phone, so instead
+# store() arms a detached one-shot waker (arm_timer_waker) that sleeps until
+# the timer's expiry and then runs `timers.sh _wake`, which ticks once. The
+# tick stays the authority and the backstop: records are absolute epochs, so
+# if the waker dies (reboot, kill) or cannot take the lock when it wakes, the
+# supervisor tick still expires the timer on its next cycle. A waker whose
+# timer was removed early, or re-timed to a later expiry, finds nothing due
+# and is a no-op; it never re-arms itself.
 expire_log() {
     scgkeg_log "$*"
     data_log="${SCGKEG_LOG_DIR:-}/scgkeg.log"
@@ -112,6 +124,59 @@ store() {
     } > "$TIMERS.new" 2>/dev/null || return 1
     "$SCGKEG_MV" -f "$TIMERS.new" "$TIMERS" || return 1
     "$SCGKEG_CHMOD" 0600 "$TIMERS" 2>/dev/null || true
+    # The record is durable now; arm the waker that restores it on time.
+    # Best-effort: if arming fails, the supervisor tick is the backstop.
+    arm_timer_waker "$expires" || true
+}
+
+# Arm a detached one-shot waker for a timer that was just stored. The waker
+# sleeps until the timer's expiry and then runs `timers.sh _wake`, which
+# ticks once, so the restore fires within a second or two of expiry instead
+# of waiting for the supervisor's next cycle (up to INTERVAL late). One
+# waker is armed per timed set; each exits after one tick, and a waker left
+# over from a re-timed limit simply no-ops at the old expiry.
+# The parent holds the state lock here, so the inherited SCGKEG_LOCK_HELD
+# flag is cleared for the child: an inherited 1 would make the waker's tick
+# run unlocked (scgkeg_lock_take is a no-op for children of the lock
+# holder), and the waker must take the lock itself when it ticks.
+arm_timer_waker() {
+    expires="$1"
+    scgkeg_valid_uint "$expires" || return 0
+    now=$(scgkeg_now)
+    scgkeg_valid_uint "$now" || return 0
+    [ "$expires" -gt "$now" ] || return 0
+    timer_sh="$ROOTDIR/scripts/timers.sh"
+    if scgkeg_cmd_usable "$SCGKEG_NOHUP"; then
+        SCGKEG_LOCK_HELD='' "$SCGKEG_NOHUP" "$SCGKEG_SH" "$timer_sh" _wake "$expires" >/dev/null 2>&1 < /dev/null &
+    else
+        # No nohup (some minimal shells): a plain background launch still
+        # survives the setting shell exiting, as its fds are all detached.
+        SCGKEG_LOCK_HELD='' "$SCGKEG_SH" "$timer_sh" _wake "$expires" >/dev/null 2>&1 < /dev/null &
+    fi
+    return 0
+}
+
+# The waker's entry point (internal command, not for interactive use):
+# sleep until the timer's expiry, then tick once. The state lock is taken
+# only AFTER the sleep: holding it across the sleep would block every other
+# SCGKEG operation for the timer's whole duration. If the lock cannot be
+# taken, the waker gives up and the supervisor tick is the backstop. A tick
+# with nothing due (timer removed early, or re-timed later) is a no-op.
+wake_timer() {
+    expires="$1"
+    scgkeg_valid_uint "$expires" || { printf 'Usage: %s _wake EXPIRES_EPOCH\n' "$0" >&2; return 2; }
+    now=$(scgkeg_now)
+    scgkeg_valid_uint "$now" || return 1
+    delay=$((expires - now))
+    if [ "$delay" -gt 0 ]; then
+        scgkeg_sleep "$delay"
+    fi
+    if ! scgkeg_lock_take; then
+        scgkeg_log "timer waker: state lock busy, leaving expiry to the supervisor tick"
+        return 1
+    fi
+    trap 'scgkeg_lock_release' EXIT INT TERM HUP
+    tick
 }
 
 valid_ip() {
@@ -220,6 +285,16 @@ tick() {
     return 0
 }
 
+# _wake is internal (the one-shot waker spawned by store()). It is NOT in
+# the lock-taking case below: it must sleep first and take the lock only
+# when it wakes, never hold it across the sleep.
+case "${1:-list}" in
+    _wake)
+        wake_timer "${2:-}"
+        exit $?
+        ;;
+esac
+
 case "${1:-list}" in
     global|device|block|cancel|tick)
         # Mutating commands take the shared state lock first, exactly like
@@ -242,7 +317,7 @@ case "${1:-list}" in
     list) list_timers ;;
     tick) tick ;;
     *)
-        printf 'Usage: %s {global RATE DURATION|device IP RATE DURATION [restore|remove]|block IP [DURATION]|cancel global|IP|list|tick}\n' "$0" >&2
+        printf 'Usage: %s {global RATE DURATION|device IP RATE DURATION [restore|remove]|block IP [DURATION]|cancel global|IP|list|tick|_wake EXPIRES_EPOCH}\n' "$0" >&2
         exit 2
         ;;
 esac

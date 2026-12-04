@@ -33,10 +33,27 @@ jobs:
       # file modes), and the workflow must not depend on it.
       - name: Build module zip
         run: sh build.sh
+      # Stamp a versionCode derived from the version plus the CI run number
+      # (e.g. v1.3.5 + run 61 -> 13561), so every CI artifact is newer than
+      # the previous one (KernelSU compares versionCode for updates). The
+      # version string stays as-is (v1.3.5). The code is the version digits
+      # concatenated with the run number, so it grows 1351, 1352, ...
+      # 13510, 13512, ... as builds continue.
+      - name: Stamp artifact versionCode
+        run: |
+          VER=$(sed -n 's/^version=v//p' build/scgkeg/module.prop | tr -d '.')
+          CODE="${VER}${{ github.run_number }}"
+          sed -i "s/^versionCode=.*/versionCode=$CODE/" build/scgkeg/module.prop
+          grep '^versionCode=' build/scgkeg/module.prop
+      # Upload the staged module directory (not the dist zip) so the
+      # downloaded artifact has module.prop at its root and is directly
+      # flashable. The old dist/*.zip artifact wrapped the module zip
+      # inside another zip, so KernelSU found no module.prop and showed
+      # ID/Module/Version/Author as "unknown".
       - uses: actions/upload-artifact@v4
         with:
           name: scgkeg-module
-          path: dist/*.zip
+          path: build/scgkeg/
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
