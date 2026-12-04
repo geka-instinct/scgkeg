@@ -256,6 +256,7 @@ diag_run "status" "$SCGKEG_SH" "$SCGKEG_ROOT/scripts/qos_engine.sh" status
 
 diag_section "Hardware offload and traffic proof"
 diag_run "offload status" "$SCGKEG_SH" "$SCGKEG_ROOT/scripts/offload.sh" status
+diag_run "upload probe (last result; run doctor.sh probe-upload for a fresh one)" "$SCGKEG_SH" "$SCGKEG_ROOT/scripts/datapath_probe.sh" show
 diag_run "traffic proof (5 s; run it while a limited client downloads)" "$SCGKEG_SH" "$SCGKEG_ROOT/scripts/proof.sh" 5
 
 # ---------------------------------------------------------------------------
