@@ -116,6 +116,7 @@ delete_value() {
     [ -f "$target" ] || return 0
     temp="${target}.new.$$"
     "$SCGKEG_AWK" -F'=' -v key="$2" '$1 != key' "$target" > "$temp" || return 1
+    "$SCGKEG_CHMOD" 0600 "$temp" 2>/dev/null || true
     "$SCGKEG_MV" -f "$temp" "$target" 2>/dev/null || return 1
     scgkeg_log "database value deleted: file=$1 key=$2"
 }
@@ -156,6 +157,7 @@ repair() {
         target=$(valid_file "$file") || return 1
         [ -f "$source" ] || continue
         cp -f "$source" "${target}.repair" 2>/dev/null || return 1
+        "$SCGKEG_CHMOD" 0600 "${target}.repair" 2>/dev/null || true
         "$SCGKEG_MV" -f "${target}.repair" "$target" 2>/dev/null || return 1
     done
     scgkeg_log "database repaired from backup: $newest"
@@ -171,6 +173,7 @@ migrate() {
             scgkeg_warn "unknown database schema: $current"
             backup >/dev/null 2>&1 || true
             printf '%s\n' "$SCHEMA_VERSION" > "${SCHEMA_FILE}.new" || return 1
+            "$SCGKEG_CHMOD" 0600 "${SCHEMA_FILE}.new" 2>/dev/null || true
             "$SCGKEG_MV" -f "${SCHEMA_FILE}.new" "$SCHEMA_FILE" 2>/dev/null || return 1
             ;;
     esac
