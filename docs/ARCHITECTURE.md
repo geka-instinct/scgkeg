@@ -129,7 +129,8 @@ expiry, finds nothing due and is a no-op; it never re-arms itself.
 | `data/clients.snapshot` | `ip\|mac\|state\|iface\|family` |
 | `data/analytics.samples` | `ts\|iface\|rx\|tx`, 24 h retention |
 | `data/analytics.daily` | `day\|iface\|rx_bytes\|tx_bytes`, 30 d retention |
-| `run/` | `active_iface`, `service.lock`, `stop`, `analytics.last` |
+| `data/analytics.devices` | `day\|mac\|down_bytes\|up_bytes\|up_drops`, 30 d retention (V2-A) |
+| `run/` | `active_iface`, `service.lock`, `stop`, `analytics.last`, `analytics.devices.last` (V2-A) |
 | `log/` | `service.log`, `boot.log`, `uninstall.log`, rotated at 512 KiB |
 
 Writes go through a temp file plus rename. Values are read by key with `sed`,
@@ -141,6 +142,40 @@ never `eval`ed.
 appends a raw sample, folds the delta into today's row for that interface, and
 prunes at most once an hour. Interface totals are never presented as per-device
 usage.
+
+### Per-device accounting (V2-A)
+
+The same sample also calls `qos_engine.sh device-counters`, which reads the
+kernel counters the module owns — one `tc -s class show` for download (HTB
+class Sent bytes, device minors 100-999) and one `tc -s filter show … ingress`
+for upload (police Sent bytes, slots 10-99) — and resolves each row to a MAC:
+class → IP via `qos.devices`, prio → IP via `qos.devices.up` (the filter's
+own `match ip src` is authoritative when the record disagrees), then IP → MAC
+via `device.bind` with `clients.snapshot` as fallback. The sampler keys on
+MAC, not IP, so a device that moved to a new address (hotspot subnet change)
+keeps its history; rows that cannot be resolved to a MAC are skipped and
+counted on stderr, never attributed to anyone.
+
+Deltas are folded into `data/analytics.devices` (`day|mac|down_bytes|
+up_bytes|up_drops`, 30-day retention, same atomic-write + backup discipline
+as the other state files) against the last sample in
+`run/analytics.devices.last` (`mac|dl_class|dl_bytes|up_prio|up_bytes|
+up_drops`). A counter that went backwards — a qdisc rebuild zeroes the
+counters — or a class/prio that changed re-baselines that direction instead
+of counting as negative usage or a huge jump. `up_drops` is the packet count
+the police dropped. Sent bytes are taken as the bytes the police let through
+and drops are reported separately, never added to usage; this reading of the
+police counters must be confirmed on-device against a known upload (see the
+V2-A PR's verification list).
+The catch-all upload slot (pref 999) and netd's BPF slots (pref 2/3) are
+outside the per-device range and never produce a row. With only BusyBox tc
+there are no class counters, so `device-counters` prints a warning and no
+rows instead of pretending.
+
+Engine-side data surface: `analytics.sh devices` prints today's rows and
+`analytics.sh history devices` prints all retained rows; `status` adds a
+separate "Per-device today" section. The WebUI reads these later; it does
+not parse `tc` output itself.
 
 ## WebUI contract
 
@@ -154,6 +189,31 @@ instead of an empty success.
 `ui.js` is the only file that binds events, and `index.html` loads it as a
 module with an external stylesheet, so there is exactly one handler per control.
 
+Long actions never run on the bridge call itself: `ui.js` starts them with
+`webui_job.sh start` (which returns in milliseconds) and polls `status` once a
+second until the job reports done. The poll is one `cat` of a small job file,
+so the page stays responsive — including the countdowns — while an apply waits
+on the state lock or runs its tc calls. The dashboard reads the cached
+interface (`hotspot.sh active`) instead of re-running detect on every refresh,
+and `device_manager.sh list` is a pure read: the supervisor refreshes the
+records every cycle and the Refresh button refreshes explicitly.
+
+Timer countdowns tick live: the page stores the expiry epoch from
+`timers.sh list` and re-renders the remaining time once a second. When a
+countdown reaches zero it re-fetches the state, and once more after 15 s, to
+cover the supervisor tick that restores the previous limit up to a cycle later.
+
+## Device identity
+
+`device_manager.sh list` appends VENDOR, NAME and BADGE to every row. VENDOR
+comes from the MAC OUI (`scripts/oui.txt`, curated from the IEEE registry,
+handset/mobile vendors only); a locally-administered (randomized) MAC is
+reported as "Random MAC" and never looked up, and a prefix outside the table
+is "Unknown", never a guess. NAME is the DHCP hostname from the dnsmasq
+leases file, cleaned up — a guess at the model, never the codename. BADGE is
+the confidence in the identification: confirmed (real MAC, OUI hit), likely
+(a DHCP name, but no certain vendor), unknown (neither).
+
 ## Failure handling
 
 Missing binary, no interface, non-root execution, foreign qdisc, unsupported
@@ -164,8 +224,9 @@ process.
 
 ## Extension points
 
-- Per-device byte accounting: parse `tc -s class show` counters, or use
-  nftables sets; never relabel interface totals.
+- Per-device byte accounting: done in V2-A (`analytics.devices`, keyed by
+  MAC). Quotas (V2-B) and weekly history (V2-C) build on those counters;
+  never relabel interface totals as per-device usage.
 - Full IPv6 per-device shaping (`protocol ipv6`, `match ip6 dst`) — see the
   IPv6 section below; detection and warning only in v1.3.3-mv1.
 - Quota enforcement on top of the accounting counters (the device table already

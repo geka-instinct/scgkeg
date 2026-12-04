@@ -854,6 +854,83 @@ scgkeg_egress_duplicates() {
     return 0
 }
 
+# --- Per-device counter parsers (V2-A) -------------------------------------
+# The two helpers below read a `tc -s` listing on stdin and print one row per
+# kernel object the module owns. They are pure parsers: the caller runs tc
+# once per direction and resolves the rows to MACs. Both spellings of the
+# u32 match are understood: the dotted `match ip src 10.0.0.5/32` that
+# `tc -p` prints and the hex `match 0aee02d9/ffffffff` of the default
+# output. Interval expressions ({8}) are avoided: some old awks do not
+# support them.
+#
+# Parse `tc -s class show` and print one `classid|bytes` line per device
+# class (minor in SCGKEG_DEVICE_MINOR_BASE..MAX). The root and global
+# classes are ignored; a class with no Sent line produces no row.
+scgkeg_class_counters() {
+    "$SCGKEG_AWK" -v base="$SCGKEG_DEVICE_MINOR_BASE" \
+        -v max="$SCGKEG_DEVICE_MINOR_MAX" '
+        /^class htb 1:/ {
+            cur = ""
+            if ($3 ~ /^1:[0-9]+$/) {
+                split($3, a, ":")
+                if (a[2] + 0 >= base && a[2] + 0 <= max) cur = $3
+            }
+        }
+        /^ Sent [0-9]+ bytes/ && cur != "" {
+            print cur "|" $2
+            cur = ""
+        }'
+}
+
+# Parse `tc -s filter show dev IF ingress` and print one
+# `prio|src_ip|bytes|drops` line per per-device police slot (prio
+# SCGKEG_INGRESS_PRIO_MIN..MAX). Sent bytes are the bytes the police let
+# through; drops is the packet count the police dropped, reported
+# separately from usage. The catch-all slot (pref 999) and netd's BPF slots
+# (pref 2/3) are outside the range and never produce a row. A block with no
+# Sent line (no counters) produces no row.
+scgkeg_ingress_counters() {
+    "$SCGKEG_AWK" -v min="$SCGKEG_INGRESS_PRIO_MIN" \
+        -v max="$SCGKEG_INGRESS_PRIO_MAX" '
+        /^filter / {
+            pref = ""; src = ""
+            for (i = 1; i <= NF; i++) {
+                if ($i == "pref" || $i == "prio") pref = $(i + 1)
+            }
+        }
+        {
+            for (i = 1; i <= NF; i++) {
+                if ($i == "src" && $(i + 1) ~ /^[0-9][0-9.]*(\/[0-9]+)?$/) {
+                    src = $(i + 1)
+                    sub(/\/.*/, "", src)
+                } else if ($i == "match" && $(i + 1) ~ /^[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]\/ffffffff$/) {
+                    h = tolower($(i + 1))
+                    sub(/\/.*/, "", h)
+                    src = ""
+                    for (k = 1; k <= 7; k += 2) {
+                        pair = substr(h, k, 2)
+                        v = 0
+                        for (j = 1; j <= 2; j++) {
+                            c = substr(pair, j, 1)
+                            v = v * 16 + index("0123456789abcdef", c) - 1
+                        }
+                        src = src (src == "" ? "" : ".") v
+                    }
+                }
+            }
+        }
+        /^ Sent [0-9]+ bytes/ {
+            if (pref != "" && pref + 0 >= min && pref + 0 <= max && src != "" && src != "0.0.0.0") {
+                drops = 0
+                for (i = 1; i <= NF; i++) {
+                    if ($i == "(dropped" || $i == "dropped") drops = $(i + 1) + 0
+                }
+                print pref "|" src "|" $2 "|" drops
+            }
+            pref = ""; src = ""
+        }'
+}
+
 # --- Single-writer lock --------------------------------------------------
 # The supervisor, the WebUI bridge and a hand-run command all read-modify-write
 # the same state files. One directory lock with stale-owner recovery stops two
