@@ -99,6 +99,31 @@ cannot prove it owns.
 (`tc class show`/`tc qdisc show` for the expected rate). Equal state means no
 mutation at all. This replaced a 5 s loop that replaced the qdisc on every tick.
 
+### "Limit lost" events (V2-K)
+
+A repair used to be visible only as a line in `service.log`, which the user
+never sees. When reconcile finds a saved limit missing from the kernel and
+repairs it — or tries and fails — it records a structured event in
+`data/qos.events`, one line per loss:
+
+```
+2026-12-04 11:40:10|global|root-changed|iface=wlan1 rate=512kps|lost
+```
+
+`scope` is `global`, `device` or `upload`; `reason` is `root-missing` (no
+root qdisc at all), `root-changed` (a different root is installed),
+`rate-mismatch` (the root is ours but the rate drifted), `device-policy-lost`,
+`upload-policy-lost`, or `repair-failed` (the re-apply itself was refused).
+`state` is `lost` until reconcile verifies the limit back in place, then
+`restored`; removing the limit deliberately clears its open events too.
+An open loss is recorded once, not once per supervisor tick, and the file
+is bounded to the last 20 events (pruned like analytics). `status()` shows
+the count, the unresolved count and the latest event — the WebUI dashboard
+displays that status output, so the event is visible there with no WebUI
+change — and the diagnostic bundle includes the events file as its own
+section. A dismiss action in the WebUI is a follow-up for after the WebUI
+responsiveness work (PR #4) merges.
+
 ### Timer restore promptness
 
 The supervisor only runs `timers.sh tick` once per cycle (default INTERVAL
@@ -127,6 +152,7 @@ expiry, finds nothing due and is a no-op; it never re-arms itself.
 | `data/qos.devices` | `ip\|kbps\|classid\|iface\|ts` |
 | `data/qos.owner` | `iface`, `root`, `kind` |
 | `data/qos.error` | last failure message |
+| `data/qos.events` | `timestamp\|scope\|reason\|detail\|state`, last 20 limit-loss events (V2-K) |
 | `data/clients.snapshot` | `ip\|mac\|state\|iface\|family` |
 | `data/analytics.samples` | `ts\|iface\|rx\|tx`, 24 h retention |
 | `data/analytics.daily` | `day\|iface\|rx_bytes\|tx_bytes`, 30 d retention |
