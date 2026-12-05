@@ -15,7 +15,12 @@
 #   remove-device-up IP        remove a recorded per-device upload filter
 #   reconcile                  re-apply saved policy only when it drifted
 #   cleanup                    remove recorded SCGKEG-owned rules
+#   emergency-cleanup          manual only: remove the module's own rules
+#                              and the policy files that describe them
 #   status                     show verified qdisc/class state
+#   device-counters [IFACE]    per-device byte counters (V2-A), one row
+#                              per MAC: mac|dl_class|dl_bytes|up_prio|
+#                              up_bytes|up_drops (read-only, no lock)
 #
 # Hierarchy (iproute2 tc):
 #   root 1: htb default 10
@@ -82,11 +87,38 @@ trap 'qos_cleanup_exit' EXIT INT TERM HUP
 
 POLICY_FILE="$SCGKEG_DATA_DIR/global.conf"
 DEVICE_FILE="$SCGKEG_DATA_DIR/qos.devices"
+# IPv6 siblings of the device records above, one row per address:
+#   qos.devices.v6:    addr|kbps|classid|iface|mac|ts (download filter)
+#   qos.devices.up.v6: addr|kbps|prio|iface|mac|ts   (upload police)
+# A device has one IPv4 address but a SET of IPv6 addresses (stable SLAAC
+# plus rotating privacy addresses), so the set lives in its own files
+# instead of being folded into the single-IP device.bind record. The
+# download filter for every address points at the same HTB class, so
+# IPv4+IPv6 download share one cap; upload is policed per protocol, so
+# IPv4 and IPv6 upload can each reach the rate (2x in total) — that
+# asymmetry is inherent to the two mechanisms and is documented, not
+# hidden. See docs/ARCHITECTURE.md.
+DEVICE_V6_FILE="$SCGKEG_DATA_DIR/qos.devices.v6"
+DEVICE_UP_V6_FILE="$SCGKEG_DATA_DIR/qos.devices.up.v6"
 OWNER_FILE="$SCGKEG_DATA_DIR/qos.owner"
 ERROR_FILE="$SCGKEG_DATA_DIR/qos.error"
+# Pre-apply snapshot (V2-N4): the policy in force immediately before the
+# apply that is running, so a failed apply can be rolled back to it.
+SNAPSHOT_FILE="$SCGKEG_DATA_DIR/qos.snapshot"
+# One structured line per rollback / emergency cleanup (D4), last 50 kept.
+ROLLBACK_LOG="$SCGKEG_DATA_DIR/qos.rollback.log"
+ROLLBACK_LOG_MAX=50
+# V2-K: structured "limit lost" events, one line per loss
+# (timestamp|scope|reason|detail|state). See record_limit_lost below.
+EVENTS_FILE="$SCGKEG_DATA_DIR/qos.events"
+SCGKEG_EVENTS_MAX="${SCGKEG_EVENTS_MAX:-20}"
 OWNER_UP_FILE="$SCGKEG_DATA_DIR/qos.owner.up"
 POLICY_UP_FILE="$SCGKEG_DATA_DIR/global.up.conf"
 DEVICE_UP_FILE="$SCGKEG_DATA_DIR/qos.devices.up"
+# Recorded fq_codel capability: "supported=1|0" plus the epoch it was
+# probed at (see fq_codel_known_unsupported). Written only by a leaf
+# install attempt, never by a read.
+FQ_CODEL_FILE="$SCGKEG_DATA_DIR/qos.fq_codel"
 # Device limits belong to a device, not to an address: kind|mac|kbps|ip, where
 # ip is the address the limit is installed on right now ("-" while the device
 # is away). Reconcile moves the installed limit when the device gets a new IP.
@@ -104,11 +136,793 @@ clear_error() (
     "$SCGKEG_RM" -f "$ERROR_FILE" 2>/dev/null || true
 )
 
+# --- Connection protection & automatic rollback (V2-N4) -------------------
+# Snapshot the policy before an apply, verify the kernel rules by read-back
+# (the existing invariant, unchanged), run a real connectivity test, and
+# roll back to the previous policy on failure. Kernel verification and
+# connectivity verification are separate stages with separate verdicts: a
+# limit that is bypassed by IPA offload still passes the connectivity test,
+# correctly — bypass is a shaping failure, not a connectivity failure, and
+# proof.sh stays the tool that judges whether a limit holds.
+#
+# Sequence (one shared wrapper, qos_guarded_apply, around the four applies):
+#   snapshot -> baseline connectivity test -> install (unchanged) ->
+#   kernel verification (unchanged) -> connectivity test ->
+#   commit, or rollback on (a) kernel-verification failure, (b) a
+#   connectivity failure when the identical baseline passed.
+# A failed baseline or an inconclusive test never rolls back: the test
+# cannot tell a broken apply from a broken upstream, so the new policy
+# stays and the warning is logged. Rollback restores the policy files AND
+# the kernel state together, under the same lock, so the next supervisor
+# tick cannot re-install the bad policy. Rollback's internal applies run
+# with SCGKEG_TIMER_INTERNAL=1 and never touch timers.conf.
+#
+# If restoring the previous policy itself fails verification, the fallback
+# is fail open to no-limit, loudly (D6): the owned rules are cleared, the
+# failure is logged as ERROR and written to qos.error, and the policy
+# files keep describing the previous policy so the next supervisor tick
+# retries the restore. This fallback is PROVISIONAL: it is a safety
+# trade-off (a half-installed tree of unknown shape is worse than no
+# shaping), not a settled user decision — see the PR body.
+#
+# Reconcile's own repairs are NOT guarded (D10): reconcile re-applies the
+# saved policy, which already passed verification when it was installed,
+# and rolling back inside it would need a second notion of "previous".
+
+# Automatic rollback is on by default. settings.conf: rollback_auto=0
+# disables it (warnings only, today's behaviour); read at apply time.
+qos_rollback_auto() (
+    settings_file="$SCGKEG_CONFIG_DIR/settings.conf"
+    [ -f "$settings_file" ] || return 0
+    [ "$(scgkeg_get_config "$settings_file" rollback_auto 2>/dev/null || true)" = "0" ] && return 1
+    return 0
+)
+
+# Write data/qos.snapshot from the live policy files plus a live kernel
+# capture (diagnostic only, capped at 40 lines). Called before ANY tc
+# mutation — including before apply_global deletes the root qdisc on a
+# previous interface — so the snapshot never describes a half-moved
+# policy. Fails the apply when it cannot be written: an apply without a
+# snapshot has no rollback. The snapshot is single-slot and is never part
+# of database.sh backup: a stale snapshot must never roll back a newer
+# policy, and the backup already is the history.
+qos_snapshot_take() (
+    snap_trigger="$1"
+    snap_iface="$2"
+    snap_requested="$3"
+    snap_temp="${SNAPSHOT_FILE}.new.$$"
+    {
+        printf '# SCGKEG pre-apply snapshot — written before any tc mutation, read only by rollback\n'
+        printf 'epoch=%s\n' "$(scgkeg_now)"
+        printf 'trigger=%s\n' "$snap_trigger"
+        printf 'iface=%s\n' "$snap_iface"
+        printf 'requested=%s\n' "$snap_requested"
+        for snap_pair in "global.conf:$POLICY_FILE" "qos.devices:$DEVICE_FILE" \
+            "global.up.conf:$POLICY_UP_FILE" "qos.devices.up:$DEVICE_UP_FILE" \
+            "qos.owner:$OWNER_FILE" "qos.owner.up:$OWNER_UP_FILE" \
+            "device.bind:$BIND_FILE"; do
+            snap_section=${snap_pair%%:*}
+            snap_file=${snap_pair#*:}
+            printf '%s\n' "--- $snap_section"
+            if [ -f "$snap_file" ]; then
+                "$SCGKEG_CAT" "$snap_file" 2>/dev/null || printf 'ABSENT\n'
+            else
+                printf 'ABSENT\n'
+            fi
+        done
+        printf '%s\n' '--- kernel'
+        {
+            scgkeg_tc qdisc show dev "$snap_iface" 2>/dev/null
+            scgkeg_tc class show dev "$snap_iface" 2>/dev/null
+            scgkeg_tc filter show dev "$snap_iface" parent "$SCGKEG_ROOT_HANDLE" 2>/dev/null
+            scgkeg_set_ingress_parent "$snap_iface" 2>/dev/null
+            # shellcheck disable=SC2086
+            scgkeg_tc filter show dev "$snap_iface" $SCGKEG_INGRESS_PARENT 2>/dev/null
+        } | "$SCGKEG_SED" -n '1,40p'
+    } > "$snap_temp" 2>/dev/null || { "$SCGKEG_RM" -f "$snap_temp" 2>/dev/null; return 1; }
+    "$SCGKEG_CHMOD" 0600 "$snap_temp" 2>/dev/null || true
+    "$SCGKEG_MV" -f "$snap_temp" "$SNAPSHOT_FILE" 2>/dev/null || { "$SCGKEG_RM" -f "$snap_temp" 2>/dev/null; return 1; }
+    return 0
+)
+
+# Print the body of one --- section of the snapshot (verbatim, without the
+# marker line), or nothing when the section is missing. A section whose
+# file did not exist holds the single line ABSENT.
+qos_snapshot_section() (
+    section_name="$1"
+    [ -f "$SNAPSHOT_FILE" ] || return 1
+    "$SCGKEG_AWK" -v sec="--- $section_name" '
+        $0 == sec { on = 1; next }
+        /^--- / { if (on) exit; on = 0 }
+        on { print }
+    ' "$SNAPSHOT_FILE" 2>/dev/null
+)
+
+# True when the snapshot holds a real policy file for SECTION (not ABSENT,
+# not empty).
+qos_snapshot_has() (
+    has_body=$(qos_snapshot_section "$1" 2>/dev/null) || return 1
+    [ -n "$has_body" ] && [ "$has_body" != "ABSENT" ]
+)
+
+# Rewrite one policy file from its snapshot section (atomic temp + rename,
+# mode 0600). An ABSENT or empty section removes the file: "no policy" is
+# a first-class snapshot, and rolling back to it means clearing.
+qos_snapshot_restore_file() (
+    restore_section="$1"
+    restore_target="$2"
+    restore_body=$(qos_snapshot_section "$restore_section" 2>/dev/null) || return 1
+    if [ -z "$restore_body" ] || [ "$restore_body" = "ABSENT" ]; then
+        "$SCGKEG_RM" -f "$restore_target" 2>/dev/null || true
+        return 0
+    fi
+    scgkeg_atomic_write "$restore_target" "$restore_body"
+)
+
+# The previous rate (kbit/s, or "none") the snapshot records for TRIGGER:
+# the global rate for a global apply, the device's old rate for a device
+# apply. Used for the rollback log line only — never as a restore target.
+qos_snapshot_previous() (
+    prev_trigger="$1"
+    prev_key="${2:-}"
+    case "$prev_trigger" in
+        apply-global)
+            prev_value=$(qos_snapshot_section global.conf 2>/dev/null | "$SCGKEG_SED" -n 's/^LIMIT_KPS=//p')
+            ;;
+        apply-device)
+            prev_value=$(qos_snapshot_section qos.devices 2>/dev/null | "$SCGKEG_AWK" -F'|' -v ip="$prev_key" '$1 == ip { print $2; exit }' 2>/dev/null)
+            ;;
+        apply-global-up)
+            prev_value=$(qos_snapshot_section global.up.conf 2>/dev/null | "$SCGKEG_SED" -n 's/^LIMIT_KPS=//p')
+            ;;
+        apply-device-up)
+            prev_value=$(qos_snapshot_section qos.devices.up 2>/dev/null | "$SCGKEG_AWK" -F'|' -v ip="$prev_key" '$1 == ip { print $2; exit }' 2>/dev/null)
+            ;;
+        *) prev_value="" ;;
+    esac
+    [ -n "$prev_value" ] || prev_value=none
+    printf '%s\n' "$prev_value"
+)
+
+# One structured rollback-log line, kept to the last ROLLBACK_LOG_MAX:
+#   epoch|trigger|iface|requested_kbps|previous_kbps|reason|baseline|after|restore_ok
+qos_rollback_log() (
+    log_trigger="$1"; log_iface="$2"; log_requested="$3"; log_previous="$4"
+    log_reason="$5"; log_baseline="$6"; log_after="$7"; log_ok="$8"
+    log_reason=$(printf '%s' "$log_reason" | "$SCGKEG_TR" '|\n' '  ' | "$SCGKEG_SED" 's/  */ /g')
+    log_line="$(scgkeg_now)|$log_trigger|$log_iface|$log_requested|$log_previous|$log_reason|$log_baseline|$log_after|$log_ok"
+    printf '%s\n' "$log_line" >> "$ROLLBACK_LOG" 2>/dev/null || return 1
+    log_temp="${ROLLBACK_LOG}.new.$$"
+    "$SCGKEG_TAIL" -n "$ROLLBACK_LOG_MAX" "$ROLLBACK_LOG" > "$log_temp" 2>/dev/null && \
+        "$SCGKEG_MV" -f "$log_temp" "$ROLLBACK_LOG" 2>/dev/null
+    return 0
+)
+
+# True when the live kernel state matches the snapshot's policy: the
+# global rate (or no owned root when the snapshot has no global policy),
+# every recorded device class/filter, the upload police filter (or no
+# recorded upload filter when the snapshot has none). This is the same
+# check the rollback uses to verify its restore — and the wrapper uses it
+# first to tell "the apply failed before changing anything" (no rollback
+# needed) from "the apply left a half-installed tree" (roll back).
+qos_live_matches_snapshot() (
+    check_iface="${1:-}"
+    if qos_snapshot_has global.conf; then
+        snap_rate=$(qos_snapshot_section global.conf 2>/dev/null | "$SCGKEG_SED" -n 's/^LIMIT_KPS=//p')
+        snap_iface=$(qos_snapshot_section global.conf 2>/dev/null | "$SCGKEG_SED" -n 's/^IFACE=//p')
+        [ -n "$snap_rate" ] && [ -n "$snap_iface" ] || return 1
+        global_state_ok "$snap_iface" "$snap_rate" || return 1
+        if qos_snapshot_has qos.devices; then
+            snap_devices=$(qos_snapshot_section qos.devices 2>/dev/null || true)
+            # shellcheck disable=SC2086
+            for dev_row in $snap_devices; do
+                dev_ip=${dev_row%%|*}; dev_rest=${dev_row#*|}
+                dev_kbps=${dev_rest%%|*}; dev_rest=${dev_rest#*|}
+                dev_class=${dev_rest%%|*}; dev_rest=${dev_rest#*|}
+                dev_if=${dev_rest%%|*}
+                [ -n "$dev_ip" ] || continue
+                device_state_ok "$dev_if" "$dev_ip" "$dev_class" "$dev_kbps" || return 1
+            done
+        fi
+    else
+        # No download policy in the snapshot: no owned root may remain on
+        # the snapshot owner interface or on the interface the apply ran
+        # on. Only the owner record proves ownership — an htb root with
+        # the module handle that another tool installed is foreign, and
+        # this check must never mistake it for ours.
+        snap_owner=$(qos_snapshot_section qos.owner 2>/dev/null | "$SCGKEG_SED" -n 's/^iface=//p')
+        for cand in "$snap_owner" "$check_iface"; do
+            [ -n "$cand" ] || continue
+            scgkeg_iface_exists "$cand" || continue
+            is_owned_root "$cand" 2>/dev/null && return 1
+        done
+    fi
+    if qos_snapshot_has global.up.conf; then
+        snap_up_rate=$(qos_snapshot_section global.up.conf 2>/dev/null | "$SCGKEG_SED" -n 's/^LIMIT_KPS=//p')
+        snap_up_iface=$(qos_snapshot_section global.up.conf 2>/dev/null | "$SCGKEG_SED" -n 's/^IFACE=//p')
+        [ -n "$snap_up_rate" ] && [ -n "$snap_up_iface" ] || return 1
+        ingress_global_single "$snap_up_iface" "$snap_up_rate" || return 1
+        if qos_snapshot_has qos.devices.up; then
+            snap_up_devices=$(qos_snapshot_section qos.devices.up 2>/dev/null || true)
+            # shellcheck disable=SC2086
+            for up_row in $snap_up_devices; do
+                up_ip=${up_row%%|*}; up_rest=${up_row#*|}
+                up_kbps=${up_rest%%|*}; up_rest=${up_rest#*|}
+                up_prio=${up_rest%%|*}; up_rest=${up_rest#*|}
+                up_if=${up_rest%%|*}
+                [ -n "$up_ip" ] || continue
+                ingress_device_single "$up_if" "$up_prio" "$up_ip" "$up_kbps" || return 1
+            done
+        fi
+    else
+        # No catch-all upload policy in the snapshot: every recorded
+        # device upload filter must be gone, and no police node may sit
+        # at the catch-all prio on the interface the apply ran on (the
+        # failed apply could have installed one without saving ownership
+        # yet; the apply's foreign-filter guard means a node there is
+        # ours, not another tool's).
+        snap_up_owner=$(qos_snapshot_section qos.owner.up 2>/dev/null | "$SCGKEG_SED" -n 's/^iface=//p')
+        snap_up_ifaces=$(qos_snapshot_section qos.devices.up 2>/dev/null | "$SCGKEG_AWK" -F'|' '!seen[$4]++ && $4 != "" { print $4 }' 2>/dev/null || true)
+        # shellcheck disable=SC2086
+        for up_iface in $snap_up_ifaces $snap_up_owner; do
+            [ -n "$up_iface" ] || continue
+            scgkeg_iface_exists "$up_iface" || continue
+            ingress_present "$up_iface" 2>/dev/null || continue
+            ingress_recorded_filters_gone "$up_iface" "$snap_up_owner" || return 1
+        done
+        if [ -n "$check_iface" ] && scgkeg_iface_exists "$check_iface" && ingress_present "$check_iface" 2>/dev/null; then
+            [ "$(scgkeg_ingress_police_count "$check_iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" 2>/dev/null)" = "0" ] || return 1
+        fi
+    fi
+    return 0
+)
+
+# Kernel only: remove the recorded device classes/filters and the owned
+# root. No state file is touched — the caller has already restored the
+# policy files from the snapshot (rollback), or the files must stay so
+# the next supervisor tick retries the restore (fail open).
+qos_clear_owned_down_kernel() (
+    cd_iface="${1:-}"
+    if [ -f "$DEVICE_FILE" ]; then
+        while IFS='|' read -r dip dkbps dclass dif dts; do
+            [ -n "$dip" ] || continue
+            [ -n "$dclass" ] || continue
+            scgkeg_iface_exists "$dif" || continue
+            scgkeg_tc filter del dev "$dif" parent "$SCGKEG_ROOT_HANDLE" prio "${dclass#1:}" u32 2>/dev/null || true
+            scgkeg_tc class del dev "$dif" classid "$dclass" 2>/dev/null || true
+        done < "$DEVICE_FILE"
+    fi
+    cd_owner=$(scgkeg_get_config "$OWNER_FILE" iface 2>/dev/null || true)
+    for cd_cand in "$cd_owner" "$cd_iface"; do
+        [ -n "$cd_cand" ] || continue
+        scgkeg_iface_exists "$cd_cand" || continue
+        is_owned_root "$cd_cand" || continue
+        scgkeg_tc qdisc del dev "$cd_cand" root 2>/dev/null || true
+    done
+    return 0
+)
+
+# Re-install the kernel state the snapshot describes, through the normal
+# apply/clear functions (never raw tc replays): they carry the
+# delete-then-add install, the foreign-qdisc refusal and the read-back
+# verification. Device upload rows are re-applied explicitly — unlike the
+# download side, apply_global_up does not re-apply them.
+qos_restore_kernel() (
+    rk_iface="$1"
+    if qos_snapshot_has global.conf; then
+        rk_rate=$(qos_snapshot_section global.conf 2>/dev/null | "$SCGKEG_SED" -n 's/^LIMIT_KPS=//p')
+        rk_siface=$(qos_snapshot_section global.conf 2>/dev/null | "$SCGKEG_SED" -n 's/^IFACE=//p')
+        if [ -n "$rk_rate" ] && [ -n "$rk_siface" ]; then
+            apply_global "$rk_rate" "$rk_siface" >/dev/null 2>&1 || \
+                scgkeg_log "rollback: could not re-apply the previous global policy on $rk_siface"
+            # apply_global re-applies recorded device classes; repair any
+            # it missed instead of assuming it.
+            rk_devices=$(qos_snapshot_section qos.devices 2>/dev/null || true)
+            # shellcheck disable=SC2086
+            for rk_row in $rk_devices; do
+                rk_ip=${rk_row%%|*}; rk_rest=${rk_row#*|}
+                rk_kbps=${rk_rest%%|*}; rk_rest=${rk_rest#*|}
+                rk_class=${rk_rest%%|*}; rk_rest=${rk_rest#*|}
+                rk_dif=${rk_rest%%|*}
+                [ -n "$rk_ip" ] || continue
+                device_state_ok "$rk_dif" "$rk_ip" "$rk_class" "$rk_kbps" 2>/dev/null || \
+                    apply_device "$rk_ip" "$rk_kbps" "$rk_dif" >/dev/null 2>&1 || \
+                    scgkeg_log "rollback: could not re-apply the previous limit of $rk_ip"
+            done
+        fi
+    else
+        qos_clear_owned_down_kernel "$rk_iface" || true
+        # A snapshot with device rows but no global policy should not
+        # happen (a device limit always builds the tree, recorded as
+        # devices-only); restore the rows anyway, through the normal path.
+        rk_devices=$(qos_snapshot_section qos.devices 2>/dev/null || true)
+        # shellcheck disable=SC2086
+        for rk_row in $rk_devices; do
+            rk_ip=${rk_row%%|*}; rk_rest=${rk_row#*|}
+            rk_kbps=${rk_rest%%|*}; rk_rest=${rk_rest#*|}
+            rk_dif=${rk_rest#*|}; rk_dif=${rk_dif%%|*}
+            [ -n "$rk_ip" ] || continue
+            apply_device "$rk_ip" "$rk_kbps" "$rk_dif" >/dev/null 2>&1 || \
+                scgkeg_log "rollback: could not re-apply the previous limit of $rk_ip"
+        done
+    fi
+    if qos_snapshot_has global.up.conf; then
+        rk_up_rate=$(qos_snapshot_section global.up.conf 2>/dev/null | "$SCGKEG_SED" -n 's/^LIMIT_KPS=//p')
+        rk_up_iface=$(qos_snapshot_section global.up.conf 2>/dev/null | "$SCGKEG_SED" -n 's/^IFACE=//p')
+        if [ -n "$rk_up_rate" ] && [ -n "$rk_up_iface" ]; then
+            apply_global_up "$rk_up_rate" "$rk_up_iface" >/dev/null 2>&1 || \
+                scgkeg_log "rollback: could not re-apply the previous upload policy on $rk_up_iface"
+        fi
+    else
+        rk_up_owner=$(qos_snapshot_section qos.owner.up 2>/dev/null | "$SCGKEG_SED" -n 's/^iface=//p')
+        remove_owned_upload_filters "$rk_up_owner" >/dev/null 2>&1 || true
+    fi
+    rk_up_devices=$(qos_snapshot_section qos.devices.up 2>/dev/null || true)
+    # shellcheck disable=SC2086
+    for rk_row in $rk_up_devices; do
+        rk_ip=${rk_row%%|*}; rk_rest=${rk_row#*|}
+        rk_kbps=${rk_rest%%|*}; rk_rest=${rk_rest#*|}
+        rk_prio=${rk_rest%%|*}; rk_rest=${rk_rest#*|}
+        rk_dif=${rk_rest%%|*}
+        [ -n "$rk_ip" ] || continue
+        ingress_device_single "$rk_dif" "$rk_prio" "$rk_ip" "$rk_kbps" 2>/dev/null || \
+            apply_device_up "$rk_ip" "$rk_kbps" "$rk_dif" >/dev/null 2>&1 || \
+            scgkeg_log "rollback: could not re-apply the previous upload limit of $rk_ip"
+    done
+    return 0
+)
+
+# Remove what the failed (or connectivity-rejected) apply installed that
+# the restore itself cannot reach: a root qdisc or police filter on an
+# interface the previous policy does not cover, and a class/filter for a
+# device the snapshot has no record for. Every deletion is gated on proof
+# the apply put it there: the apply succeeded, or the kernel state changed
+# across the apply (pre/post markers from the wrapper), and — for a
+# device filter — the filter matches that device. Nothing foreign is ever
+# deleted on this evidence alone.
+qos_rollback_sweep() (
+    sw_trigger="$1"; sw_iface="$2"; sw_key="${3:-}"; sw_apply_rc="${4:-1}"
+    sw_pre_root="${5:-}"; sw_post_root="${6:-}"
+    sw_up_prio="${7:-}"; sw_pre_up="${8:-0}"; sw_post_up="${9:-0}"
+    sw_down_minor="${10:-}"; sw_pre_down="${11:-0}"; sw_post_down="${12:-0}"
+    [ -n "$sw_iface" ] || return 0
+    # 1. Cross-interface root: the apply installed an htb root on an
+    #    interface the previous policy does not cover.
+    sw_snap_iface=$(qos_snapshot_section global.conf 2>/dev/null | "$SCGKEG_SED" -n 's/^IFACE=//p')
+    [ -n "$sw_snap_iface" ] || sw_snap_iface=$(qos_snapshot_section qos.owner 2>/dev/null | "$SCGKEG_SED" -n 's/^iface=//p')
+    if [ "$sw_iface" != "$sw_snap_iface" ] && scgkeg_iface_exists "$sw_iface"; then
+        sw_kind=$(scgkeg_root_qdisc_kind "$sw_iface" 2>/dev/null || true)
+        sw_handle=$(scgkeg_root_handle "$sw_iface" 2>/dev/null || true)
+        if [ "$sw_kind" = "htb" ] && [ "$sw_handle" = "$SCGKEG_ROOT_HANDLE" ]; then
+            if [ "$sw_apply_rc" = "0" ] || [ "$sw_pre_root" != "$sw_post_root" ]; then
+                scgkeg_tc qdisc del dev "$sw_iface" root 2>/dev/null || true
+                scgkeg_log "rollback: removed the apply's root qdisc from $sw_iface (previous policy is on ${sw_snap_iface:-none})"
+            fi
+        fi
+    fi
+    # 2. Cross-interface upload filter: same, for the ingress hook.
+    sw_snap_up=$(qos_snapshot_section global.up.conf 2>/dev/null | "$SCGKEG_SED" -n 's/^IFACE=//p')
+    [ -n "$sw_snap_up" ] || sw_snap_up=$(qos_snapshot_section qos.owner.up 2>/dev/null | "$SCGKEG_SED" -n 's/^iface=//p')
+    if [ "$sw_iface" != "$sw_snap_up" ] && [ -n "$sw_up_prio" ] && scgkeg_iface_exists "$sw_iface" && ingress_present "$sw_iface" 2>/dev/null; then
+        if [ "$sw_apply_rc" = "0" ] || [ "${sw_post_up:-0}" -gt "${sw_pre_up:-0}" ] 2>/dev/null; then
+            if [ "$sw_trigger" = "apply-device-up" ]; then
+                sw_listing=$(scgkeg_ingress_listing "$sw_iface" 2>/dev/null || true)
+                case "$sw_listing" in
+                    *"src $sw_key"*)
+                        scgkeg_ingress_del "$sw_iface" "$sw_up_prio" 2>/dev/null || true
+                        scgkeg_log "rollback: removed the apply's upload filter for $sw_key from $sw_iface"
+                        ;;
+                esac
+            else
+                scgkeg_ingress_del "$sw_iface" "$sw_up_prio" 2>/dev/null || true
+                scgkeg_log "rollback: removed the apply's upload filter at prio $sw_up_prio from $sw_iface"
+            fi
+        fi
+    fi
+    # 3. Same-interface new-device download leftover: the apply installed
+    #    a class and filter for a device the snapshot has no record for,
+    #    so the restore never touched them.
+    if [ "$sw_trigger" = "apply-device" ] && [ -n "$sw_key" ] && [ -n "$sw_down_minor" ]; then
+        sw_has_row=$(qos_snapshot_section qos.devices 2>/dev/null | "$SCGKEG_AWK" -F'|' -v ip="$sw_key" '$1 == ip { print 1; exit }' 2>/dev/null || true)
+        if [ "$sw_has_row" != "1" ] && [ "${sw_post_down:-0}" -gt "${sw_pre_down:-0}" ] 2>/dev/null; then
+            if scgkeg_filter_has_ip "$sw_iface" "$SCGKEG_ROOT_HANDLE" "$sw_key" "1:$sw_down_minor" 2>/dev/null; then
+                scgkeg_tc filter del dev "$sw_iface" parent "$SCGKEG_ROOT_HANDLE" prio "$sw_down_minor" u32 2>/dev/null || true
+                scgkeg_tc class del dev "$sw_iface" classid "1:$sw_down_minor" 2>/dev/null || true
+                scgkeg_log "rollback: removed the apply's unrecorded class 1:$sw_down_minor for $sw_key from $sw_iface"
+            fi
+        fi
+    fi
+    # 4. Same-interface new-device upload leftover.
+    if [ "$sw_trigger" = "apply-device-up" ] && [ -n "$sw_key" ] && [ -n "$sw_up_prio" ]; then
+        sw_has_row=$(qos_snapshot_section qos.devices.up 2>/dev/null | "$SCGKEG_AWK" -F'|' -v ip="$sw_key" -v p="$sw_up_prio" '$1 == ip && $3 == p { print 1; exit }' 2>/dev/null || true)
+        if [ "$sw_has_row" != "1" ] && [ "${sw_post_up:-0}" -gt "${sw_pre_up:-0}" ] 2>/dev/null; then
+            sw_listing=$(scgkeg_ingress_listing "$sw_iface" 2>/dev/null || true)
+            case "$sw_listing" in
+                *"src $sw_key"*)
+                    scgkeg_ingress_del "$sw_iface" "$sw_up_prio" 2>/dev/null || true
+                    scgkeg_log "rollback: removed the apply's unrecorded upload filter for $sw_key from $sw_iface"
+                    ;;
+            esac
+        fi
+    fi
+    return 0
+)
+
+# Fail open to no-limit (D6, PROVISIONAL — see the header comment): the
+# restore of the previous policy failed verification, so remove the owned
+# kernel rules and say so loudly. The policy files keep describing the
+# previous policy, so the next supervisor tick retries the restore.
+# Returns 0 when the owned rules are verified gone, 1 otherwise.
+qos_fail_open() (
+    fo_iface="$1"
+    fo_reason="$2"
+    qos_clear_owned_down_kernel "$fo_iface" || true
+    fo_up_owner=$(scgkeg_get_config "$OWNER_UP_FILE" iface 2>/dev/null || true)
+    remove_owned_upload_filters "$fo_up_owner" >/dev/null 2>&1 || true
+    fo_ok=1
+    fo_owner=$(scgkeg_get_config "$OWNER_FILE" iface 2>/dev/null || true)
+    for fo_cand in "$fo_owner" "$fo_iface"; do
+        [ -n "$fo_cand" ] || continue
+        scgkeg_iface_exists "$fo_cand" || continue
+        is_owned_root "$fo_cand" 2>/dev/null && fo_ok=0
+    done
+    if [ -f "$DEVICE_FILE" ]; then
+        while IFS='|' read -r dip dkbps dclass dif dts; do
+            [ -n "$dip" ] || continue
+            device_state_ok "$dif" "$dip" "$dclass" "$dkbps" 2>/dev/null && fo_ok=0
+        done < "$DEVICE_FILE"
+    fi
+    if [ -n "$fo_up_owner" ] && scgkeg_iface_exists "$fo_up_owner" && ingress_present "$fo_up_owner" 2>/dev/null; then
+        ingress_recorded_filters_gone "$fo_up_owner" "$fo_up_owner" 2>/dev/null || fo_ok=0
+    fi
+    if [ "$fo_ok" = "1" ]; then
+        scgkeg_error "rollback failed; owned rules cleared (fail open to no-limit): $fo_reason — the previous policy is still recorded, the next supervisor tick retries restoring it"
+    else
+        scgkeg_error "rollback failed AND owned rules could not be fully cleared: $fo_reason — the previous policy is still recorded; run qos_engine.sh emergency-cleanup or inspect tc state by hand"
+    fi
+    [ "$fo_ok" = "1" ]
+)
+
+# Restore the snapshot: policy files first, then kernel state, then sweep
+# what the failed apply left behind, then verify. On a failed restore,
+# fail open (D6). Always returns 1: the apply that led here failed.
+# Args: trigger iface requested_kbps reason baseline after key apply_rc
+# pre_root post_root up_prio pre_up post_up down_minor pre_down post_down.
+qos_rollback() (
+    rb_trigger="$1"; rb_iface="$2"; rb_requested="$3"; rb_reason="$4"
+    rb_baseline="$5"; rb_after="$6"; rb_key="${7:-}"; rb_apply_rc="${8:-1}"
+    rb_pre_root="${9:-}"; rb_post_root="${10:-}"
+    rb_up_prio="${11:-}"; rb_pre_up="${12:-0}"; rb_post_up="${13:-0}"
+    rb_down_minor="${14:-}"; rb_pre_down="${15:-0}"; rb_post_down="${16:-0}"
+    rb_previous=$(qos_snapshot_previous "$rb_trigger" "$rb_key" 2>/dev/null || true)
+    [ -n "$rb_previous" ] || rb_previous=none
+    # Files first, then kernel: if the process dies in between, the next
+    # tick's reconcile converges toward the restored (previous) policy
+    # files — the safe direction. The reverse order would let reconcile
+    # re-install the bad policy.
+    qos_snapshot_restore_file global.conf "$POLICY_FILE" || true
+    qos_snapshot_restore_file qos.devices "$DEVICE_FILE" || true
+    qos_snapshot_restore_file global.up.conf "$POLICY_UP_FILE" || true
+    qos_snapshot_restore_file qos.devices.up "$DEVICE_UP_FILE" || true
+    qos_snapshot_restore_file qos.owner "$OWNER_FILE" || true
+    qos_snapshot_restore_file qos.owner.up "$OWNER_UP_FILE" || true
+    qos_snapshot_restore_file device.bind "$BIND_FILE" || true
+    # The restore's internal applies are not manual applies: they must
+    # not cancel or rewrite any timer record.
+    SCGKEG_TIMER_INTERNAL=1
+    export SCGKEG_TIMER_INTERNAL
+    qos_restore_kernel "$rb_iface" || true
+    qos_rollback_sweep "$rb_trigger" "$rb_iface" "$rb_key" "$rb_apply_rc" \
+        "$rb_pre_root" "$rb_post_root" "$rb_up_prio" "$rb_pre_up" "$rb_post_up" \
+        "$rb_down_minor" "$rb_pre_down" "$rb_post_down" || true
+    if qos_live_matches_snapshot "$rb_iface" 2>/dev/null; then
+        rb_restore_ok=1
+        rb_error="rolled back to the previous policy: $rb_reason"
+    else
+        rb_restore_ok=0
+        qos_fail_open "$rb_iface" "$rb_reason" || true
+        rb_error="rollback failed; owned rules cleared (fail open to no-limit): $rb_reason"
+    fi
+    offload_guard || true
+    write_error "$rb_error"
+    scgkeg_log "rollback: trigger=$rb_trigger iface=$rb_iface requested=${rb_requested}kbit previous=${rb_previous}kbit baseline=$rb_baseline after=$rb_after restore_ok=$rb_restore_ok reason=$rb_reason"
+    qos_rollback_log "$rb_trigger" "$rb_iface" "$rb_requested" "$rb_previous" "$rb_reason" "$rb_baseline" "$rb_after" "$rb_restore_ok" || true
+    return 1
+)
+
+# One REACHABLE IPv4 client on IFACE (or any interface when the snapshot
+# does not name one): the T2 target for the connectivity test.
+qos_reachable_client() (
+    [ -f "$CLIENTS_FILE" ] || return 1
+    "$SCGKEG_AWK" -F'|' -v iface="$1" '$3 == "REACHABLE" && ($5 == "" || $5 == "ipv4") && ($4 == "" || $4 == iface) { print $1; exit }' "$CLIENTS_FILE" 2>/dev/null
+)
+
+# Run scripts/connectivity.sh test with the gateway and one reachable
+# client. Prints verdict|detail; never fails — an unusable test is an
+# inconclusive verdict, not a script error.
+qos_connectivity_test() (
+    ct_iface="$1"
+    ct_gw=$(scgkeg_run "$ROOTDIR/scripts/hotspot.sh" gateway 2>/dev/null || true)
+    ct_client=$(qos_reachable_client "$ct_iface" 2>/dev/null || true)
+    ct_out=$(scgkeg_run "$ROOTDIR/scripts/connectivity.sh" test "$ct_gw" "$ct_client" 2>/dev/null || true)
+    [ -n "$ct_out" ] || ct_out='inconclusive|connectivity test could not run'
+    printf '%s\n' "$ct_out"
+)
+
+# Write the live kernel state of the given interfaces to FILE (one
+# qdisc / class / egress-filter / ingress-filter listing per interface,
+# no counters): a fingerprint for "did this apply change anything".
+# Used by the wrapper to tell a refusal before any mutation (foreign
+# qdisc, bad interface — no rollback) from a half-installed tree (roll
+# back). Comparing against the snapshot would be wrong here: state that
+# drifted before the apply is reconcile's job, not rollback's.
+qos_kernel_capture() (
+    cap_file="$1"; shift
+    : > "$cap_file" 2>/dev/null || return 1
+    for cap_iface in "$@"; do
+        {
+            printf '== %s\n' "$cap_iface"
+            scgkeg_tc qdisc show dev "$cap_iface" 2>/dev/null
+            scgkeg_tc class show dev "$cap_iface" 2>/dev/null
+            scgkeg_tc filter show dev "$cap_iface" parent "$SCGKEG_ROOT_HANDLE" 2>/dev/null
+            scgkeg_set_ingress_parent "$cap_iface" 2>/dev/null
+            # shellcheck disable=SC2086
+            scgkeg_tc filter show dev "$cap_iface" $SCGKEG_INGRESS_PARENT 2>/dev/null
+        } >> "$cap_file" 2>/dev/null || true
+    done
+    return 0
+)
+
+# The shared wrapper around the four applies: snapshot -> baseline ->
+# install (unchanged) -> kernel verification (unchanged) -> connectivity
+# test -> commit or rollback. Args: trigger rate iface-arg apply-fn, then
+# the apply function's own arguments. A rate that does not parse, an
+# interface that cannot be resolved, or rollback_auto=0 runs the apply
+# exactly as before, with no snapshot and no test.
+qos_guarded_apply() (
+    ga_trigger="$1"; ga_rate="$2"; ga_iface_arg="$3"; ga_fn="$4"; shift 4
+    case "$ga_trigger" in
+        apply-device|apply-device-up) ga_key="$1" ;;
+        *) ga_key="" ;;
+    esac
+    case "$ga_trigger" in
+        *-up)
+            if [ -n "$ga_iface_arg" ]; then ga_iface="$ga_iface_arg";
+            else ga_iface=$(ingress_iface_from_state 2>/dev/null || true); fi
+            ;;
+        *)
+            if [ -n "$ga_iface_arg" ]; then ga_iface="$ga_iface_arg";
+            else ga_iface=$(iface_from_state 2>/dev/null || true); fi
+            ;;
+    esac
+    ga_kbps=$(scgkeg_rate_kbps "$ga_rate" 2>/dev/null) || { "$ga_fn" "$@"; return $?; }
+    if [ -z "$ga_iface" ] || ! qos_rollback_auto; then
+        "$ga_fn" "$@"
+        return $?
+    fi
+    qos_snapshot_take "$ga_trigger" "$ga_iface" "$ga_kbps" || {
+        write_error "could not snapshot the previous policy before applying; refusing to change the policy"
+        return 1
+    }
+    ga_baseline=$(qos_connectivity_test "$ga_iface" 2>/dev/null || true)
+    ga_baseline_verdict=${ga_baseline%%|*}
+    [ -n "$ga_baseline_verdict" ] || ga_baseline_verdict=inconclusive
+    # Kernel fingerprint before the apply, on the target interface and on
+    # the previous owner interface when it differs: apply_global deletes
+    # the old interface's root before installing, so a failure there must
+    # count as a change even when the target interface looks untouched.
+    ga_cap_ifaces="$ga_iface"
+    ga_prev_owner=$(owner_iface 2>/dev/null || true)
+    if [ -n "$ga_prev_owner" ] && [ "$ga_prev_owner" != "$ga_iface" ]; then
+        ga_cap_ifaces="$ga_cap_ifaces $ga_prev_owner"
+    fi
+    ga_pre_cap="$SCGKEG_RUN_DIR/kernel-pre.$$.txt"
+    ga_post_cap="$SCGKEG_RUN_DIR/kernel-post.$$.txt"
+    # shellcheck disable=SC2086
+    qos_kernel_capture "$ga_pre_cap" $ga_cap_ifaces || true
+    # Pre/post markers for the rollback sweep: whether the apply changed
+    # the root qdisc or added a filter node at the allocation it used.
+    ga_pre_root=$(scgkeg_tc qdisc show dev "$ga_iface" 2>/dev/null | "$SCGKEG_SED" -n '1p')
+    ga_prio=""; ga_pre_up=0; ga_post_up=0
+    ga_minor=""; ga_pre_down=0; ga_post_down=0
+    case "$ga_trigger" in
+        apply-device)
+            ga_minor=$(device_minor_for "$ga_key" 2>/dev/null || true)
+            ga_minor=${ga_minor#*:}
+            [ -n "$ga_minor" ] || ga_minor=$(device_alloc_minor 2>/dev/null || true)
+            ga_pre_down=$(scgkeg_egress_filter_count "$ga_iface" "$ga_minor" 2>/dev/null || true)
+            [ -n "$ga_pre_down" ] || ga_pre_down=0
+            ;;
+        apply-device-up)
+            ga_prio=$(device_up_prio_for "$ga_key" 2>/dev/null || true)
+            [ -n "$ga_prio" ] || ga_prio=$(device_up_alloc_prio 2>/dev/null || true)
+            ga_pre_up=$(scgkeg_ingress_police_count "$ga_iface" "$ga_prio" 2>/dev/null || true)
+            [ -n "$ga_pre_up" ] || ga_pre_up=0
+            ;;
+        apply-global-up)
+            ga_prio="$SCGKEG_INGRESS_GLOBAL_PRIO"
+            ga_pre_up=$(scgkeg_ingress_police_count "$ga_iface" "$ga_prio" 2>/dev/null || true)
+            [ -n "$ga_pre_up" ] || ga_pre_up=0
+            ;;
+    esac
+    "$ga_fn" "$@"
+    ga_rc=$?
+    ga_post_root=$(scgkeg_tc qdisc show dev "$ga_iface" 2>/dev/null | "$SCGKEG_SED" -n '1p')
+    case "$ga_trigger" in
+        apply-device)
+            ga_post_down=$(scgkeg_egress_filter_count "$ga_iface" "$ga_minor" 2>/dev/null || true)
+            [ -n "$ga_post_down" ] || ga_post_down=0
+            ;;
+        apply-device-up|apply-global-up)
+            ga_post_up=$(scgkeg_ingress_police_count "$ga_iface" "$ga_prio" 2>/dev/null || true)
+            [ -n "$ga_post_up" ] || ga_post_up=0
+            ;;
+    esac
+    if [ "$ga_rc" -ne 0 ]; then
+        # A refusal before any mutation (foreign qdisc, bad interface)
+        # leaves the kernel fingerprint unchanged: report the error and
+        # do not invent a rollback for a change that never happened.
+        # shellcheck disable=SC2086
+        qos_kernel_capture "$ga_post_cap" $ga_cap_ifaces || true
+        ga_changed=1
+        "$SCGKEG_CMP" -s "$ga_pre_cap" "$ga_post_cap" 2>/dev/null && ga_changed=0
+        "$SCGKEG_RM" -f "$ga_pre_cap" "$ga_post_cap" 2>/dev/null || true
+        if [ "$ga_changed" = "0" ]; then
+            scgkeg_log "apply failed but the kernel state is unchanged; nothing to roll back"
+            return 1
+        fi
+        ga_reason=$("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null || true)
+        [ -n "$ga_reason" ] || ga_reason="apply failed"
+        qos_rollback "$ga_trigger" "$ga_iface" "$ga_kbps" "kernel verification failed: $ga_reason" \
+            "$ga_baseline_verdict" "-" "$ga_key" "$ga_rc" \
+            "$ga_pre_root" "$ga_post_root" "$ga_prio" "$ga_pre_up" "$ga_post_up" \
+            "$ga_minor" "$ga_pre_down" "$ga_post_down"
+        return 1
+    fi
+    "$SCGKEG_RM" -f "$ga_pre_cap" 2>/dev/null || true
+    ga_after=$(qos_connectivity_test "$ga_iface" 2>/dev/null || true)
+    ga_after_verdict=${ga_after%%|*}
+    [ -n "$ga_after_verdict" ] || ga_after_verdict=inconclusive
+    case "$ga_after_verdict" in
+        fail)
+            if [ "$ga_baseline_verdict" = "pass" ]; then
+                qos_rollback "$ga_trigger" "$ga_iface" "$ga_kbps" \
+                    "connectivity test failed after apply (passed before)" \
+                    "$ga_baseline_verdict" "$ga_after_verdict" "$ga_key" "$ga_rc" \
+                    "$ga_pre_root" "$ga_post_root" "$ga_prio" "$ga_pre_up" "$ga_post_up" \
+                    "$ga_minor" "$ga_pre_down" "$ga_post_down"
+                return 1
+            fi
+            scgkeg_warn "connectivity test failed after apply, but the baseline also failed ($ga_baseline_verdict); the new policy stays — the test cannot tell a broken apply from a broken upstream"
+            ;;
+        inconclusive)
+            scgkeg_warn "connectivity test inconclusive after apply (baseline $ga_baseline_verdict); the new policy stays"
+            ;;
+    esac
+    return 0
+)
+
+# Emergency cleanup (manual only — never from reconcile or doctor):
+# remove the module's own rules and the policy files that describe them,
+# then verify nothing owned remains. This is cleanup() exposed as a
+# command, not a new removal mechanism: foreign qdiscs and filters are
+# never touched, a shared clsact hook stays in place, and on failure the
+# state files are kept so a later run can retry. The policy files are
+# cleared too: a cleanup the supervisor silently re-installs within one
+# tick would be worse than useless, and this is an explicit user action.
+# A filter at a module prio that survives the cleanup is foreign and is
+# reported, not deleted.
+emergency_cleanup() (
+    ec_ifaces=""
+    ec_owner=$(scgkeg_get_config "$OWNER_FILE" iface 2>/dev/null || true)
+    [ -n "$ec_owner" ] && ec_ifaces="$ec_ifaces $ec_owner"
+    ec_up_owner=$(scgkeg_get_config "$OWNER_UP_FILE" iface 2>/dev/null || true)
+    [ -n "$ec_up_owner" ] && case " $ec_ifaces " in *" $ec_up_owner "*) ;; *) ec_ifaces="$ec_ifaces $ec_up_owner" ;; esac
+    ec_devices="$DEVICE_FILE $DEVICE_UP_FILE"
+    # shellcheck disable=SC2086
+    for ec_file in $ec_devices; do
+        [ -f "$ec_file" ] || continue
+        ec_list=$("$SCGKEG_AWK" -F'|' '!seen[$4]++ && $4 != "" { print $4 }' "$ec_file" 2>/dev/null || true)
+        # shellcheck disable=SC2086
+        for ec_iface in $ec_list; do
+            case " $ec_ifaces " in *" $ec_iface "*) ;; *) ec_ifaces="$ec_ifaces $ec_iface" ;; esac
+        done
+    done
+    # The recorded allocations, for the verify step: cleanup deletes the
+    # records, so they are captured before it runs.
+    ec_classes=""
+    if [ -f "$DEVICE_FILE" ]; then
+        ec_classes=$("$SCGKEG_AWK" -F'|' '$1 != "" && $3 != "" { print $4 "|" $3 }' "$DEVICE_FILE" 2>/dev/null || true)
+    fi
+    ec_up_prios=""
+    if [ -f "$DEVICE_UP_FILE" ]; then
+        ec_up_prios=$("$SCGKEG_AWK" -F'|' '$1 != "" && $3 != "" { print $4 "|" $3 }' "$DEVICE_UP_FILE" 2>/dev/null || true)
+    fi
+    if ! cleanup; then
+        ec_err=$("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null || true)
+        [ -n "$ec_err" ] || ec_err="cleanup failed"
+        qos_rollback_log emergency-cleanup "${ec_ifaces:-none}" - - "emergency cleanup failed: $ec_err" - - 0 || true
+        write_error "emergency cleanup failed: $ec_err"
+        return 1
+    fi
+    ec_leftover=""
+    # shellcheck disable=SC2086
+    for ec_pair in $ec_classes; do
+        ec_if=${ec_pair%%|*}; ec_class=${ec_pair#*|}
+        [ -n "$ec_if" ] || continue
+        scgkeg_iface_exists "$ec_if" || continue
+        if [ -n "$(scgkeg_class_line "$ec_if" "$ec_class" 2>/dev/null || true)" ]; then
+            ec_leftover="$ec_leftover $ec_if(class $ec_class)"
+        fi
+    done
+    # shellcheck disable=SC2086
+    for ec_pair in $ec_up_prios; do
+        ec_if=${ec_pair%%|*}; ec_prio=${ec_pair#*|}
+        [ -n "$ec_if" ] || continue
+        scgkeg_iface_exists "$ec_if" || continue
+        ingress_present "$ec_if" 2>/dev/null || continue
+        if [ "$(scgkeg_ingress_police_count "$ec_if" "$ec_prio" 2>/dev/null)" != "0" ]; then
+            ec_leftover="$ec_leftover $ec_if(ingress prio $ec_prio)"
+        fi
+    done
+    if [ -n "$ec_owner" ] && scgkeg_iface_exists "$ec_owner"; then
+        if is_owned_root "$ec_owner" 2>/dev/null; then
+            ec_leftover="$ec_leftover $ec_owner(root)"
+        fi
+    fi
+    if [ -n "$ec_up_owner" ] && scgkeg_iface_exists "$ec_up_owner" && ingress_present "$ec_up_owner" 2>/dev/null; then
+        if [ "$(scgkeg_ingress_police_count "$ec_up_owner" "$SCGKEG_INGRESS_GLOBAL_PRIO" 2>/dev/null)" != "0" ]; then
+            ec_leftover="$ec_leftover $ec_up_owner(ingress prio $SCGKEG_INGRESS_GLOBAL_PRIO)"
+        fi
+    fi
+    if [ -n "$ec_leftover" ]; then
+        write_error "emergency cleanup left owned rules behind:$ec_leftover"
+        qos_rollback_log emergency-cleanup "${ec_ifaces:-none}" - - "emergency cleanup left owned rules behind" - - 0 || true
+        return 1
+    fi
+    # A police filter at a module prio that is still there now is foreign:
+    # it is reported, not deleted.
+    ec_foreign=""
+    # shellcheck disable=SC2086
+    for ec_iface in $ec_ifaces; do
+        scgkeg_iface_exists "$ec_iface" || continue
+        ingress_present "$ec_iface" 2>/dev/null || continue
+        ec_prios=$(scgkeg_ingress_listing "$ec_iface" 2>/dev/null | "$SCGKEG_AWK" '
+            /^filter / { cur = ""; for (i = 1; i <= NF; i++) if ($i == "pref" || $i == "prio") cur = $(i + 1) }
+            /police/ && cur != "" && !seen[cur]++ { print cur }' 2>/dev/null || true)
+        # shellcheck disable=SC2086
+        for ec_prio in $ec_prios; do
+            if [ "$ec_prio" -ge "$SCGKEG_INGRESS_PRIO_MIN" ] 2>/dev/null && [ "$ec_prio" -le "$SCGKEG_INGRESS_PRIO_MAX" ] 2>/dev/null; then
+                ec_foreign="$ec_foreign $ec_iface(prio $ec_prio)"
+            elif [ "$ec_prio" = "$SCGKEG_INGRESS_GLOBAL_PRIO" ]; then
+                ec_foreign="$ec_foreign $ec_iface(prio $ec_prio)"
+            fi
+        done
+    done
+    scgkeg_log "emergency cleanup: all SCGKEG-owned rules removed${ec_foreign:+; foreign filters left in place:$ec_foreign}"
+    qos_rollback_log emergency-cleanup "${ec_ifaces:-none}" - - "emergency cleanup by user${ec_foreign:+; foreign filters left in place:$ec_foreign}" - - 1 || true
+    printf 'Emergency cleanup done: all SCGKEG-owned rules removed.\n'
+    [ -n "$ec_foreign" ] && printf 'Left in place (not owned by SCGKEG):%s\n' "$ec_foreign"
+    return 0
+    )
+# Record a partial-IPv6-coverage note where the WebUI/status can show it,
+# without failing the command that just succeeded. Used only under Strict
+# Dual-Stack Enforcement: the IPv4 limit is installed, but the device is
+# not fully limited, and the apply must not print a bare success. The note
+# is overwritten by the next success or failure, like any last-error line.
+note_partial_ipv6() (
+    printf '%s\n' "$*" > "${ERROR_FILE}.new" 2>/dev/null || true
+    "$SCGKEG_MV" -f "${ERROR_FILE}.new" "$ERROR_FILE" 2>/dev/null || true
+    scgkeg_log "WARNING: $*"
+)
+
 capabilities() (
     if scgkeg_tc_resolve; then tc_ok=1; else tc_ok=0; fi
     printf 'tc_available=%s\n' "$tc_ok"
     printf 'tc_command=%s\n' "${SCGKEG_TC_CMD:-none}"
     printf 'tc_kind=%s\n' "${SCGKEG_TC_KIND:-none}"
+    printf 'tc_source=%s\n' "${SCGKEG_TC_SOURCE:-none}"
+    printf 'tc_bundled=%s\n' "$(scgkeg_bundled_tc_status)"
     printf 'tc_htb=%s\n' "${SCGKEG_TC_HTB:-0}"
     printf 'ip_command=%s\n' "$SCGKEG_IP"
     printf 'ip_available=%s\n' "$(scgkeg_cmd_usable "$SCGKEG_IP" && printf 1 || printf 0)"
@@ -116,13 +930,29 @@ capabilities() (
     printf 'root_handle=%s\n' "$SCGKEG_ROOT_HANDLE"
     printf 'global_class=1:%s\n' "$SCGKEG_GLOBAL_CLASS"
     printf 'tc_ingress=%s\n' "$SCGKEG_TC_HTB"
+    printf 'tc_fq_codel=%s\n' "$(fq_codel_capability_text)"
     printf 'upload_mode=ingress-police\n'
+    # tc_ipv6 is the live capability probe (common.sh): 1 when this tc and
+    # kernel accept `match ip6` filters, 0 when they reject them, unknown
+    # when the probe could not run (no htb root and no ingress hook).
+    cap_iface=$(iface_from_state 2>/dev/null || true)
+    cap_ipv6=unknown
+    if [ -n "$cap_iface" ]; then
+        if scgkeg_tc_ipv6 "$cap_iface" 2>/dev/null; then
+            cap_ipv6=1
+        else
+            cap_rc=$?
+            [ "$cap_rc" = "1" ] && cap_ipv6=0 || cap_ipv6=unknown
+        fi
+    fi
+    printf 'tc_ipv6=%s\n' "$cap_ipv6"
+    [ "$cap_ipv6" = "0" ] && printf 'tc_ipv6_error=%s\n' "${SCGKEG_TC_IPV6_ERROR:-probe failed}"
 )
 
 require_tc() {
     scgkeg_require_root || return 1
     if ! scgkeg_tc_resolve; then
-        write_error "no traffic-control binary found (no bundled bin/tc, no /system/bin/tc, no busybox tc applet)"
+        write_error "no traffic-control binary found (no /system/bin/tc, no bundled bin/tc, no busybox tc applet)"
         return 1
     fi
     if ! scgkeg_tc_ready; then
@@ -261,6 +1091,87 @@ clear_exclusive_root() (
     esac
 )
 
+# --- fq_codel leaf qdiscs ------------------------------------------------
+# The recorded capability from the last leaf install attempt: 1 when a
+# leaf installed and read back, 0 when the install failed, empty when no
+# leaf install has ever been attempted.
+fq_codel_recorded() (
+    [ -f "$FQ_CODEL_FILE" ] || return 1
+    scgkeg_get_config "$FQ_CODEL_FILE" supported 2>/dev/null
+)
+
+# 1 when fq_codel leaves are known supported, 0 when known unsupported,
+# "unknown" before any leaf install has probed the kernel.
+fq_codel_capability_text() (
+    [ "${SCGKEG_FQ_CODEL_OVERRIDE:-}" = "1" ] && { printf '1\n'; return 0; }
+    [ "${SCGKEG_FQ_CODEL_OVERRIDE:-}" = "0" ] && { printf '0\n'; return 0; }
+    recorded=$(fq_codel_recorded 2>/dev/null || true)
+    [ -n "$recorded" ] && printf '%s\n' "$recorded" || printf 'unknown\n'
+)
+
+# True when the kernel is known not to support fq_codel: forced by
+# SCGKEG_FQ_CODEL_OVERRIDE=0, or a recorded negative probed less than
+# SCGKEG_FQ_CODEL_REPROBE_SECONDS ago. A negative older than that is
+# re-probed, so a kernel that gains fq_codel later does not stay
+# leaf-less forever. A record without a usable timestamp is trusted:
+# the safe direction is to skip a doomed install, not to retry it.
+fq_codel_known_unsupported() (
+    [ "${SCGKEG_FQ_CODEL_OVERRIDE:-}" = "0" ] && return 0
+    [ "${SCGKEG_FQ_CODEL_OVERRIDE:-}" = "1" ] && return 1
+    recorded=$(fq_codel_recorded 2>/dev/null || true)
+    [ "$recorded" = "0" ] || return 1
+    probed=$(scgkeg_get_config "$FQ_CODEL_FILE" ts 2>/dev/null || true)
+    scgkeg_valid_uint "$probed" || return 0
+    now=$(scgkeg_now 2>/dev/null || true)
+    scgkeg_valid_uint "$now" || return 0
+    [ $((now - probed)) -lt "$SCGKEG_FQ_CODEL_REPROBE_SECONDS" ]
+)
+
+# Record the outcome of a leaf install attempt. A positive never ages
+# out, so it is only written when it changes; a negative is always
+# rewritten, so a failed re-probe refreshes its timestamp instead of
+# leaving a stale record that forces an install attempt on every apply.
+record_fq_codel_capability() (
+    value="$1"
+    current=$(fq_codel_recorded 2>/dev/null || true)
+    [ "$current" = "$value" ] && [ "$value" = "1" ] && return 0
+    scgkeg_atomic_write "$FQ_CODEL_FILE" "supported=$value
+ts=$(scgkeg_now)" || true
+)
+
+# Attach the fq_codel leaf under one HTB class. Best-effort and never
+# fatal: a kernel without fq_codel leaves the class working without a
+# leaf, and the missing capability is recorded so later applies skip the
+# attempt instead of retrying it. `qdisc replace` with an explicit
+# handle installs or replaces in place, so a repeated apply leaves
+# exactly one leaf per class.
+ensure_leaf_fq_codel() (
+    leaf_iface="$1"
+    leaf_class="$2"
+    # Resolve here, not via the caller's copy: SCGKEG_TC_HTB is set by
+    # scgkeg_tc_resolve in the subshell that called it, and the tc reads
+    # reconcile does before this one all ran in their own subshells, so
+    # the flag is empty here unless this function resolves it itself.
+    scgkeg_tc_resolve 2>/dev/null || return 0
+    [ "$SCGKEG_TC_HTB" = "1" ] || return 0
+    scgkeg_valid_iface "$leaf_iface" || return 0
+    # The leaf hangs off the class: without the class there is nothing to
+    # attach to, and a failed install here would wrongly record the kernel
+    # as fq_codel-less (a restore that just failed to rebuild the class).
+    [ -n "$(scgkeg_class_line "$leaf_iface" "$leaf_class" 2>/dev/null || true)" ] || return 0
+    scgkeg_leaf_fq_codel_ok "$leaf_iface" "$leaf_class" 2>/dev/null && return 0
+    fq_codel_known_unsupported && return 0
+    handle=$(scgkeg_leaf_handle_for "$leaf_class")
+    if scgkeg_tc qdisc replace dev "$leaf_iface" parent "$leaf_class" handle "$handle" fq_codel 2>/dev/null && \
+        scgkeg_leaf_fq_codel_ok "$leaf_iface" "$leaf_class" 2>/dev/null; then
+        record_fq_codel_capability 1
+    else
+        record_fq_codel_capability 0
+        scgkeg_log "fq_codel leaf not available on $leaf_iface (class $leaf_class works without one)"
+    fi
+    return 0
+)
+
 apply_root_htb() (
     iface="$1"
     kbps="$2"
@@ -315,6 +1226,10 @@ apply_root_htb() (
         write_error "verification failed: default class 1:$SCGKEG_GLOBAL_CLASS on $iface is not ${kbps}kbit"
         return 1
     fi
+    # The default class carries the leaf too: unmatched traffic gets the
+    # AQM, not just the devices with their own class. The total class
+    # (1:1) is an interior class, not a leaf, so it gets none.
+    ensure_leaf_fq_codel "$iface" "1:$SCGKEG_GLOBAL_CLASS"
     return 0
 )
 
@@ -385,7 +1300,7 @@ TS=$(scgkeg_now)" || return 1
 )
 
 clear_global() (
-    [ -f "$OWNER_FILE" ] || { "$SCGKEG_RM" -f "$POLICY_FILE" 2>/dev/null; return 0; }
+    [ -f "$OWNER_FILE" ] || { "$SCGKEG_RM" -f "$POLICY_FILE" 2>/dev/null; clear_limit_lost global; return 0; }
     iface=$(owner_iface 2>/dev/null || true)
     # Per-device limits still need the htb tree: drop only the global cap by
     # going back to the unlimited ceiling, and keep the device classes.
@@ -393,6 +1308,7 @@ clear_global() (
         [ "$(scgkeg_root_qdisc_kind "$iface" 2>/dev/null || true)" = "htb" ]; then
         if apply_global "$SCGKEG_UNLIMITED_KBPS" "$iface" >/dev/null 2>&1; then
             scgkeg_log "global limit removed on $iface; per-device limits kept"
+            clear_limit_lost global
             return 0
         fi
     fi
@@ -403,7 +1319,8 @@ clear_global() (
         }
         scgkeg_log "global QoS removed: iface=$iface"
     fi
-    "$SCGKEG_RM" -f "$OWNER_FILE" "$POLICY_FILE" "$DEVICE_FILE" "$ERROR_FILE" 2>/dev/null || true
+    "$SCGKEG_RM" -f "$OWNER_FILE" "$POLICY_FILE" "$DEVICE_FILE" "$DEVICE_V6_FILE" "$ERROR_FILE" 2>/dev/null || true
+    clear_limit_lost global
     return 0
 )
 
@@ -464,30 +1381,40 @@ kind=ingress"
 
 # tc prints the filter slot as "pref" and the police rate as e.g. "512Kbit";
 # accept either spelling of the slot so this survives iproute2 wording changes.
+# The third argument names the protocol (default `ip`): the IPv6 catch-all
+# shares prio 999 with the IPv4 one, so the rate check must look at the
+# node of its own protocol. Real tc prints the police action on the
+# continuation line after the `filter ... pref N` line, while the test mock
+# prints the whole node on one line; the awk tracks the protocol of the
+# current filter block, so both layouts work.
 ingress_global_matches() (
     iface="$1"
     kbps="$2"
+    proto="${3:-ip}"
     scgkeg_set_ingress_parent "$iface"
     # shellcheck disable=SC2086
     listing=$(scgkeg_tc filter show dev "$iface" $SCGKEG_INGRESS_PARENT 2>/dev/null | scgkeg_strip_noise)
     [ -n "$listing" ] || return 1
-    printf '%s\n' "$listing" | "$SCGKEG_GREP" -Eqi "(pref|prio)[[:space:]]+$SCGKEG_INGRESS_GLOBAL_PRIO([[:space:]]|$)" || return 1
-    printf '%s\n' "$listing" | "$SCGKEG_AWK" -v want="$kbps" '
-        BEGIN { ok = 1 }
-        {
-            for (i = 1; i < NF; i++) {
-                if ($i == "rate") {
-                    text = tolower($(i + 1))
-                    value = text
-                    sub(/[^0-9.].*$/, "", value)
-                    mult = 1
-                    if (text ~ /mbit|mbps/) mult = 1000
-                    if (text ~ /gbit|gbps/) mult = 1000000
-                    if (value != "" && (value * mult) + 0.5 >= want - 1 && (value * mult) - 0.5 <= want + 1) { ok = 0 }
-                }
+    printf '%s\n' "$listing" | "$SCGKEG_AWK" -v want="$kbps" -v proto="$proto" -v prio="$SCGKEG_INGRESS_GLOBAL_PRIO" '
+        /^filter / {
+            cur = ""; pr = ""
+            for (i = 1; i <= NF; i++) {
+                if ($i == "pref" || $i == "prio") cur = $(i + 1)
+                if ($i == "protocol") pr = $(i + 1)
             }
         }
-        END { exit ok }
+        /rate/ && cur == prio && pr == proto {
+            for (i = 1; i < NF; i++) if ($i == "rate") {
+                text = tolower($(i + 1))
+                value = text
+                sub(/[^0-9.].*$/, "", value)
+                mult = 1
+                if (text ~ /mbit|mbps/) mult = 1000
+                if (text ~ /gbit|gbps/) mult = 1000000
+                if (value != "" && (value * mult) + 0.5 >= want - 1 && (value * mult) - 0.5 <= want + 1) { found = 1 }
+            }
+        }
+        END { exit found ? 0 : 1 }
     '
 )
 
@@ -517,6 +1444,19 @@ install_global_up_filter() (
         police rate "${kbps}kbit" burst "$burst" drop 2>"$ERROR_FILE"
 )
 
+# The IPv6 catch-all: same prio 999, same rate, `protocol ipv6`. It is a
+# second police node, not a second limit: upload is policed per protocol,
+# so the global upload cap is R per protocol (2R in total) — see the
+# file header comment on DEVICE_V6_FILE.
+install_global_up_filter6() (
+    iface="$1"; kbps="$2"; burst="$3"
+    scgkeg_set_ingress_parent "$iface"
+    # shellcheck disable=SC2086
+    scgkeg_tc filter add dev "$iface" $SCGKEG_INGRESS_PARENT protocol ipv6 \
+        prio "$SCGKEG_INGRESS_GLOBAL_PRIO" u32 match u32 0 0 \
+        police rate "${kbps}kbit" burst "$burst" drop 2>"$ERROR_FILE"
+)
+
 install_device_up_filter() (
     iface="$1"; prio="$2"; address="$3"; kbps="$4"; burst="$5"
     scgkeg_set_ingress_parent "$iface"
@@ -526,26 +1466,61 @@ install_device_up_filter() (
         police rate "${kbps}kbit" burst "$burst" drop 2>"$ERROR_FILE"
 )
 
-# True when the catch-all pref holds exactly one police node and it
-# carries the requested rate. The old check (any node matches) passed
-# with three stacked nodes while the kernel enforced the oldest.
+# The IPv6 sibling of a per-device upload police filter: same prio, same
+# rate, `match ip6 src <addr>/128`.
+install_device_up_filter6() (
+    iface="$1"; prio="$2"; address="$3"; kbps="$4"; burst="$5"
+    scgkeg_set_ingress_parent "$iface"
+    # shellcheck disable=SC2086
+    scgkeg_tc filter add dev "$iface" $SCGKEG_INGRESS_PARENT protocol ipv6 \
+        prio "$prio" u32 match ip6 src "$address"/128 \
+        police rate "${kbps}kbit" burst "$burst" drop 2>"$ERROR_FILE"
+)
+
+# True when the catch-all pref holds exactly one police node of PROTOCOL
+# and it carries the requested rate. The old check (any node matches)
+# passed with three stacked nodes while the kernel enforced the oldest.
 ingress_global_single() (
-    iface="$1"; kbps="$2"
-    [ "$(scgkeg_ingress_police_count "$iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" 2>/dev/null)" = "1" ] || return 1
-    ingress_global_matches "$iface" "$kbps"
+    iface="$1"; kbps="$2"; proto="${3:-ip}"
+    [ "$(scgkeg_ingress_police_count "$iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" "$proto" 2>/dev/null)" = "1" ] || return 1
+    ingress_global_matches "$iface" "$kbps" "$proto"
 )
 
 # True when the device pref holds exactly one police node, it matches the
-# device address, and it carries the requested rate.
+# device address, and it carries the requested rate. For IPv6 the count
+# is per address: a device with two IPv6 addresses has two nodes at one
+# prio by design.
 ingress_device_single() (
-    iface="$1"; prio="$2"; address="$3"; kbps="$4"
-    [ "$(scgkeg_ingress_police_count "$iface" "$prio" 2>/dev/null)" = "1" ] || return 1
-    rate=$(scgkeg_ingress_first_rate_kbit "$iface" "$prio" 2>/dev/null || true)
+    iface="$1"; prio="$2"; address="$3"; kbps="$4"; proto="${5:-ip}"
+    if [ "$proto" = "ipv6" ]; then
+        [ "$(scgkeg_ingress_police_count_for_ip "$iface" "$prio" "$address/128" ipv6 2>/dev/null)" = "1" ] || return 1
+        rate=$(scgkeg_ingress_first_rate_kbit "$iface" "$prio" ipv6 2>/dev/null || true)
+        [ -n "$rate" ] && [ "$rate" = "$kbps" ] || return 1
+        scgkeg_ingress_has_ip6 "$iface" "$prio" "$address" 2>/dev/null
+        return $?
+    fi
+    [ "$(scgkeg_ingress_police_count "$iface" "$prio" ip 2>/dev/null)" = "1" ] || return 1
+    rate=$(scgkeg_ingress_first_rate_kbit "$iface" "$prio" ip 2>/dev/null || true)
     [ -n "$rate" ] && [ "$rate" = "$kbps" ] || return 1
     scgkeg_set_ingress_parent "$iface"
     # shellcheck disable=SC2086
-    scgkeg_tc filter show dev "$iface" $SCGKEG_INGRESS_PARENT 2>/dev/null | \
-        "$SCGKEG_GREP" -q "src $address"
+    listing=$(scgkeg_tc filter show dev "$iface" $SCGKEG_INGRESS_PARENT 2>/dev/null | scgkeg_strip_noise)
+    [ -n "$listing" ] || return 1
+    # tc prints a u32 match as hex unless pretty mode (-p) is on, so the
+    # old plain-text `src <dotted>` never appears on a real device and
+    # this check always failed there — reconcile re-installed the filter
+    # every cycle. Accept both forms, compared as exact fields so
+    # 10.0.0.1 cannot match 10.0.0.10: the pretty `src <dotted>/32`
+    # and the hex `match <hex>/ffffffff` (hex via scgkeg_ipv4_hex).
+    hex=$(scgkeg_ipv4_hex "$address" 2>/dev/null) || return 1
+    printf '%s\n' "$listing" | "$SCGKEG_AWK" -v addr="$address" -v hex="$hex" '
+        {
+            for (i = 1; i < NF; i++) {
+                if ($i == "src" && $(i+1) == addr "/32") found = 1
+                if ($i == "match" && tolower($(i+1)) == hex "/ffffffff") found = 1
+            }
+        }
+        END { exit found ? 0 : 1 }'
 )
 
 apply_global_up() (
@@ -600,6 +1575,26 @@ apply_global_up() (
         fi
     fi
 
+    # IPv6 catch-all, same prio and rate, installed after the IPv4 node is
+    # verified. A v6 failure rolls back only the v6 node: the verified IPv4
+    # catch-all above stays in place and the apply still succeeds, with the
+    # gap logged and reported — never a silent IPv4-only limit, and never a
+    # failed IPv4 apply because IPv6 could not be installed.
+    up_v6=unknown
+    if scgkeg_tc_ipv6 "$iface"; then
+        scgkeg_ingress_del "$iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" ipv6 2>/dev/null || true
+        if install_global_up_filter6 "$iface" "$kbps" "$burst" && ingress_global_single "$iface" "$kbps" ipv6; then
+            up_v6=full
+        else
+            scgkeg_ingress_del "$iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" ipv6 2>/dev/null || true
+            up_v6=partial-ipv6
+            scgkeg_log "WARNING: IPv6 upload catch-all could not be installed on $iface; global upload is IPv4-only"
+        fi
+    else
+        [ "$?" = "1" ] && up_v6=unsupported || up_v6=unknown
+        scgkeg_log "IPv6 upload catch-all not installed on $iface (capability: $up_v6); global upload is IPv4-only"
+    fi
+
     save_owner_up "$iface" || { write_error "could not save upload ownership state"; return 1; }
     scgkeg_atomic_write "$POLICY_UP_FILE" "LIMIT_KPS=$kbps
 LIMIT_KBIT=${kbps}kbit
@@ -607,8 +1602,13 @@ IFACE=$iface
 MODE=ingress-police
 TS=$(scgkeg_now)" || return 1
     clear_error
-    scgkeg_log "upload policy applied: iface=$iface rate=${kbps}kps mode=ingress-police"
-    printf 'Applied upload limit: %skbit/s on %s (ingress policing, excess dropped)\n' "$kbps" "$iface"
+    scgkeg_log "upload policy applied: iface=$iface rate=${kbps}kps mode=ingress-police ipv6=$up_v6"
+    case "$up_v6" in
+        full) printf 'Applied upload limit: %skbit/s on %s (ingress policing, excess dropped; IPv6 catch-all installed, fully limited)\n' "$kbps" "$iface" ;;
+        partial-ipv6) printf 'Applied upload limit: %skbit/s on %s (ingress policing, excess dropped; IPv6 catch-all NOT installed — IPv4 only)\n' "$kbps" "$iface" ;;
+        unsupported) printf 'Applied upload limit: %skbit/s on %s (ingress policing, excess dropped; IPv6 unsupported by this tc/kernel — IPv4 only)\n' "$kbps" "$iface" ;;
+        *) printf 'Applied upload limit: %skbit/s on %s (ingress policing, excess dropped; IPv6 capability unknown — IPv4 only)\n' "$kbps" "$iface" ;;
+    esac
     return 0
 )
 
@@ -666,6 +1666,14 @@ remove_owned_upload_filters() (
                 write_error "failed to delete upload police filter prio $dprio for $dip on $dif: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
                 return 1
             }
+            # The IPv6 sibling shares the prio: a pref-scoped delete that
+            # names only one protocol would leave the other behind, and
+            # the verification below (any protocol at the prio) would
+            # then fail the removal.
+            scgkeg_ingress_del "$dif" "$dprio" ipv6 2>"$ERROR_FILE" || {
+                write_error "failed to delete IPv6 upload police filter prio $dprio for $dip on $dif: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
+                return 1
+            }
         done < "$DEVICE_UP_FILE"
     fi
     if [ -n "$owner" ] && scgkeg_iface_exists "$owner" && ingress_present "$owner"; then
@@ -675,6 +1683,10 @@ remove_owned_upload_filters() (
         if printf '%s\n' "$listing" | "$SCGKEG_GREP" -Eqi "(pref|prio)[[:space:]]+$SCGKEG_INGRESS_GLOBAL_PRIO([[:space:]]|$)"; then
             scgkeg_ingress_del "$owner" "$SCGKEG_INGRESS_GLOBAL_PRIO" 2>"$ERROR_FILE" || {
                 write_error "failed to delete upload police filter prio $SCGKEG_INGRESS_GLOBAL_PRIO on $owner: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
+                return 1
+            }
+            scgkeg_ingress_del "$owner" "$SCGKEG_INGRESS_GLOBAL_PRIO" ipv6 2>"$ERROR_FILE" || {
+                write_error "failed to delete IPv6 upload police filter prio $SCGKEG_INGRESS_GLOBAL_PRIO on $owner: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
                 return 1
             }
         fi
@@ -732,7 +1744,8 @@ clear_global_up() (
             return 1
         fi
     fi
-    "$SCGKEG_RM" -f "$OWNER_UP_FILE" "$POLICY_UP_FILE" "$DEVICE_UP_FILE" 2>/dev/null || true
+    "$SCGKEG_RM" -f "$OWNER_UP_FILE" "$POLICY_UP_FILE" "$DEVICE_UP_FILE" "$DEVICE_UP_V6_FILE" 2>/dev/null || true
+    clear_limit_lost upload
     return 0
 )
 
@@ -745,7 +1758,7 @@ device_up_prio_for() (
 device_up_alloc_prio() (
     used=""
     if [ -f "$DEVICE_UP_FILE" ]; then
-        used=$("$SCGKEG_AWK" -F'|' '{ print $3 }' "$DEVICE_UP_FILE" 2>/dev/null | tr '\n' ' ')
+        used=$("$SCGKEG_AWK" -F'|' '{ print $3 }' "$DEVICE_UP_FILE" 2>/dev/null | "$SCGKEG_TR" '\n' ' ')
     fi
     prio=$SCGKEG_INGRESS_PRIO_MIN
     while [ "$prio" -le "$SCGKEG_INGRESS_PRIO_MAX" ]; do
@@ -757,6 +1770,162 @@ device_up_alloc_prio() (
         prio=$((prio + 1))
     done
     return 1
+)
+
+# --- IPv6 per-device shaping ----------------------------------------------
+# A device limit is installed for the IPv4 address and, when the tc/kernel
+# accepts `match ip6` filters, for every known global IPv6 address of the
+# same MAC. Download: one filter per address, all pointing at the same HTB
+# class, so IPv4+IPv6 download share one cap. Upload: one police node per
+# address at the same prio, each at the device rate — policing holds no
+# shared state, so upload is R per protocol (2R in total). That asymmetry
+# is inherent to the two mechanisms and is documented, not hidden.
+#
+# Every helper in this section prints a coverage word and returns 0: the
+# IPv4 limit is installed and verified before any of this runs, and an
+# IPv6 failure must never fail the IPv4 apply. A failure leaves only that
+# address uninstalled — the verified IPv4 limit and any verified IPv6
+# siblings stand, and the follow pass in reconcile() retries the missing
+# address next cycle. Coverage words:
+#   full | partial-ipv6 | unsupported | unknown | none
+# `none` means the device has no known global IPv6 address (or no MAC to
+# look one up by): there is nothing to shape, and the apply made no extra
+# tc call at all — not even the probe.
+
+# Rewrite the IPv6 record file for one device slot (classid for download,
+# prio for upload): drop every row for that slot on that interface, then
+# append one row per installed address. Records are
+# addr|kbps|slot|iface|mac|ts, 0600, atomic rename.
+write_device_v6_records() (
+    file="$1"; slot="$2"; iface="$3"; mac="$4"; kbps="$5"; addrs="$6"
+    temp="${file}.new.$$"
+    if [ -f "$file" ]; then
+        "$SCGKEG_AWK" -F'|' -v s="$slot" -v f="$iface" '$3 != s || $4 != f' "$file" > "$temp" 2>/dev/null || : > "$temp"
+    else
+        : > "$temp"
+    fi
+    now=$(scgkeg_now)
+    for w_addr in $addrs; do
+        printf '%s|%s|%s|%s|%s|%s\n' "$w_addr" "$kbps" "$slot" "$iface" "$mac" "$now" >> "$temp"
+    done
+    "$SCGKEG_CHMOD" 0600 "$temp" 2>/dev/null || true
+    "$SCGKEG_MV" -f "$temp" "$file" 2>/dev/null
+    [ -s "$file" ] || "$SCGKEG_RM" -f "$file" 2>/dev/null
+)
+
+# Drop every IPv6 record for one slot on one interface.
+drop_device_v6_records() (
+    file="$1"; slot="$2"; iface="$3"
+    [ -f "$file" ] || return 0
+    temp="${file}.new.$$"
+    "$SCGKEG_AWK" -F'|' -v s="$slot" -v f="$iface" '$3 != s || $4 != f' "$file" > "$temp" 2>/dev/null || { "$SCGKEG_RM" -f "$temp" 2>/dev/null; return 1; }
+    "$SCGKEG_MV" -f "$temp" "$file" 2>/dev/null || return 1
+    [ -s "$file" ] || "$SCGKEG_RM" -f "$file" 2>/dev/null
+    return 0
+)
+
+# Install one IPv6 download filter for ADDRESS at PRIO pointing at
+# CLASSID, delete-then-add, verified by read-back.
+install_device_v6_filter() (
+    iface="$1"; prio="$2"; address="$3"; classid="$4"
+    scgkeg_egress_v6_del "$iface" "$prio" "$address" 2>/dev/null || true
+    if ! scgkeg_tc filter add dev "$iface" parent "$SCGKEG_ROOT_HANDLE" protocol ipv6 prio "$prio" u32 \
+        match ip6 dst "$address"/128 flowid "$classid" 2>>"$ERROR_FILE"; then
+        return 1
+    fi
+    scgkeg_filter_has_ip "$iface" "$SCGKEG_ROOT_HANDLE" "$address" "$classid" ipv6 || return 1
+    [ "$(scgkeg_egress_filter_count_for_ip "$iface" "$prio" "$address/128" ipv6 2>/dev/null)" = "1" ] || return 1
+    return 0
+)
+
+# Install the IPv6 download siblings for one device limit. Prints the
+# coverage word.
+apply_device_v6() (
+    iface="$1"; address="$2"; minor="$3"; classid="$4"; kbps="$5"
+    mac=$(bind_mac_for_ip "$address" 2>/dev/null || true)
+    [ -n "$mac" ] || { printf 'none\n'; return 0; }
+    addrs=$(scgkeg_ipv6_addrs_for_mac "$mac" 2>/dev/null || true)
+    [ -n "$addrs" ] || { printf 'none\n'; return 0; }
+    if scgkeg_tc_ipv6 "$iface"; then
+        :
+    else
+        [ "$?" = "1" ] && { printf 'unsupported\n'; return 0; } || { printf 'unknown\n'; return 0; }
+    fi
+    installed=""; uncovered=""
+    for v6_addr in $addrs; do
+        if install_device_v6_filter "$iface" "$minor" "$v6_addr" "$classid"; then
+            installed="$installed $v6_addr"
+        else
+            uncovered="$uncovered $v6_addr"
+        fi
+    done
+    installed=$(printf '%s' "$installed" | "$SCGKEG_SED" 's/^ //')
+    uncovered=$(printf '%s' "$uncovered" | "$SCGKEG_SED" 's/^ //')
+    write_device_v6_records "$DEVICE_V6_FILE" "$classid" "$iface" "$mac" "$kbps" "$installed" || true
+    if [ -n "$uncovered" ]; then
+        scgkeg_log "WARNING: IPv6 download filter(s) could not be installed for $address (mac=$mac): $uncovered"
+        printf 'partial-ipv6\n'
+    else
+        printf 'full\n'
+    fi
+    return 0
+)
+
+# Install the IPv6 upload siblings for one device upload limit. Prints the
+# coverage word.
+apply_device_up_v6() (
+    iface="$1"; address="$2"; prio="$3"; kbps="$4"
+    mac=$(bind_mac_for_ip "$address" 2>/dev/null || true)
+    [ -n "$mac" ] || { printf 'none\n'; return 0; }
+    addrs=$(scgkeg_ipv6_addrs_for_mac "$mac" 2>/dev/null || true)
+    [ -n "$addrs" ] || { printf 'none\n'; return 0; }
+    if scgkeg_tc_ipv6 "$iface"; then
+        :
+    else
+        [ "$?" = "1" ] && { printf 'unsupported\n'; return 0; } || { printf 'unknown\n'; return 0; }
+    fi
+    burst=$(scgkeg_police_burst_bytes "$kbps")
+    installed=""; uncovered=""
+    for v6_addr in $addrs; do
+        scgkeg_ingress_v6_del "$iface" "$prio" "$v6_addr" 2>/dev/null || true
+        if install_device_up_filter6 "$iface" "$prio" "$v6_addr" "$kbps" "$burst" && \
+            ingress_device_single "$iface" "$prio" "$v6_addr" "$kbps" ipv6; then
+            installed="$installed $v6_addr"
+        else
+            scgkeg_ingress_v6_del "$iface" "$prio" "$v6_addr" 2>/dev/null || true
+            uncovered="$uncovered $v6_addr"
+        fi
+    done
+    installed=$(printf '%s' "$installed" | "$SCGKEG_SED" 's/^ //')
+    uncovered=$(printf '%s' "$uncovered" | "$SCGKEG_SED" 's/^ //')
+    write_device_v6_records "$DEVICE_UP_V6_FILE" "$prio" "$iface" "$mac" "$kbps" "$installed" || true
+    if [ -n "$uncovered" ]; then
+        scgkeg_log "WARNING: IPv6 upload filter(s) could not be installed for $address (mac=$mac): $uncovered"
+        printf 'partial-ipv6\n'
+    else
+        printf 'full\n'
+    fi
+    return 0
+)
+
+# Remove every IPv6 filter and record for one device slot (classid for
+# download, prio for upload) on one interface. The v4 removal that calls
+# this has already decided the slot is ours.
+remove_device_v6_slot() (
+    file="$1"; slot="$2"; iface="$3"; direction="$4"
+    [ -f "$file" ] || return 0
+    while IFS='|' read -r v6_addr _ v6_slot v6_iface _; do
+        [ -n "$v6_addr" ] || continue
+        [ "$v6_slot" = "$slot" ] || continue
+        [ "$v6_iface" = "$iface" ] || continue
+        if [ "$direction" = "up" ]; then
+            scgkeg_ingress_v6_del "$iface" "$slot" "$v6_addr" 2>/dev/null || true
+        else
+            scgkeg_egress_v6_del "$iface" "$slot" "$v6_addr" 2>/dev/null || true
+        fi
+    done < "$file"
+    drop_device_v6_records "$file" "$slot" "$iface" || true
+    return 0
 )
 
 apply_device_up() (
@@ -808,9 +1977,21 @@ apply_device_up() (
     "$SCGKEG_CHMOD" 0600 "$temp" 2>/dev/null || true
     "$SCGKEG_MV" -f "$temp" "$DEVICE_UP_FILE" 2>/dev/null || return 1
 
+    up_v6=$(apply_device_up_v6 "$iface" "$address" "$prio" "$kbps" 2>/dev/null || printf 'unknown')
     clear_error
-    scgkeg_log "device upload policy applied: ip=$address rate=${kbps}kps iface=$iface prio=$prio"
-    printf 'Applied upload limit: %skbit/s for %s on %s (police prio %s)\n' "$kbps" "$address" "$iface" "$prio"
+    scgkeg_log "device upload policy applied: ip=$address rate=${kbps}kps iface=$iface prio=$prio ipv6=$up_v6"
+    case "$up_v6" in
+        full) printf 'Applied upload limit: %skbit/s for %s on %s (police prio %s; IPv6 upload fully limited)\n' "$kbps" "$address" "$iface" "$prio" ;;
+        partial-ipv6)
+            printf 'Applied upload limit: %skbit/s for %s on %s (police prio %s; IPv6 upload PARTIAL — some global IPv6 addresses are not covered, see status)\n' "$kbps" "$address" "$iface" "$prio"
+            if scgkeg_strict_dual_stack; then
+                note_partial_ipv6 "IPv6 upload for $address is partially limited: some global IPv6 addresses have no police filter (see status)"
+            fi
+            ;;
+        unsupported) printf 'Applied upload limit: %skbit/s for %s on %s (police prio %s; IPv6 unsupported by this tc/kernel — IPv4 only)\n' "$kbps" "$address" "$iface" "$prio" ;;
+        unknown) printf 'Applied upload limit: %skbit/s for %s on %s (police prio %s; IPv6 capability unknown — IPv4 only)\n' "$kbps" "$address" "$iface" "$prio" ;;
+        *) printf 'Applied upload limit: %skbit/s for %s on %s (police prio %s)\n' "$kbps" "$address" "$iface" "$prio" ;;
+    esac
     return 0
 )
 
@@ -819,12 +2000,14 @@ remove_device_up() (
     scgkeg_valid_ipv4 "$address" || { write_error "per-device IPv4 address required: ${address:-<empty>}"; return 1; }
     [ -f "$DEVICE_UP_FILE" ] || return 0
     found=1
+    removed_prio=""; removed_iface=""
     temp="${DEVICE_UP_FILE}.new.$$"
     : > "$temp" || return 1
     while IFS='|' read -r dip dkbps dprio dif dts; do
         [ -n "$dip" ] || continue
         if [ "$dip" = "$address" ]; then
             found=0
+            removed_prio="$dprio"; removed_iface="$dif"
             if scgkeg_iface_exists "$dif"; then
                 scgkeg_ingress_del "$dif" "$dprio" 2>/dev/null || true
             fi
@@ -834,6 +2017,11 @@ remove_device_up() (
         fi
     done < "$DEVICE_UP_FILE"
     "$SCGKEG_MV" -f "$temp" "$DEVICE_UP_FILE" 2>/dev/null || return 1
+    if [ -n "$removed_prio" ] && [ -n "$removed_iface" ]; then
+        # The IPv6 siblings share the prio; remove them by address, then
+        # drop their records.
+        remove_device_v6_slot "$DEVICE_UP_V6_FILE" "$removed_prio" "$removed_iface" up || true
+    fi
     return "$found"
 )
 
@@ -846,7 +2034,7 @@ device_minor_for() (
 device_alloc_minor() (
     used=""
     if [ -f "$DEVICE_FILE" ]; then
-        used=$("$SCGKEG_AWK" -F'|' '{ print $3 }' "$DEVICE_FILE" 2>/dev/null | tr '\n' ' ')
+        used=$("$SCGKEG_AWK" -F'|' '{ print $3 }' "$DEVICE_FILE" 2>/dev/null | "$SCGKEG_TR" '\n' ' ')
     fi
     minor=$SCGKEG_DEVICE_MINOR_BASE
     while [ "$minor" -le "$SCGKEG_DEVICE_MINOR_MAX" ]; do
@@ -899,11 +2087,6 @@ apply_device() (
         write_error "failed to install device class $classid for $address: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
         return 1
     }
-    # IPv6 is deliberately not filtered here: the tc mock cannot cover a
-    # protocol ipv6 / match ip6 dst filter (it prints every filter as
-    # protocol ip), so an IPv6 filter would ship untested and could break
-    # the IPv4 path it shares. Detection and warning live in doctor.sh and
-    # in status(); full IPv6 shaping is still open (CHANGELOG).
     # Delete-then-add for the filter, like the upload side: a `filter
     # replace` without a handle appends a new u32 node (four identical
     # nodes at pref 101 were found on-device). The class itself is
@@ -939,6 +2122,13 @@ apply_device() (
         fi
     fi
 
+    # The leaf is best-effort: a kernel without fq_codel still shapes
+    # through the class, so this runs after every verification and can
+    # never fail the apply. A 1 kbit/s soft-block class gets a leaf like
+    # any other: HTB still enforces the rate, the leaf only manages the
+    # queue inside it.
+    ensure_leaf_fq_codel "$iface" "$classid"
+
     temp="${DEVICE_FILE}.new.$$"
     if [ -f "$DEVICE_FILE" ]; then
         "$SCGKEG_AWK" -F'|' -v ip="$address" '$1 != ip' "$DEVICE_FILE" > "$temp" 2>/dev/null || : > "$temp"
@@ -949,9 +2139,25 @@ apply_device() (
     "$SCGKEG_CHMOD" 0600 "$temp" 2>/dev/null || true
     "$SCGKEG_MV" -f "$temp" "$DEVICE_FILE" 2>/dev/null || return 1
 
+    # IPv6 siblings for the same device: one filter per known global IPv6
+    # address of its MAC, all pointing at the class above, so IPv4+IPv6
+    # download share one cap. Runs after the IPv4 limit is installed and
+    # verified, and never fails it.
+    dev_v6=$(apply_device_v6 "$iface" "$address" "$minor" "$classid" "$kbps" 2>/dev/null || printf 'unknown')
     clear_error
-    scgkeg_log "device QoS applied: ip=$address rate=${kbps}kps iface=$iface class=$classid"
-    printf 'Applied device limit: %skbit/s for %s on %s\n' "$kbps" "$address" "$iface"
+    scgkeg_log "device QoS applied: ip=$address rate=${kbps}kps iface=$iface class=$classid ipv6=$dev_v6"
+    case "$dev_v6" in
+        full) printf 'Applied device limit: %skbit/s for %s on %s (IPv6: fully limited)\n' "$kbps" "$address" "$iface" ;;
+        partial-ipv6)
+            printf 'Applied device limit: %skbit/s for %s on %s (IPv6: PARTIAL — some global IPv6 addresses are not covered, see status)\n' "$kbps" "$address" "$iface"
+            if scgkeg_strict_dual_stack; then
+                note_partial_ipv6 "IPv6 download for $address is partially limited: some global IPv6 addresses have no filter (see status)"
+            fi
+            ;;
+        unsupported) printf 'Applied device limit: %skbit/s for %s on %s (IPv6 unsupported by this tc/kernel — IPv4 only)\n' "$kbps" "$address" "$iface" ;;
+        unknown) printf 'Applied device limit: %skbit/s for %s on %s (IPv6 capability unknown — IPv4 only)\n' "$kbps" "$address" "$iface" ;;
+        *) printf 'Applied device limit: %skbit/s for %s on %s\n' "$kbps" "$address" "$iface" ;;
+    esac
     return 0
 )
 
@@ -968,6 +2174,24 @@ reapply_devices() (
         scgkeg_tc filter del dev "$iface" parent "$SCGKEG_ROOT_HANDLE" prio "${dclass#1:}" u32 2>/dev/null || true
         scgkeg_tc filter add dev "$iface" parent "$SCGKEG_ROOT_HANDLE" protocol ip \
             prio "${dclass#1:}" u32 match ip dst "$dip"/32 flowid "$dclass" 2>/dev/null || true
+        # The IPv6 siblings point at the same class. Only when this
+        # device has a global IPv6 address at all — otherwise not even
+        # the capability probe runs, so a re-apply stays byte-identical
+        # to the pre-IPv6 behaviour for IPv4-only devices.
+        re_mac=$(bind_mac_for_ip "$dip" 2>/dev/null || true)
+        if [ -n "$re_mac" ]; then
+            re_addrs=$(scgkeg_ipv6_addrs_for_mac "$re_mac" 2>/dev/null || true)
+            if [ -n "$re_addrs" ] && scgkeg_tc_ipv6 "$iface"; then
+                re_installed=""
+                for re_addr in $re_addrs; do
+                    if install_device_v6_filter "$iface" "${dclass#1:}" "$re_addr" "$dclass" 2>/dev/null; then
+                        re_installed="$re_installed $re_addr"
+                    fi
+                done
+                write_device_v6_records "$DEVICE_V6_FILE" "$dclass" "$iface" "$re_mac" "$dkbps" "$(printf '%s' "$re_installed" | "$SCGKEG_SED" 's/^ //')" || true
+            fi
+        fi
+        ensure_leaf_fq_codel "$iface" "$dclass"
     done < "$DEVICE_FILE"
     return 0
 )
@@ -977,12 +2201,14 @@ remove_device() (
     scgkeg_valid_ipv4 "$address" || { write_error "per-device IPv4 address required: ${address:-<empty>}"; return 1; }
     [ -f "$DEVICE_FILE" ] || return 0
     found=1
+    removed_class=""; removed_iface=""
     temp="${DEVICE_FILE}.new.$$"
     : > "$temp" || return 1
     while IFS='|' read -r dip dkbps dclass dif dts; do
         [ -n "$dip" ] || continue
         if [ "$dip" = "$address" ]; then
             found=0
+            removed_class="$dclass"; removed_iface="$dif"
             if scgkeg_iface_exists "$dif"; then
                 scgkeg_tc filter del dev "$dif" parent "$SCGKEG_ROOT_HANDLE" prio "${dclass#1:}" u32 2>/dev/null || true
                 scgkeg_tc class del dev "$dif" classid "$dclass" 2>/dev/null || true
@@ -993,12 +2219,18 @@ remove_device() (
         fi
     done < "$DEVICE_FILE"
     "$SCGKEG_MV" -f "$temp" "$DEVICE_FILE" 2>/dev/null || return 1
+    if [ -n "$removed_class" ] && [ -n "$removed_iface" ]; then
+        # The IPv6 siblings point at the same class; remove them by
+        # address, then drop their records.
+        remove_device_v6_slot "$DEVICE_V6_FILE" "$removed_class" "$removed_iface" down || true
+    fi
     # The last device limit of a per-device-only tree: take the tree down too,
     # so nothing is left installed that no longer limits anything.
     if [ ! -s "$DEVICE_FILE" ] && \
         [ "$(scgkeg_get_config "$POLICY_FILE" MODE 2>/dev/null || true)" = "devices-only" ]; then
         clear_global >/dev/null 2>&1 || true
     fi
+    clear_limit_lost device "ip=$address "
     return "$found"
 )
 
@@ -1009,10 +2241,11 @@ cleanup() (
             if scgkeg_iface_exists "$dif"; then
                 scgkeg_tc filter del dev "$dif" parent "$SCGKEG_ROOT_HANDLE" prio "${dclass#1:}" u32 2>/dev/null || true
                 scgkeg_tc class del dev "$dif" classid "$dclass" 2>/dev/null || true
+                remove_device_v6_slot "$DEVICE_V6_FILE" "$dclass" "$dif" down || true
             fi
         done < "$DEVICE_FILE"
     fi
-    "$SCGKEG_RM" -f "$DEVICE_FILE" 2>/dev/null || true
+    "$SCGKEG_RM" -f "$DEVICE_FILE" "$DEVICE_V6_FILE" 2>/dev/null || true
     clear_global
     # Upload: Clear and Uninstall share remove_owned_upload_filters() as
     # the removal path. On a shared clsact hook the filters are removed
@@ -1027,11 +2260,11 @@ cleanup() (
             write_error "cleanup could not remove the module upload police filters from $up_iface; upload state kept"
             return 1
         fi
-        "$SCGKEG_RM" -f "$OWNER_UP_FILE" "$POLICY_UP_FILE" "$DEVICE_UP_FILE" 2>/dev/null || true
+        "$SCGKEG_RM" -f "$OWNER_UP_FILE" "$POLICY_UP_FILE" "$DEVICE_UP_FILE" "$DEVICE_UP_V6_FILE" 2>/dev/null || true
     else
         clear_global_up
     fi
-    "$SCGKEG_RM" -f "$DEVICE_FILE" "$ERROR_FILE" "$BIND_FILE" "$SCGKEG_DATA_DIR/timers.conf" 2>/dev/null || true
+    "$SCGKEG_RM" -f "$DEVICE_FILE" "$ERROR_FILE" "$BIND_FILE" "$SCGKEG_DATA_DIR/timers.conf" "$SCGKEG_DATA_DIR/quotas.conf" "$SCGKEG_DATA_DIR/quotas.state" "$DEVICE_V6_FILE" "$DEVICE_UP_V6_FILE" "$EVENTS_FILE" 2>/dev/null || true
     return 0
 )
 
@@ -1178,6 +2411,253 @@ rebind_devices() (
     return 0
 )
 
+# Sync one device's IPv6 download filters with the snapshot: install the
+# filters for addresses present in the snapshot and missing from the
+# records, remove the filters for addresses that left the snapshot, and
+# rewrite the records to match what is actually installed. Runs the
+# capability probe only when the device has a global IPv6 address at all.
+reconcile_device_v6_down() (
+    iface="$1"; mac="$2"; classid="$3"; kbps="$4"
+    # No class, no filters: the class is the thing the filters point at,
+    # so a device whose class restore failed gets nothing installed for it
+    # until the class is back.
+    scgkeg_class_rate_ok "$iface" "$classid" "$kbps" 2>/dev/null || return 0
+    want=$(scgkeg_ipv6_addrs_for_mac "$mac" 2>/dev/null || true)
+    have=""
+    if [ -f "$DEVICE_V6_FILE" ]; then
+        have=$("$SCGKEG_AWK" -F'|' -v s="$classid" -v f="$iface" '$3 == s && $4 == f { print $1 }' "$DEVICE_V6_FILE" 2>/dev/null)
+    fi
+    [ -n "$want" ] || [ -n "$have" ] || return 0
+    scgkeg_tc_ipv6 "$iface" || return 0
+    minor=${classid#1:}
+    final=""
+    for r_addr in $want; do
+        if printf '%s\n' "$have" | "$SCGKEG_GREP" -qxF "$r_addr"; then
+            if scgkeg_filter_has_ip "$iface" "$SCGKEG_ROOT_HANDLE" "$r_addr" "$classid" ipv6 2>/dev/null; then
+                final="$final $r_addr"
+            elif install_device_v6_filter "$iface" "$minor" "$r_addr" "$classid" 2>/dev/null; then
+                final="$final $r_addr"
+                scgkeg_log "IPv6 download filter restored for $r_addr (mac=$mac, class $classid)"
+            else
+                scgkeg_log "WARNING: could not install IPv6 download filter for $r_addr (mac=$mac)"
+            fi
+        elif install_device_v6_filter "$iface" "$minor" "$r_addr" "$classid" 2>/dev/null; then
+            final="$final $r_addr"
+            scgkeg_log "IPv6 download filter installed for $r_addr (mac=$mac, class $classid)"
+        else
+            scgkeg_log "WARNING: could not install IPv6 download filter for $r_addr (mac=$mac)"
+        fi
+    done
+    for r_addr in $have; do
+        printf '%s\n' "$want" | "$SCGKEG_GREP" -qxF "$r_addr" && continue
+        scgkeg_egress_v6_del "$iface" "$minor" "$r_addr" 2>/dev/null || true
+        scgkeg_log "IPv6 download filter removed for $r_addr (mac=$mac, address left the snapshot)"
+    done
+    write_device_v6_records "$DEVICE_V6_FILE" "$classid" "$iface" "$mac" "$kbps" "$(printf '%s' "$final" | "$SCGKEG_SED" 's/^ //')" || true
+    return 0
+)
+
+# Sync one device's IPv6 upload police filters with the snapshot. Same
+# shape as the download side; the police nodes share the device's prio.
+reconcile_device_v6_up() (
+    iface="$1"; mac="$2"; prio="$3"; kbps="$4"
+    want=$(scgkeg_ipv6_addrs_for_mac "$mac" 2>/dev/null || true)
+    have=""
+    if [ -f "$DEVICE_UP_V6_FILE" ]; then
+        have=$("$SCGKEG_AWK" -F'|' -v s="$prio" -v f="$iface" '$3 == s && $4 == f { print $1 }' "$DEVICE_UP_V6_FILE" 2>/dev/null)
+    fi
+    [ -n "$want" ] || [ -n "$have" ] || return 0
+    scgkeg_tc_ipv6 "$iface" || return 0
+    burst=$(scgkeg_police_burst_bytes "$kbps")
+    final=""
+    for r_addr in $want; do
+        if printf '%s\n' "$have" | "$SCGKEG_GREP" -qxF "$r_addr"; then
+            if scgkeg_ingress_has_ip6 "$iface" "$prio" "$r_addr" 2>/dev/null; then
+                final="$final $r_addr"
+            elif install_device_up_filter6 "$iface" "$prio" "$r_addr" "$kbps" "$burst" 2>/dev/null && \
+                ingress_device_single "$iface" "$prio" "$r_addr" "$kbps" ipv6 2>/dev/null; then
+                final="$final $r_addr"
+                scgkeg_log "IPv6 upload filter restored for $r_addr (mac=$mac, prio $prio)"
+            else
+                scgkeg_log "WARNING: could not install IPv6 upload filter for $r_addr (mac=$mac)"
+            fi
+        elif install_device_up_filter6 "$iface" "$prio" "$r_addr" "$kbps" "$burst" 2>/dev/null && \
+            ingress_device_single "$iface" "$prio" "$r_addr" "$kbps" ipv6 2>/dev/null; then
+            final="$final $r_addr"
+            scgkeg_log "IPv6 upload filter installed for $r_addr (mac=$mac, prio $prio)"
+        else
+            scgkeg_ingress_v6_del "$iface" "$prio" "$r_addr" 2>/dev/null || true
+            scgkeg_log "WARNING: could not install IPv6 upload filter for $r_addr (mac=$mac)"
+        fi
+    done
+    for r_addr in $have; do
+        printf '%s\n' "$want" | "$SCGKEG_GREP" -qxF "$r_addr" && continue
+        scgkeg_ingress_v6_del "$iface" "$prio" "$r_addr" 2>/dev/null || true
+        scgkeg_log "IPv6 upload filter removed for $r_addr (mac=$mac, address left the snapshot)"
+    done
+    write_device_v6_records "$DEVICE_UP_V6_FILE" "$prio" "$iface" "$mac" "$kbps" "$(printf '%s' "$final" | "$SCGKEG_SED" 's/^ //')" || true
+    return 0
+)
+
+# Follow the IPv6 address SET of every limited device (D2/D3): a
+# privacy-rotating client gains a new temporary address and loses the old
+# one, and the module only learns about it from the neighbour snapshot.
+# The window between a rotation and the next supervisor tick is a brief
+# bypass of at most one tick plus neighbour-table detection lag, and it is
+# a documented property of the feature, not a bug to fix by shortening
+# the tick. Runs only when there is anything to follow — a global IPv6
+# address in the snapshot on a MAC that has a policy, or an existing v6
+# record file — so a reconcile on an IPv4-only setup costs no tc call at
+# all, not even the capability probe.
+reconcile_ipv6() (
+    iface="$1"
+    has_v6=0
+    if [ -f "$DEVICE_V6_FILE" ] || [ -f "$DEVICE_UP_V6_FILE" ]; then
+        has_v6=1
+    elif [ -f "$CLIENTS_FILE" ] && [ -f "$BIND_FILE" ]; then
+        has_v6=$("$SCGKEG_AWK" -F'|' -v bind="$BIND_FILE" '
+            BEGIN { while ((getline line < bind) > 0) { split(line, f, "|"); macs[tolower(f[2])] = 1 } close(bind) }
+            $5 == "ipv6" && $3 != "FAILED" && $3 != "INCOMPLETE" && tolower($1) ~ /^[23]/ && tolower($2) in macs { found = 1; print 1; exit }
+            END { if (!found) print 0 }' "$CLIENTS_FILE" 2>/dev/null)
+    fi
+    [ "${has_v6:-0}" = "1" ] || return 0
+    # Sweep orphans first: v6 records whose download class / upload prio
+    # no longer exists — a rebind to a new IPv4 address allocates a new
+    # class, so the old slot's v6 records would otherwise linger.
+    if [ -f "$DEVICE_V6_FILE" ]; then
+        tmp="$DEVICE_V6_FILE.sweep.$$"
+        : > "$tmp" || return 0
+        while IFS='|' read -r s_addr s_kbps s_slot s_iface s_mac s_ts; do
+            [ -n "$s_addr" ] || continue
+            if [ "$s_iface" = "$iface" ] && [ -f "$DEVICE_FILE" ] && \
+                ! "$SCGKEG_AWK" -F'|' -v slot="$s_slot" -v ifc="$s_iface" '$3 == slot && $4 == ifc { found = 1 } END { exit !found }' "$DEVICE_FILE" 2>/dev/null; then
+                scgkeg_egress_v6_del "$iface" "${s_slot#1:}" "$s_addr" 2>/dev/null || true
+                scgkeg_log "removed orphaned IPv6 download filter for $s_addr (class $s_slot no longer exists)"
+                continue
+            fi
+            printf '%s|%s|%s|%s|%s|%s\n' "$s_addr" "$s_kbps" "$s_slot" "$s_iface" "$s_mac" "$s_ts" >> "$tmp"
+        done < "$DEVICE_V6_FILE"
+        "$SCGKEG_MV" -f "$tmp" "$DEVICE_V6_FILE" 2>/dev/null || true
+        [ -s "$DEVICE_V6_FILE" ] || "$SCGKEG_RM" -f "$DEVICE_V6_FILE" 2>/dev/null
+    fi
+    if [ -f "$DEVICE_UP_V6_FILE" ]; then
+        tmp="$DEVICE_UP_V6_FILE.sweep.$$"
+        : > "$tmp" || return 0
+        while IFS='|' read -r s_addr s_kbps s_slot s_iface s_mac s_ts; do
+            [ -n "$s_addr" ] || continue
+            if [ "$s_iface" = "$iface" ] && [ -f "$DEVICE_UP_FILE" ] && \
+                ! "$SCGKEG_AWK" -F'|' -v slot="$s_slot" -v ifc="$s_iface" '$3 == slot && $4 == ifc { found = 1 } END { exit !found }' "$DEVICE_UP_FILE" 2>/dev/null; then
+                scgkeg_ingress_v6_del "$iface" "$s_slot" "$s_addr" 2>/dev/null || true
+                scgkeg_log "removed orphaned IPv6 upload filter for $s_addr (prio $s_slot no longer exists)"
+                continue
+            fi
+            printf '%s|%s|%s|%s|%s|%s\n' "$s_addr" "$s_kbps" "$s_slot" "$s_iface" "$s_mac" "$s_ts" >> "$tmp"
+        done < "$DEVICE_UP_V6_FILE"
+        "$SCGKEG_MV" -f "$tmp" "$DEVICE_UP_V6_FILE" 2>/dev/null || true
+        [ -s "$DEVICE_UP_V6_FILE" ] || "$SCGKEG_RM" -f "$DEVICE_UP_V6_FILE" 2>/dev/null
+    fi
+    [ -f "$BIND_FILE" ] || return 0
+    macs_file="$SCGKEG_RUN_DIR/reconcile-v6-macs.$$"
+    "$SCGKEG_AWK" -F'|' '!seen[tolower($2)]++ { print tolower($2) }' "$BIND_FILE" > "$macs_file" 2>/dev/null || return 0
+    while IFS= read -r f_mac; do
+        [ -n "$f_mac" ] || continue
+        f_down_ip=$("$SCGKEG_AWK" -F'|' -v m="$f_mac" 'tolower($2) == m && $1 == "down" { print $4; exit }' "$BIND_FILE" 2>/dev/null)
+        f_down_kbps=$("$SCGKEG_AWK" -F'|' -v m="$f_mac" 'tolower($2) == m && $1 == "down" { print $3; exit }' "$BIND_FILE" 2>/dev/null)
+        if [ -n "$f_down_ip" ] && [ "$f_down_ip" != "-" ] && [ -f "$DEVICE_FILE" ]; then
+            f_class=$("$SCGKEG_AWK" -F'|' -v ip="$f_down_ip" '$1 == ip { print $3; exit }' "$DEVICE_FILE" 2>/dev/null)
+            [ -n "$f_class" ] && reconcile_device_v6_down "$iface" "$f_mac" "$f_class" "$f_down_kbps" || true
+        fi
+        f_up_ip=$("$SCGKEG_AWK" -F'|' -v m="$f_mac" 'tolower($2) == m && $1 == "up" { print $4; exit }' "$BIND_FILE" 2>/dev/null)
+        f_up_kbps=$("$SCGKEG_AWK" -F'|' -v m="$f_mac" 'tolower($2) == m && $1 == "up" { print $3; exit }' "$BIND_FILE" 2>/dev/null)
+        if [ -n "$f_up_ip" ] && [ "$f_up_ip" != "-" ] && [ -f "$DEVICE_UP_FILE" ]; then
+            f_prio=$("$SCGKEG_AWK" -F'|' -v ip="$f_up_ip" '$1 == ip { print $3; exit }' "$DEVICE_UP_FILE" 2>/dev/null)
+            [ -n "$f_prio" ] && reconcile_device_v6_up "$iface" "$f_mac" "$f_prio" "$f_up_kbps" || true
+        fi
+    done < "$macs_file"
+    "$SCGKEG_RM" -f "$macs_file" 2>/dev/null || true
+    return 0
+)
+
+# --- "Limit lost" events (V2-K) -------------------------------------------
+# Reconcile repairs a limit the kernel no longer has; the repair used to be
+# visible only as a line in service.log. The loss is now also recorded as a
+# structured event in data/qos.events so the user can see it, in status()
+# and in the diagnostic bundle:
+#   timestamp|scope|reason|detail|state
+# scope is global, device or upload; reason is root-missing, root-changed,
+# rate-mismatch, device-policy-lost, upload-policy-lost or repair-failed;
+# state is lost until the limit is verified back in place, then restored.
+# The file is bounded to the last SCGKEG_EVENTS_MAX events (default 20),
+# pruned like analytics. A loss that is still unresolved is recorded once,
+# not once per supervisor tick: recording skips an event identical to one
+# already open. The timestamp is wall-clock local time, like service.log.
+events_prune() (
+    [ -f "$EVENTS_FILE" ] || return 0
+    count=$("$SCGKEG_WC" -l < "$EVENTS_FILE" 2>/dev/null | "$SCGKEG_TR" -d ' ' || true)
+    case "$count" in ''|*[!0-9]*) return 0 ;; esac
+    [ "$count" -gt "$SCGKEG_EVENTS_MAX" ] || return 0
+    temp="${EVENTS_FILE}.new.$$"
+    "$SCGKEG_TAIL" -n "$SCGKEG_EVENTS_MAX" "$EVENTS_FILE" > "$temp" 2>/dev/null || { "$SCGKEG_RM" -f "$temp" 2>/dev/null; return 0; }
+    "$SCGKEG_CHMOD" 0600 "$temp" 2>/dev/null || true
+    "$SCGKEG_MV" -f "$temp" "$EVENTS_FILE" 2>/dev/null || true
+    return 0
+)
+
+# Record a loss, unless the same loss is already open. Scope, reason and
+# detail come from fixed internal strings plus validated values (interface
+# name, IPv4 address, numeric rate), so no field ever contains '|' or a
+# newline. Never fails the caller: a lost event is a report, not a reason
+# to fail the repair that found it.
+record_limit_lost() (
+    scope="$1"; reason="$2"; detail="$3"
+    case "$scope" in global|device|upload) ;; *) return 0 ;; esac
+    case "$reason" in root-missing|root-changed|rate-mismatch|device-policy-lost|upload-policy-lost|repair-failed) ;; *) return 0 ;; esac
+    [ -n "$detail" ] || return 0
+    case "$detail" in *'|'*) return 0 ;; esac
+    if [ -f "$EVENTS_FILE" ] && "$SCGKEG_AWK" -F'|' -v s="$scope" -v r="$reason" -v d="$detail" \
+        '$2 == s && $3 == r && $4 == d && $5 == "lost" { found = 1 } END { exit !found }' "$EVENTS_FILE" 2>/dev/null; then
+        return 0
+    fi
+    stamp=$("$SCGKEG_DATE" -u '+%Y-%m-%d %H:%M:%S' 2>/dev/null || true)
+    [ -n "$stamp" ] || stamp="unknown"
+    printf '%s|%s|%s|%s|lost\n' "$stamp" "$scope" "$reason" "$detail" >> "$EVENTS_FILE" 2>/dev/null || return 0
+    "$SCGKEG_CHMOD" 0600 "$EVENTS_FILE" 2>/dev/null || true
+    events_prune
+    scgkeg_log "limit lost: scope=$scope reason=$reason $detail"
+    return 0
+)
+
+# Mark every still-open event for SCOPE as restored. MATCH, when given, is
+# a detail prefix (e.g. "ip=192.168.43.5 ") so one device's healthy check
+# does not clear another device's open event. A no-op when no open event
+# matches, so a quiet tick costs one read and no flash write.
+clear_limit_lost() (
+    scope="$1"; match="${2:-}"
+    [ -f "$EVENTS_FILE" ] || return 0
+    "$SCGKEG_AWK" -F'|' -v s="$scope" -v m="$match" \
+        '$2 == s && $5 == "lost" && (m == "" || index($4, m) == 1) { found = 1 } END { exit !found }' \
+        "$EVENTS_FILE" 2>/dev/null || return 0
+    temp="${EVENTS_FILE}.new.$$"
+    "$SCGKEG_AWK" -F'|' -v s="$scope" -v m="$match" 'BEGIN { OFS = "|" }
+        $2 == s && $5 == "lost" && (m == "" || index($4, m) == 1) { $5 = "restored" }
+        { print }' "$EVENTS_FILE" > "$temp" 2>/dev/null || { "$SCGKEG_RM" -f "$temp" 2>/dev/null; return 0; }
+    "$SCGKEG_CHMOD" 0600 "$temp" 2>/dev/null || true
+    "$SCGKEG_MV" -f "$temp" "$EVENTS_FILE" 2>/dev/null || true
+    return 0
+)
+
+# The most recent event, for status(): "timestamp scope reason detail (state)".
+latest_limit_event() (
+    [ -f "$EVENTS_FILE" ] && [ -s "$EVENTS_FILE" ] || return 1
+    line=$("$SCGKEG_TAIL" -n 1 "$EVENTS_FILE" 2>/dev/null || true)
+    [ -n "$line" ] || return 1
+    ev_ts=${line%%|*}; ev_rest=${line#*|}
+    ev_scope=${ev_rest%%|*}; ev_rest=${ev_rest#*|}
+    ev_reason=${ev_rest%%|*}; ev_rest=${ev_rest#*|}
+    ev_detail=${ev_rest%%|*}; ev_state=${ev_rest#*|}
+    printf '%s %s %s %s (%s)\n' "$ev_ts" "$ev_scope" "$ev_reason" "$ev_detail" "$ev_state"
+)
+
 reconcile() (
     active=$(iface_from_state 2>/dev/null || true)
     [ -n "$active" ] || return 0
@@ -1189,17 +2669,36 @@ reconcile() (
         if [ -n "$rate" ]; then
             if [ "$active" = "$saved_iface" ] && global_state_ok "$active" "$rate"; then
                 :    # already correct: no tc churn, no flash writes
+                clear_limit_lost global
             else
                 before=$(scgkeg_root_qdisc_kind "$active" 2>/dev/null || true)
                 if apply_global "$rate" "$active" >/dev/null 2>&1; then
                     after=$(scgkeg_root_qdisc_kind "$active" 2>/dev/null || true)
+                    if [ -z "$before" ]; then
+                        reason="root-missing"
+                    elif [ "$before" != "$after" ]; then
+                        reason="root-changed"
+                    else
+                        reason="rate-mismatch"
+                    fi
+                    record_limit_lost global "$reason" "iface=$active rate=${rate}kps"
                     [ "$before" = "$after" ] || \
                         scgkeg_log "qos repaired: iface=$active root ${before:-none} -> $after rate=${rate}kps"
                 else
+                    record_limit_lost global repair-failed "iface=$active rate=${rate}kps"
                     scgkeg_log "WARNING: qos repair failed on $active: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
                 fi
             fi
         fi
+    fi
+
+    # A missing leaf is restored without rebuilding the tree: the classes
+    # and filters are fine, only the AQM is gone. Best-effort, like the
+    # install: a kernel without fq_codel simply stays leaf-less, and the
+    # read-back inside ensure_leaf_fq_codel means a matching tree costs
+    # no tc write at all.
+    if [ "$(scgkeg_root_qdisc_kind "$active" 2>/dev/null || true)" = "htb" ] && is_owned_root "$active"; then
+        ensure_leaf_fq_codel "$active" "1:$SCGKEG_GLOBAL_CLASS"
     fi
 
     # Move device limits whose device changed address before they are verified.
@@ -1215,29 +2714,88 @@ reconcile() (
             [ -n "$dip" ] || continue
             [ -n "$dclass" ] || continue
             [ "$dif" = "$active" ] || continue
-            device_state_ok "$active" "$dip" "$dclass" "$dkbps" && continue
-            scgkeg_tc class replace dev "$active" parent "1:$SCGKEG_TOTAL_CLASS" classid "$dclass" \
-                htb rate "${dkbps}kbit" ceil "${dkbps}kbit" quantum "$SCGKEG_HTB_QUANTUM_BYTES" 2>/dev/null || continue
+            if device_state_ok "$active" "$dip" "$dclass" "$dkbps"; then
+            ensure_leaf_fq_codel "$active" "$dclass"
+                clear_limit_lost device "ip=$dip "
+                continue
+            fi
+            if ! scgkeg_tc class replace dev "$active" parent "1:$SCGKEG_TOTAL_CLASS" classid "$dclass" \
+                htb rate "${dkbps}kbit" ceil "${dkbps}kbit" quantum "$SCGKEG_HTB_QUANTUM_BYTES" 2>/dev/null; then
+                record_limit_lost device repair-failed "ip=$dip class=$dclass rate=${dkbps}kps"
+                continue
+            fi
+            ensure_leaf_fq_codel "$active" "$dclass"
             # Delete-then-add: a bare `filter replace` stacks a new node
             # per repair cycle instead of replacing the lost one.
             scgkeg_tc filter del dev "$active" parent "$SCGKEG_ROOT_HANDLE" prio "${dclass#1:}" u32 2>/dev/null || true
             scgkeg_tc filter add dev "$active" parent "$SCGKEG_ROOT_HANDLE" protocol ip \
                 prio "${dclass#1:}" u32 match ip dst "$dip"/32 flowid "$dclass" 2>/dev/null || true
+            ensure_leaf_fq_codel "$active" "$dclass"
             if device_state_ok "$active" "$dip" "$dclass" "$dkbps"; then
+                record_limit_lost device device-policy-lost "ip=$dip class=$dclass rate=${dkbps}kps"
                 scgkeg_log "device policy restored: ip=$dip class=$dclass rate=${dkbps}kps iface=$active"
+            else
+                record_limit_lost device repair-failed "ip=$dip class=$dclass rate=${dkbps}kps"
             fi
         done < "$DEVICE_FILE"
     fi
+
+    # IPv6 address-set following: a rotating privacy address is picked up
+    # (and a stale one dropped) at most one supervisor tick after the
+    # neighbour table sees it.
+    reconcile_ipv6 "$active"
 
     # Upload (ingress) policy: independent of the download limit, because a
     # user may only want to cap what connected devices send.
     up_rate=$(scgkeg_get_config "$POLICY_UP_FILE" LIMIT_KPS 2>/dev/null || true)
     up_iface=$(scgkeg_get_config "$POLICY_UP_FILE" IFACE 2>/dev/null || true)
     if [ -n "$up_rate" ] && [ "$up_iface" = "$active" ]; then
-        if ! ingress_global_matches "$active" "$up_rate"; then
-            apply_global_up "$up_rate" "$active" >/dev/null 2>&1 || true
+        if ingress_global_matches "$active" "$up_rate"; then
+            clear_limit_lost upload
+        elif apply_global_up "$up_rate" "$active" >/dev/null 2>&1; then
+            record_limit_lost upload upload-policy-lost "iface=$active rate=${up_rate}kps"
+            scgkeg_log "upload limit restored: iface=$active rate=${up_rate}kps"
+        else
+            record_limit_lost upload repair-failed "iface=$active rate=${up_rate}kps"
+            scgkeg_log "WARNING: upload limit repair failed on $active: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
         fi
     fi
+
+    # Per-device upload filters are repaired the same way as the download
+    # classes above: a driver reset or another tool can drop one filter
+    # while the global police survives, and the old reconcile never
+    # re-checked them — a quota upload action (or any per-device upload
+    # limit) would silently vanish. Only the recorded filters for this
+    # interface are touched, and only when the single-node read-back
+    # disagrees with the record. Resolve tc here: every tc call above
+    # runs in a child subshell, so the parent reconcile process has not
+    # resolved SCGKEG_TC_HTB yet.
+    scgkeg_tc_resolve >/dev/null 2>&1 || true
+    if [ -f "$DEVICE_UP_FILE" ] && [ "$SCGKEG_TC_HTB" = "1" ]; then
+        while IFS='|' read -r dip dkbps dprio dif dts; do
+            [ -n "$dip" ] || continue
+            [ -n "$dprio" ] || continue
+            [ "$dif" = "$active" ] || continue
+            ingress_device_single "$active" "$dprio" "$dip" "$dkbps" && continue
+            ingress_present "$active" || ingress_ensure_qdisc "$active" >/dev/null 2>&1 || continue
+            burst=$(scgkeg_police_burst_bytes "$dkbps")
+            # Delete-then-add, like every other upload install: a bare
+            # `filter replace` stacks a new node per repair cycle.
+            scgkeg_ingress_del "$active" "$dprio" 2>/dev/null || true
+            install_device_up_filter "$active" "$dprio" "$dip" "$dkbps" "$burst" 2>/dev/null || continue
+            if ingress_device_single "$active" "$dprio" "$dip" "$dkbps"; then
+                scgkeg_log "device upload policy restored: ip=$dip prio=$dprio rate=${dkbps}kps iface=$active"
+            else
+                scgkeg_log "WARNING: device upload policy for $dip could not be restored on $active"
+            fi
+        done < "$DEVICE_UP_FILE"
+    fi
+    # The IPA offload path is switched on when the hotspot starts, before
+    # any limit is applied — so a restart can leave the setting lost while
+    # limits still exist. Re-assert the guard every cycle: ensure() is
+    # silent while the setting is already 1, and only logs when it has to
+    # set, restore or report a failure.
+    offload_guard
     return 0
 )
 
@@ -1283,16 +2841,30 @@ status() (
         scgkeg_tc class show dev "$active" 2>/dev/null | "$SCGKEG_SED" -n '1,20p'
         printf 'Filters:\n'
         scgkeg_tc filter show dev "$active" parent "$SCGKEG_ROOT_HANDLE" 2>/dev/null | "$SCGKEG_SED" -n '1,20p'
-        edups=$(scgkeg_egress_duplicates "$active" 2>/dev/null || true)
+        edups=""
+        if [ "$live_kind" = "htb" ]; then
+            leaf_count=$(scgkeg_fq_codel_leaf_count "$active" 2>/dev/null || true)
+            if [ "$(fq_codel_recorded 2>/dev/null || true)" = "0" ] || \
+                [ "${SCGKEG_FQ_CODEL_OVERRIDE:-}" = "0" ]; then
+                printf 'Leaf qdiscs: none (fq_codel is not supported by this kernel; classes work without one)\n'
+            elif [ "${leaf_count:-0}" -gt 0 ]; then
+                printf 'Leaf qdiscs: %s fq_codel leaf(s) under HTB classes\n' "$leaf_count"
+            else
+                printf 'Leaf qdiscs: none installed yet\n'
+            fi
+        fi
         # shellcheck disable=SC2086
-        for line in $edups; do
-            prio=${line%%|*}; rest=${line#*|}
-            count=${rest%%|*}; rest=${rest#*|}
-            effective=${rest%%|*}; rest=${rest#*|}
-            recorded=${rest%%|*}; rest=${rest#*|}
-            ip=${rest%%|*}; rest=${rest#*|}
-            classid=${rest%%|*}
-            printf 'Device duplicates: WARNING — %s filter nodes at pref %s for %s (class %s, %s kbit/s)\n' "$count" "$prio" "$ip" "$classid" "${recorded:-unknown}"
+        for dup_proto in ip ipv6; do
+            edups=$(scgkeg_egress_duplicates "$active" "$dup_proto" 2>/dev/null || true)
+            for line in $edups; do
+                prio=${line%%|*}; rest=${line#*|}
+                count=${rest%%|*}; rest=${rest#*|}
+                effective=${rest%%|*}; rest=${rest#*|}
+                recorded=${rest%%|*}; rest=${rest#*|}
+                ip=${rest%%|*}; rest=${rest#*|}
+                classid=${rest%%|*}
+                printf 'Device duplicates: WARNING — %s filter nodes at pref %s for %s (class %s, %s kbit/s)\n' "$count" "$prio" "$ip" "$classid" "${recorded:-unknown}"
+            done
         done
     else
         printf 'Verified state: unavailable\n'
@@ -1311,45 +2883,74 @@ status() (
             # node while the status reports the newest rate: say so with
             # the count and the effective rate instead of showing the
             # listing and letting the reader guess.
-            dups=$(scgkeg_ingress_duplicates "$active" 2>/dev/null || true)
             # shellcheck disable=SC2086
-            for line in $dups; do
-                prio=${line%%|*}; rest=${line#*|}
-                count=${rest%%|*}; rest=${rest#*|}
-                effective=${rest%%|*}; rest=${rest#*|}
-                recorded=${rest%%|*}; rest=${rest#*|}
-                ip=${rest%%|*}
-                if [ -n "$ip" ]; then
-                    printf 'Upload duplicates: WARNING — %s police nodes at pref %s for %s; effective %s kbit/s (recorded %s kbit/s)\n' "$count" "$prio" "$ip" "${effective:-unknown}" "${recorded:-unknown}"
-                else
-                    printf 'Upload duplicates: WARNING — %s police nodes at pref %s; effective %s kbit/s (recorded %s kbit/s)\n' "$count" "$prio" "${effective:-unknown}" "${recorded:-unknown}"
-                fi
+            for dup_proto in ip ipv6; do
+                dups=$(scgkeg_ingress_duplicates "$active" "$dup_proto" 2>/dev/null || true)
+                for line in $dups; do
+                    prio=${line%%|*}; rest=${line#*|}
+                    count=${rest%%|*}; rest=${rest#*|}
+                    effective=${rest%%|*}; rest=${rest#*|}
+                    recorded=${rest%%|*}; rest=${rest#*|}
+                    ip=${rest%%|*}
+                    if [ -n "$ip" ]; then
+                        printf 'Upload duplicates: WARNING — %s police nodes at pref %s for %s; effective %s kbit/s (recorded %s kbit/s)\n' "$count" "$prio" "$ip" "${effective:-unknown}" "${recorded:-unknown}"
+                    else
+                        printf 'Upload duplicates: WARNING — %s police nodes at pref %s; effective %s kbit/s (recorded %s kbit/s)\n' "$count" "$prio" "${effective:-unknown}" "${recorded:-unknown}"
+                    fi
+                done
             done
         else
             printf 'Ingress qdisc: none\n'
         fi
     fi
     if [ -f "$DEVICE_FILE" ]; then
-        device_count=$("$SCGKEG_WC" -l < "$DEVICE_FILE" 2>/dev/null | tr -d ' ')
+        device_count=$("$SCGKEG_WC" -l < "$DEVICE_FILE" 2>/dev/null | "$SCGKEG_TR" -d ' ')
     else
         device_count=0
     fi
     printf 'Device policies: %s\n' "${device_count:-0}"
     if [ -f "$DEVICE_UP_FILE" ]; then
-        upload_count=$("$SCGKEG_WC" -l < "$DEVICE_UP_FILE" 2>/dev/null | tr -d ' ')
+        upload_count=$("$SCGKEG_WC" -l < "$DEVICE_UP_FILE" 2>/dev/null | "$SCGKEG_TR" -d ' ')
     else
         upload_count=0
     fi
     printf 'Device upload policies: %s\n' "${upload_count:-0}"
-    # IPv6 is not shaped: every limit matches IPv4 only. Say so when a
-    # client with a global IPv6 address is connected, instead of letting
-    # the limit look complete.
+    # IPv6 coverage, per device with a policy. A device is "fully limited"
+    # only when every protocol it uses is shaped; anything else is reported
+    # as partial, never as fully limited (Strict mode makes that the rule
+    # for the doctor too). Coverage is computed live from the snapshot and
+    # the kernel read-back, never from a stored claim.
+    if [ -n "$active" ] && scgkeg_iface_exists "$active" && [ -f "$BIND_FILE" ]; then
+        strict_note=""
+        scgkeg_strict_dual_stack && strict_note=" (Strict: not fully limited)"
+        for cov_mac in $("$SCGKEG_AWK" -F'|' '!seen[tolower($2)]++ { print tolower($2) }' "$BIND_FILE" 2>/dev/null); do
+            cov_ip=$("$SCGKEG_AWK" -F'|' -v m="$cov_mac" 'tolower($2) == m && $1 == "down" { print $4; exit } tolower($2) == m { print $4; exit }' "$BIND_FILE" 2>/dev/null)
+            cov_line=$(scgkeg_ipv6_coverage "$active" "$cov_mac" 2>/dev/null || printf 'unknown|')
+            cov_state=${cov_line%%|*}; cov_addrs=${cov_line#*|}
+            case "$cov_state" in
+                full) printf 'IPv6 coverage %s (%s): full — IPv4 and every known global IPv6 address shaped\n' "$cov_ip" "$cov_mac" ;;
+                partial-ipv6) printf 'IPv6 coverage %s (%s): PARTIAL — unshaped IPv6: %s%s\n' "$cov_ip" "$cov_mac" "$cov_addrs" "$strict_note" ;;
+                unsupported) printf 'IPv6 coverage %s (%s): unsupported — this tc/kernel rejects match ip6 filters (ipv6-unsupported); IPv4 limits still apply\n' "$cov_ip" "$cov_mac" ;;
+                unknown) printf 'IPv6 coverage %s (%s): unknown — IPv6 capability not probed\n' "$cov_ip" "$cov_mac" ;;
+            esac
+        done
+    fi
+    # Clients with no policy at all keep the global warning: their IPv6
+    # traffic is unshaped, and nothing may pretend otherwise.
     v6=$(scgkeg_ipv6_unshaped 2>/dev/null || true)
-    if [ -n "$v6" ]; then
-        printf 'IPv6: WARNING — %s client(s) with a global IPv6 address; IPv6 traffic is not shaped (IPv4 limits only)\n' "$(printf '%s\n' "$v6" | "$SCGKEG_WC" -l | tr -d ' ')"
-        printf '%s\n' "$v6" | "$SCGKEG_SED" -n 's/^/  unshaped IPv6: /p'
+    v6_nopolicy="$v6"
+    if [ -n "$v6" ] && [ -f "$BIND_FILE" ]; then
+        v6_nopolicy=$(printf '%s\n' "$v6" | "$SCGKEG_AWK" -F'|' -v bind="$BIND_FILE" '
+            BEGIN { while ((getline line < bind) > 0) { split(line, f, "|"); macs[tolower(f[2])] = 1 } close(bind) }
+            !(tolower($1) in macs) { print }' 2>/dev/null || true)
+    fi
+    if [ -n "$v6_nopolicy" ]; then
+        printf 'IPv6: WARNING — %s client(s) with a global IPv6 address; IPv6 traffic is not shaped (IPv4 limits only)\n' "$(printf '%s\n' "$v6_nopolicy" | "$SCGKEG_WC" -l | "$SCGKEG_TR" -d ' ')"
+        printf '%s\n' "$v6_nopolicy" | "$SCGKEG_SED" -n 's/^/  unshaped IPv6: /p'
+    elif [ -n "$v6" ]; then
+        printf 'IPv6: every known global IPv6 address belongs to a limited device (see coverage above)\n'
     else
-        printf 'IPv6: no client with a global IPv6 address seen (limits are IPv4-only)\n'
+        printf 'IPv6: no client with a global IPv6 address seen\n'
     fi
     # Roots on other interfaces that are neither kernel defaults nor ours are
     # listed and never touched: the phone may carry another tool's shaping.
@@ -1366,15 +2967,107 @@ status() (
         done
     )
     if [ -n "$foreign" ]; then printf 'Foreign roots (not touched): %s\n' "$foreign"; fi
+    # V2-K: the most recent "limit lost" event, if any. The WebUI dashboard
+    # shows this status output (api.js getStatus), so the event is visible
+    # there with no WebUI change.
+    if [ -f "$EVENTS_FILE" ] && [ -s "$EVENTS_FILE" ]; then
+        ev_total=$("$SCGKEG_WC" -l < "$EVENTS_FILE" 2>/dev/null | "$SCGKEG_TR" -d ' ')
+        ev_open=$("$SCGKEG_AWK" -F'|' '$5 == "lost" { n++ } END { print n + 0 }' "$EVENTS_FILE" 2>/dev/null)
+        printf 'Limit lost events: %s recorded (%s unresolved)\n' "${ev_total:-0}" "${ev_open:-0}"
+        printf '  latest: %s\n' "$(latest_limit_event 2>/dev/null || true)"
+    else
+        printf 'Limit lost events: none recorded\n'
+    fi
     if [ -f "$ERROR_FILE" ]; then printf 'Last error: '; "$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null; fi
+    if [ -s "$ROLLBACK_LOG" ]; then printf 'Last rollback: '; "$SCGKEG_TAIL" -n 1 "$ROLLBACK_LOG" 2>/dev/null; fi
     return 0
 )
 
 # Every command that changes tc state or the state files takes the shared
 # lock first: the supervisor, the WebUI bridge and a hand-run command can
 # otherwise read-modify-write the same files at once.
+# Per-device byte counters (V2-A): read the kernel counters the module
+# owns and resolve them to MACs, one row per device:
+#   mac|dl_class|dl_bytes|up_prio|up_bytes|up_drops
+# dl_class is the HTB class (1:100..1:999, "-" when the device has no
+# download class) and dl_bytes its Sent bytes; up_prio is the ingress
+# police slot (10..99, "-" when there is no upload filter), up_bytes the
+# bytes the police let through and up_drops the packets it dropped. One
+# `tc -s` call per direction, never one per device. Resolution is
+# class -> IP via qos.devices, prio -> IP via qos.devices.up, then
+# IP -> MAC via device.bind with clients.snapshot as fallback, so a device
+# that moved to a new address (hotspot subnet change) keeps its identity.
+# Rows that cannot be resolved to a MAC are skipped and counted on stderr:
+# a class the module did not record is not a device. Read-only: no state
+# lock, no writes. With only BusyBox tc there are no class counters, so
+# this prints a warning and no rows instead of pretending.
+device_counters() (
+    iface="${1:-$(iface_from_state 2>/dev/null || true)}"
+    [ -n "$iface" ] || { printf 'device-counters: no hotspot interface\n' >&2; return 1; }
+    scgkeg_iface_exists "$iface" || { printf 'device-counters: interface does not exist: %s\n' "$iface" >&2; return 1; }
+    scgkeg_tc_resolve || { printf 'device-counters: no traffic-control binary found\n' >&2; return 1; }
+    if [ "$SCGKEG_TC_HTB" != "1" ]; then
+        printf 'device-counters: per-device counters need iproute2 tc with htb support\n' >&2
+        return 0
+    fi
+
+    # Download: one `tc -s class show`, parsed by scgkeg_class_counters.
+    dl_rows=$(scgkeg_tc -s class show dev "$iface" 2>/dev/null | scgkeg_strip_noise | scgkeg_class_counters)
+    # Upload: one `tc -s filter show` on the ingress hook, parsed by
+    # scgkeg_ingress_counters. The parent selector is resolved per call:
+    # the hook can change (netd re-attaches clsact) between commands.
+    scgkeg_set_ingress_parent "$iface" 2>/dev/null
+    # shellcheck disable=SC2086 # SCGKEG_INGRESS_PARENT is one selector
+    # word ("ingress") or two ("parent ffff:").
+    up_rows=$(scgkeg_tc -s filter show dev "$iface" $SCGKEG_INGRESS_PARENT 2>/dev/null | scgkeg_strip_noise | scgkeg_ingress_counters)
+
+    tmp="$SCGKEG_RUN_DIR/device-counters.$$.tmp"
+    : > "$tmp" 2>/dev/null || { printf 'device-counters: cannot write %s\n' "$tmp" >&2; return 1; }
+    skipped=0
+    while IFS='|' read -r class bytes; do
+        [ -n "$class" ] || continue
+        ip=$("$SCGKEG_AWK" -F'|' -v c="$class" -v ifc="$iface" '$3 == c && $4 == ifc { print $1; exit }' "$DEVICE_FILE" 2>/dev/null)
+        [ -n "$ip" ] || { skipped=$((skipped + 1)); continue; }
+        mac=$("$SCGKEG_AWK" -F'|' -v ip="$ip" '$4 == ip { print tolower($2); exit }' "$BIND_FILE" 2>/dev/null)
+        [ -n "$mac" ] || mac=$(bind_mac_for_ip "$ip" 2>/dev/null || true)
+        [ -n "$mac" ] || { skipped=$((skipped + 1)); continue; }
+        printf '%s|%s|%s|-|0|0\n' "$mac" "$class" "$bytes" >> "$tmp"
+    done <<EOF
+$dl_rows
+EOF
+    while IFS='|' read -r prio src bytes drops; do
+        [ -n "$prio" ] || continue
+        ip=$("$SCGKEG_AWK" -F'|' -v p="$prio" -v ifc="$iface" '$3 == p && $4 == ifc { print $1; exit }' "$DEVICE_UP_FILE" 2>/dev/null)
+        # The filter's own match is the address being policed: trust it
+        # over the record (a stale record must not steal another device's
+        # bytes). The record is only a cross-check.
+        [ -n "$ip" ] && [ "$ip" = "$src" ] || ip="$src"
+        mac=$("$SCGKEG_AWK" -F'|' -v ip="$ip" '$4 == ip { print tolower($2); exit }' "$BIND_FILE" 2>/dev/null)
+        [ -n "$mac" ] || mac=$(bind_mac_for_ip "$ip" 2>/dev/null || true)
+        [ -n "$mac" ] || { skipped=$((skipped + 1)); continue; }
+        printf '%s|-|0|%s|%s|%s\n' "$mac" "$prio" "$bytes" "$drops" >> "$tmp"
+    done <<EOF
+$up_rows
+EOF
+    [ "$skipped" -gt 0 ] && printf 'device-counters: skipped %s unresolvable counter row(s) on %s\n' "$skipped" "$iface" >&2
+    "$SCGKEG_AWK" -F'|' '
+        { mac = $1
+          dlb[mac] += $3; upb[mac] += $5; drp[mac] += $6
+          if (dlc[mac] == "" && $2 != "-") dlc[mac] = $2
+          if (upp[mac] == "" && $4 != "-") upp[mac] = $4
+          if (!(mac in seen)) { seen[mac] = 1; order[++n] = mac }
+        }
+        END {
+            # Insertion sort of the MAC list: few devices, deterministic output.
+            for (i = 2; i <= n; i++) { k = order[i]; j = i - 1; while (j >= 1 && order[j] > k) { order[j + 1] = order[j]; j-- } order[j + 1] = k }
+            for (i = 1; i <= n; i++) { m = order[i]; printf "%s|%s|%s|%s|%s|%s\n", m, (dlc[m] == "" ? "-" : dlc[m]), dlb[m] + 0, (upp[m] == "" ? "-" : upp[m]), upb[m] + 0, drp[m] + 0 }
+        }' "$tmp"
+    "$SCGKEG_RM" -f "$tmp" 2>/dev/null || true
+    return 0
+)
+
 case "${1:-status}" in
-    apply-global|clear-global|apply-device|remove-device|apply-global-up|clear-global-up|apply-device-up|remove-device-up|cleanup|reconcile)
+    apply-global|clear-global|apply-device|remove-device|apply-global-up|clear-global-up|apply-device-up|remove-device-up|cleanup|reconcile|emergency-cleanup)
         if ! scgkeg_lock_take; then
             write_error "another SCGKEG operation is holding the state lock"
             exit 1
@@ -1394,18 +3087,20 @@ offload_guard() {
 case "${1:-status}" in
     capabilities) capabilities ;;
     reconcile) reconcile ;;
-    apply-global) apply_global "${2:-}" "${3:-}" && { scgkeg_timer_cancel_manual global global; offload_guard; } ;;
+    apply-global) qos_guarded_apply apply-global "${2:-}" "${3:-}" apply_global "${2:-}" "${3:-}" && { scgkeg_timer_cancel_manual global global; offload_guard; } ;;
     clear-global) clear_global && { scgkeg_timer_cancel_manual global global; offload_guard; } ;;
-    apply-device) apply_device "${2:-}" "${3:-}" "${4:-}" && { bind_set down "${2:-}" "${3:-}"; scgkeg_timer_cancel_manual device "${2:-}"; offload_guard; } ;;
+    apply-device) qos_guarded_apply apply-device "${3:-}" "${4:-}" apply_device "${2:-}" "${3:-}" "${4:-}" && { bind_set down "${2:-}" "${3:-}"; scgkeg_timer_cancel_manual device "${2:-}"; offload_guard; } ;;
     remove-device) remove_device "${2:-}"; rc=$?; bind_drop down "${2:-}"; [ "$rc" -eq 0 ] && scgkeg_timer_cancel_manual device "${2:-}"; offload_guard; exit "$rc" ;;
-    apply-global-up) apply_global_up "${2:-}" "${3:-}" && offload_guard ;;
+    apply-global-up) qos_guarded_apply apply-global-up "${2:-}" "${3:-}" apply_global_up "${2:-}" "${3:-}" && offload_guard ;;
     clear-global-up) clear_global_up && offload_guard ;;
-    apply-device-up) apply_device_up "${2:-}" "${3:-}" "${4:-}" && { bind_set up "${2:-}" "${3:-}"; offload_guard; } ;;
+    apply-device-up) qos_guarded_apply apply-device-up "${3:-}" "${4:-}" apply_device_up "${2:-}" "${3:-}" "${4:-}" && { bind_set up "${2:-}" "${3:-}"; offload_guard; } ;;
     remove-device-up) remove_device_up "${2:-}"; rc=$?; bind_drop up "${2:-}"; offload_guard; exit "$rc" ;;
     cleanup) cleanup; offload_guard ;;
+    emergency-cleanup) emergency_cleanup ;;
     status) status ;;
+    device-counters) device_counters "${2:-}" ;;
     *)
-        printf 'Usage: %s {capabilities|apply-global RATE [IFACE]|clear-global|apply-global-up RATE [IFACE]|clear-global-up|apply-device IP RATE [IFACE]|remove-device IP|apply-device-up IP RATE [IFACE]|remove-device-up IP|reconcile|cleanup|status}\n' "$0" >&2
+        printf 'Usage: %s {capabilities|apply-global RATE [IFACE]|clear-global|apply-global-up RATE [IFACE]|clear-global-up|apply-device IP RATE [IFACE]|remove-device IP|apply-device-up IP RATE [IFACE]|remove-device-up IP|reconcile|cleanup|emergency-cleanup|status|device-counters [IFACE]}\n' "$0" >&2
         exit 2
         ;;
 esac

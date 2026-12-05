@@ -1,8 +1,22 @@
 #!/bin/sh
-# Test double for logcat: related and unrelated lines.
+# Test double for logcat.
+#
+# Fixture-driven: when $IP_FIXTURE/logcat exists it is the log. Otherwise
+# the fixed lines below are used; they now cover every term of the diag
+# grep (scgkeg|qdisc|htb|netd|softap|hotspot|traffic|tc ) with realistic
+# lines (audit 17.9), plus one unrelated line the grep must drop.
+fixture="${IP_FIXTURE:-}"
+if [ -n "$fixture" ] && [ -f "$fixture/logcat" ]; then
+    cat "$fixture/logcat"
+    exit 0
+fi
 cat <<'LINES'
 01-01 00:00:01.000  1000  1000 I scgkeg  : reconcile start
 01-01 00:00:02.000  1000  1000 I netd    : qdisc change on wlan1
 01-01 00:00:03.000  1000  1000 I ActivityManager: unrelated line
+01-01 00:00:04.000  1000  1000 D Tethering: htb root installed on wlan1
+01-01 00:00:05.000  1000  1000 I Tethering: softap started, hotspot up
+01-01 00:00:06.000  1000  1000 D TrafficController: hotspot traffic counted
+01-01 00:00:07.000  1000  1000 I tc      : filter applied to wlan1
 LINES
 exit 0

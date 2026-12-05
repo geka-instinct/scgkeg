@@ -1,5 +1,16 @@
 #!/bin/sh
-# Test double for dmesg: kernel net_sched lines plus unrelated noise.
+# Test double for dmesg.
+#
+# Fixture-driven: when $IP_FIXTURE/dmesg exists it is the kernel log. The
+# reference fixture carries a real IPA offload-enable line, so the offload
+# guard's `restart-needed` path is tested against evidence the mock can
+# actually produce (audit 17.7). Without a fixture file the mock prints
+# the legacy lines, which contain no IPA evidence.
+fixture="${IP_FIXTURE:-}"
+if [ -n "$fixture" ] && [ -f "$fixture/dmesg" ]; then
+    cat "$fixture/dmesg"
+    exit 0
+fi
 cat <<'LINES'
 [ 1.000000] net_sched: sch_htb: hierarchical token bucket
 [ 2.000000] cfg80211: loaded

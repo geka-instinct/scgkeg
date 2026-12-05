@@ -7,11 +7,25 @@
 #   sample                 collect one interface sample and fold it into today
 #   status                 show the latest sample and the rates it implies
 #   history [daily|raw]    print retained history
+#   history devices-weekly [mac]
+#                          print per-device usage aggregated by Monday-start
+#                          week (V2-C), one row per week+MAC
 #   prune                  apply retention limits
 #
 # Only kernel interface counters are recorded. Aggregate interface bytes are
 # never presented as per-device usage; per-device accounting needs tc class
-# statistics (see docs/ARCHITECTURE.md).
+# statistics (see docs/ARCHITECTURE.md). The weekly view (V2-C) reads the
+# per-device daily rows V2-A folds into data/analytics.devices
+# (day|mac|down|up|drops, 30-day retention, PR #5); it is a window over those
+# retained rows, not a separate store, so it prints nothing until V2-A lands.
+#   history devices        print the per-device daily rows (V2-A)
+#   devices                print today's per-device rows (V2-A)
+#
+# Interface totals are still the interface totals and are never presented as
+# per-device usage. Per-device accounting (V2-A) reads the kernel counters
+# the module owns — HTB class bytes for download, ingress police bytes for
+# upload — via `qos_engine.sh device-counters`, keys them by MAC, and folds
+# them into analytics.devices (see docs/ARCHITECTURE.md).
 
 case "$0" in
     */*) MODDIR=${0%/*} ;;
@@ -41,6 +55,11 @@ RAW_FILE="$SCGKEG_DATA_DIR/analytics.samples"
 DAILY_FILE="$SCGKEG_DATA_DIR/analytics.daily"
 LAST_FILE="$SCGKEG_RUN_DIR/analytics.last"
 PRUNE_MARK="$SCGKEG_RUN_DIR/analytics.pruned"
+# Per-device daily rows, written by the V2-A accounting (PR #5):
+# day|mac|down_bytes|up_bytes|up_drops. The weekly view only reads this file.
+DEVICES_DAILY_FILE="$SCGKEG_DATA_DIR/analytics.devices"
+QOS_ENGINE="$ROOTDIR/scripts/qos_engine.sh"
+DEVICES_LAST_FILE="$SCGKEG_RUN_DIR/analytics.devices.last"
 RETENTION_RAW=86400
 RETENTION_DAILY=2592000
 PRUNE_INTERVAL=3600
@@ -72,7 +91,14 @@ read_counters() {
 }
 
 today() {
-    "$SCGKEG_DATE" '+%Y-%m-%d' 2>/dev/null || printf 'unknown'
+    # UTC day, via the single definition in common.sh (scgkeg_epoch_ymd):
+    # the old local `date '+%Y-%m-%d'` folded a sample taken at 00:30 local
+    # (UTC+2) into the wrong day — it is 22:30 UTC the previous day, and the
+    # log line for the same instant carries the UTC date. Returns 'unknown'
+    # when the clock cannot be read, as before.
+    now=$(scgkeg_now 2>/dev/null || true)
+    scgkeg_valid_uint "$now" || { printf 'unknown\n'; return 0; }
+    scgkeg_epoch_ymd "$now" 2>/dev/null || printf 'unknown\n'
 }
 
 # Fold deltas into one row per day+interface instead of appending a row per
@@ -101,6 +127,126 @@ add_to_daily() {
     "$SCGKEG_MV" -f "$temp" "$DAILY_FILE" 2>/dev/null
 }
 
+# Fold per-device deltas into one row per day+MAC (V2-A), mirroring
+# add_to_daily: the row is updated in place with the same atomic-write
+# discipline (temp + mv 0600). Rows are
+#   day|mac|down_bytes|up_bytes|up_drops
+# where down_bytes is the download bytes the HTB class passed and up_bytes
+# the upload bytes the ingress police let through; up_drops is the packet
+# count the police dropped, kept separate from usage.
+add_to_devices_daily() {
+    day="$1"
+    mac="$2"
+    dl_delta="$3"
+    up_delta="$4"
+    drops_delta="$5"
+    temp="${DEVICES_DAILY_FILE}.new.$$"
+    if [ -f "$DEVICES_DAILY_FILE" ]; then
+        "$SCGKEG_AWK" -F'|' -v d="$day" -v m="$mac" -v dl="$dl_delta" -v up="$up_delta" -v dr="$drops_delta" '
+            BEGIN { OFS = "|" }
+            {
+                if ($1 == d && $2 == m) { $3 = $3 + dl; $4 = $4 + up; $5 = $5 + dr; hit = 1 }
+                print
+            }
+            END { if (!hit) print d, m, dl, up, dr }
+        ' "$DEVICES_DAILY_FILE" > "$temp" 2>/dev/null || return 1
+    else
+        printf '%s|%s|%s|%s|%s\n' "$day" "$mac" "$dl_delta" "$up_delta" "$drops_delta" > "$temp" || return 1
+    fi
+    "$SCGKEG_CHMOD" 0600 "$temp" 2>/dev/null || true
+    "$SCGKEG_MV" -f "$temp" "$DEVICES_DAILY_FILE" 2>/dev/null
+}
+
+# Sample the per-device counters and fold the deltas into analytics.devices.
+# Best-effort by design: it never fails the interface sample, and a device
+# with no counters (no limit, BusyBox tc) simply has no per-device row.
+# Deltas are taken against run/analytics.devices.last
+# (mac|dl_class|dl_bytes|up_prio|up_bytes|up_drops). A counter that went
+# backwards — a qdisc rebuild zeroes the counters — or a class/prio that
+# changed re-baselines that direction instead of counting as negative
+# usage or a huge jump. A MAC whose bind row is gone (limit removed) drops
+# out of the last file; a MAC whose bind row survives but whose class or
+# filter is temporarily absent keeps its baseline row, so the next sample
+# after the class returns re-baselines instead of jumping.
+sample_devices() {
+    iface="$1"
+    [ -f "$QOS_ENGINE" ] || return 1
+    counters=$(scgkeg_run "$QOS_ENGINE" device-counters "$iface" 2>/dev/null) || {
+        scgkeg_warn "per-device sample skipped: counters unavailable for $iface"
+        return 1
+    }
+    [ -n "$counters" ] || return 0
+
+    day=$(today)
+    tmp_last="${DEVICES_LAST_FILE}.new.$$"
+    : > "$tmp_last" || return 1
+    # MACs that still have a bind row: their baseline survives a tick where
+    # the class or filter is temporarily absent.
+    bind_macs=""
+    if [ -f "$SCGKEG_DATA_DIR/device.bind" ]; then
+        bind_macs=$("$SCGKEG_AWK" -F'|' '$2 ~ /^[0-9A-Fa-f][0-9A-Fa-f](:[0-9A-Fa-f][0-9A-Fa-f])+$/ { if (!seen[tolower($2)]++) printf "%s ", tolower($2) }' "$SCGKEG_DATA_DIR/device.bind" 2>/dev/null || true)
+    fi
+    seen_macs=""
+    while IFS='|' read -r mac dl_class dl_bytes up_prio up_bytes up_drops; do
+        [ -n "$mac" ] || continue
+        scgkeg_valid_uint "$dl_bytes" || dl_bytes=0
+        scgkeg_valid_uint "$up_bytes" || up_bytes=0
+        scgkeg_valid_uint "$up_drops" || up_drops=0
+        prev_dl_class="-"; prev_dl_bytes=""; prev_up_prio="-"; prev_up_bytes=""; prev_up_drops=""
+        if [ -f "$DEVICES_LAST_FILE" ]; then
+            prev=$("$SCGKEG_AWK" -F'|' -v m="$mac" '$1 == m { print; exit }' "$DEVICES_LAST_FILE" 2>/dev/null)
+            if [ -n "$prev" ]; then
+                # shellcheck disable=SC2034 # _pm is the MAC, already known
+                IFS='|' read -r _pm prev_dl_class prev_dl_bytes prev_up_prio prev_up_bytes prev_up_drops <<PREV_EOF
+$prev
+PREV_EOF
+            fi
+        fi
+        dl_delta=0
+        up_delta=0
+        drops_delta=0
+        if [ -n "$prev_dl_bytes" ] && [ "$dl_class" != "-" ] && [ "$prev_dl_class" != "-" ]; then
+            if [ "$dl_class" = "$prev_dl_class" ] && scgkeg_valid_uint "$prev_dl_bytes" && [ "$dl_bytes" -ge "$prev_dl_bytes" ]; then
+                dl_delta=$((dl_bytes - prev_dl_bytes))
+            fi
+            # Otherwise the class was rebuilt or replaced: re-baseline, delta 0.
+        fi
+        if [ -n "$prev_up_bytes" ] && [ "$up_prio" != "-" ] && [ "$prev_up_prio" != "-" ]; then
+            if [ "$up_prio" = "$prev_up_prio" ] && scgkeg_valid_uint "$prev_up_bytes" && [ "$up_bytes" -ge "$prev_up_bytes" ]; then
+                up_delta=$((up_bytes - prev_up_bytes))
+                if scgkeg_valid_uint "$prev_up_drops" && [ "$up_drops" -ge "$prev_up_drops" ]; then
+                    drops_delta=$((up_drops - prev_up_drops))
+                fi
+            fi
+            # Otherwise the filter was rebuilt or replaced: re-baseline, delta 0.
+        fi
+        if [ "$dl_delta" -gt 0 ] || [ "$up_delta" -gt 0 ] || [ "$drops_delta" -gt 0 ]; then
+            add_to_devices_daily "$day" "$mac" "$dl_delta" "$up_delta" "$drops_delta" || true
+        fi
+        printf '%s|%s|%s|%s|%s|%s\n' "$mac" "$dl_class" "$dl_bytes" "$up_prio" "$up_bytes" "$up_drops" >> "$tmp_last"
+        seen_macs="$seen_macs $mac"
+    done <<COUNTERS_EOF
+$counters
+COUNTERS_EOF
+    # Baselines for bound MACs that had no counter row this tick (class or
+    # filter temporarily absent): keep them, so the next sample after the
+    # class returns re-baselines instead of jumping.
+    if [ -f "$DEVICES_LAST_FILE" ] && [ -n "$bind_macs" ]; then
+        while IFS='|' read -r mac dl_class dl_bytes up_prio up_bytes up_drops; do
+            [ -n "$mac" ] || continue
+            case " $seen_macs " in
+                *" $mac "*) continue ;;
+            esac
+            case " $bind_macs " in
+                *" $mac "*) printf '%s|%s|%s|%s|%s|%s\n' "$mac" "$dl_class" "$dl_bytes" "$up_prio" "$up_bytes" "$up_drops" >> "$tmp_last" ;;
+            esac
+        done < "$DEVICES_LAST_FILE"
+    fi
+    "$SCGKEG_CHMOD" 0600 "$tmp_last" 2>/dev/null || true
+    "$SCGKEG_MV" -f "$tmp_last" "$DEVICES_LAST_FILE" 2>/dev/null || return 1
+    return 0
+}
+
 prune() {
     now=$(scgkeg_now)
     if [ -f "$RAW_FILE" ]; then
@@ -115,6 +261,17 @@ prune() {
             "$SCGKEG_AWK" -F'|' -v cutoff="$cutoff_day" '$1 >= cutoff' "$DAILY_FILE" \
                 > "${DAILY_FILE}.new" 2>/dev/null || true
             [ -f "${DAILY_FILE}.new" ] && "$SCGKEG_MV" -f "${DAILY_FILE}.new" "$DAILY_FILE" 2>/dev/null || true
+        fi
+    fi
+    # Per-device daily rows share the daily retention: 30 days, same pruning
+    # discipline as analytics.daily. The last-sample snapshot is not pruned:
+    # it is a baseline, not history.
+    if [ -f "$DEVICES_DAILY_FILE" ]; then
+        cutoff_day=$(scgkeg_epoch_ymd "$((now - RETENTION_DAILY))" 2>/dev/null || printf '')
+        if [ -n "$cutoff_day" ]; then
+            "$SCGKEG_AWK" -F'|' -v cutoff="$cutoff_day" '$1 >= cutoff' "$DEVICES_DAILY_FILE" \
+                > "${DEVICES_DAILY_FILE}.new" 2>/dev/null || true
+            [ -f "${DEVICES_DAILY_FILE}.new" ] && "$SCGKEG_MV" -f "${DEVICES_DAILY_FILE}.new" "$DEVICES_DAILY_FILE" 2>/dev/null || true
         fi
     fi
     printf '%s\n' "$now" > "${PRUNE_MARK}.new" 2>/dev/null && \
@@ -163,6 +320,9 @@ sample() {
     "$SCGKEG_CHMOD" 0600 "${LAST_FILE}.new" 2>/dev/null || true
     "$SCGKEG_MV" -f "${LAST_FILE}.new" "$LAST_FILE" 2>/dev/null || return 1
     "$SCGKEG_CHMOD" 0600 "$RAW_FILE" "$DAILY_FILE" "$LAST_FILE" 2>/dev/null || true
+    # Per-device accounting is best-effort: it must never fail the interface
+    # sample, and a device with no counters simply has no per-device row.
+    sample_devices "$iface" || true
     maybe_prune
     printf 'Sampled %s\n' "$iface"
 }
@@ -172,6 +332,78 @@ sample() {
 count_rows() {
     [ -f "$1" ] || { printf '0\n'; return 0; }
     "$SCGKEG_AWK" 'NF { n++ } END { print n + 0 }' "$1" 2>/dev/null
+}
+
+# Weekly per-device history (V2-C). Aggregates the retained per-device
+# daily rows (data/analytics.devices, day|mac|down|up|drops) into one row
+# per Monday-start week and MAC:
+#   week_start|mac|down_bytes|up_bytes|up_drops|days
+# where week_start is the Monday (YYYY-MM-DD) of the week and days is the
+# number of daily rows folded in — so a partial week (a device seen on 2
+# of 7 days, or a week at the retention edge) is visible as such instead
+# of looking like a full week. An optional MAC argument restricts the view
+# to one device. Only rows inside the 30-day retention window are counted,
+# the same window prune() applies, so a week at the edge never mixes a
+# pruned day back in. Weeks are computed by pure awk date arithmetic
+# (days-from-civil / civil-from-days, the inverse of scgkeg_epoch_ymd):
+# Android's toybox date has no portable day-of-week option, and the view
+# must not depend on the date(1) flavour. Rows that fail validation
+# (bad day, non-numeric bytes, a day that does not round-trip, e.g. Feb 30)
+# are skipped, never counted. A missing devices file prints nothing.
+devices_weekly() {
+    mac_filter="${1:-}"
+    [ -f "$DEVICES_DAILY_FILE" ] || return 0
+    now=$(scgkeg_now)
+    cutoff_day=$(scgkeg_epoch_ymd "$((now - RETENTION_DAILY))" 2>/dev/null || printf '')
+    tmp="${DEVICES_DAILY_FILE}.weekly.$$"
+    "$SCGKEG_AWK" -F'|' -v cutoff="$cutoff_day" -v want="$mac_filter" '
+        function days_from_civil(y, m, d,    yy, era, yoe, doy, doe) {
+            yy = y - (m <= 2)
+            era = int(yy / 400)
+            yoe = yy - era * 400
+            doy = int((153 * (m + (m > 2 ? -3 : 9)) + 2) / 5) + d - 1
+            doe = yoe * 365 + int(yoe / 4) - int(yoe / 100) + doy
+            return era * 146097 + doe - 719468
+        }
+        function civil_from_days(z,    era, doe, yoe, y, doy, mp, d, m) {
+            z += 719468
+            era = int(z / 146097); doe = z - era * 146097
+            yoe = int((doe - int(doe / 1460) + int(doe / 36524) - int(doe / 146096)) / 365)
+            y = yoe + era * 400
+            doy = doe - (365 * yoe + int(yoe / 4) - int(yoe / 100))
+            mp = int((5 * doy + 2) / 153)
+            d = doy - int((153 * mp + 2) / 5) + 1
+            m = mp < 10 ? mp + 3 : mp - 9
+            if (m <= 2) y++
+            return sprintf("%04d-%02d-%02d", y, m, d)
+        }
+        NF == 5 && $1 ~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$/ \
+            && $2 != "" && $3 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ && $5 ~ /^[0-9]+$/ \
+            && (cutoff == "" || $1 >= cutoff) \
+            && (want == "" || tolower($2) == tolower(want)) {
+            split($1, p, "-")
+            days = days_from_civil(p[1] + 0, p[2] + 0, p[3] + 0)
+            # A day that does not round-trip is not a real calendar day.
+            if (civil_from_days(days) != $1) next
+            # 1970-01-01 was a Thursday, so Monday-based weekday is (days+3)%7.
+            week = civil_from_days(days - ((days + 3) % 7))
+            key = week "|" $2
+            down[key] += $3; up[key] += $4; drops[key] += $5; ndays[key]++
+        }
+        END {
+            for (k in down) {
+                split(k, a, "|")
+                printf "%s|%s|%d|%d|%d|%d\n", a[1], a[2], down[k], up[k], drops[k], ndays[k]
+            }
+        }
+    ' "$DEVICES_DAILY_FILE" > "$tmp" 2>/dev/null || { rm -f "$tmp" 2>/dev/null; return 1; }
+    if scgkeg_cmd_usable "$SCGKEG_SORT"; then
+        LC_ALL=C "$SCGKEG_SORT" "$tmp" 2>/dev/null || "$SCGKEG_CAT" "$tmp" 2>/dev/null
+    else
+        "$SCGKEG_CAT" "$tmp" 2>/dev/null
+    fi
+    rm -f "$tmp" 2>/dev/null
+    return 0
 }
 
 status() {
@@ -193,23 +425,39 @@ status() {
     else
         printf 'No analytics samples recorded.\n'
     fi
-    printf 'Raw samples: %s\nDaily rows: %s\n' \
-        "$(count_rows "$RAW_FILE")" "$(count_rows "$DAILY_FILE")"
+    # Per-device usage today, kept separate from the interface totals above:
+    # the two are different quantities and must never be read as each other.
+    if [ -f "$DEVICES_DAILY_FILE" ]; then
+        printf 'Per-device today:\n'
+        day=$(today)
+        rows=$("$SCGKEG_AWK" -F'|' -v d="$day" '$1 == d {
+                printf "  %s down %.2f MiB, up %.2f MiB (%s dropped)\n", $2, $3 / 1048576, $4 / 1048576, $5; n++ }
+            END { if (n == 0) print "  no device usage recorded today" }' "$DEVICES_DAILY_FILE" 2>/dev/null)
+        printf '%s\n' "$rows"
+    fi
+    printf 'Raw samples: %s\nDaily rows: %s\nPer-device rows: %s\n' \
+        "$(count_rows "$RAW_FILE")" "$(count_rows "$DAILY_FILE")" "$(count_rows "$DEVICES_DAILY_FILE")"
 }
 
 case "${1:-status}" in
     sample) sample ;;
     status) status ;;
+    devices)
+        day=$(today)
+        [ -f "$DEVICES_DAILY_FILE" ] && "$SCGKEG_AWK" -F'|' -v d="$day" '$1 == d' "$DEVICES_DAILY_FILE" 2>/dev/null || true
+        ;;
     history)
         case "${2:-daily}" in
             daily) "$SCGKEG_CAT" "$DAILY_FILE" 2>/dev/null || true ;;
             raw) "$SCGKEG_CAT" "$RAW_FILE" 2>/dev/null || true ;;
-            *) printf 'Usage: %s history {raw|daily}\n' "$0" >&2; exit 2 ;;
+            devices-weekly) devices_weekly "${3:-}" ;;
+            devices) "$SCGKEG_CAT" "$DEVICES_DAILY_FILE" 2>/dev/null || true ;;
+            *) printf 'Usage: %s history {raw|daily|devices|devices-weekly [mac]}\n' "$0" >&2; exit 2 ;;
         esac
         ;;
     prune) prune ;;
     *)
-        printf 'Usage: %s {sample|status|history [raw|daily]|prune}\n' "$0" >&2
+        printf 'Usage: %s {sample|status|devices|history [raw|daily|devices|devices-weekly [mac]]|prune}\n' "$0" >&2
         exit 2
         ;;
 esac

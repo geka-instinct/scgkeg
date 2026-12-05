@@ -1,0 +1,4 @@
+[    1.000000] net_sched: sch_htb: hierarchical token bucket
+[    2.000000] brcmfmac: brcmf_fw_alloc_request: using brcm/brcmfmac4375-sdio for chip BCM4375/9
+[    3.000000] cfg80211: loaded
+[    4.000000] DEFEX: LSM initialized

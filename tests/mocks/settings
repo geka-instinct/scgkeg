@@ -1,0 +1,36 @@
+#!/bin/sh
+# Test double for Android's settings CLI.
+# Stateful: put values persist, so a get read-back returns what was put —
+# like the real settings provider. A stateless double always answers
+# "null", which makes the offload guard's put-then-read-back check fail
+# on every reconcile and warn (test_qos.sh "no warning" failure).
+# State lives in a directory next to this script ($BIN/settings-state);
+# lib.sh gives every test file a fresh $TMP, so state never leaks
+# between test files. One file per namespace.key.
+script_dir=$(dirname "$0")
+case "$script_dir" in
+  /*) ;;
+  *) script_dir="$PWD/$script_dir" ;;
+esac
+state_dir="$script_dir/settings-state"
+case "${1:-}" in
+  get)
+    key_file="$state_dir/${2:-global}.${3:-}"
+    if [ -f "$key_file" ]; then
+        cat "$key_file"
+    else
+        echo "null"
+    fi
+    ;;
+  put)
+    mkdir -p "$state_dir"
+    printf '%s\n' "${4:-}" > "$state_dir/${2:-global}.${3:-}"
+    ;;
+  delete)
+    rm -f "$state_dir/${2:-global}.${3:-}"
+    ;;
+  *)
+    echo "null"
+    ;;
+esac
+exit 0

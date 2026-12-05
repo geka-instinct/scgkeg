@@ -1,0 +1,15 @@
+ro.product.manufacturer=Xiaomi
+ro.product.model=Redmi Note 12 Pro 4G
+ro.product.device=sweet2
+ro.product.brand=Redmi
+ro.build.version.release=17
+ro.build.version.sdk=37
+ro.build.display.id=V816.0.1.0.TKGMIXM
+ro.build.type=user
+ro.boot.verifiedbootstate=green
+ro.hardware=qcom
+ro.soc.model=sm6150
+ro.board.platform=sm6150
+ro.vendor.build.version.sdk=33
+ro.build.version.incremental=V816.0.1.0.TKGMIXM
+ro.build.flavor=sweet2-user
