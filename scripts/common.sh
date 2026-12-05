@@ -1502,6 +1502,104 @@ scgkeg_egress_duplicates() {
     return 0
 }
 
+# The policy signature a probe result belongs to: interface, police
+# pref, configured global upload rate, number of per-device upload
+# records. Must stay identical to probe_signature in
+# scripts/datapath_probe.sh — the supervisor re-probes when it changes,
+# and the honesty rendering (U2) treats a verdict for another signature
+# as stale. $1 is the hotspot interface (may be empty when none is
+# active).
+scgkeg_probe_signature() {
+    _sg_iface="${1:-}"
+    _sg_pref="$SCGKEG_INGRESS_GLOBAL_PRIO"
+    if [ -f "$SCGKEG_DATA_DIR/offload.pref" ]; then
+        _sg_file_pref=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.pref" PREF 2>/dev/null || true)
+        if scgkeg_valid_uint "$_sg_file_pref" && [ "$_sg_file_pref" -ge 1 ] 2>/dev/null && [ "$_sg_file_pref" -le 65535 ] 2>/dev/null; then
+            _sg_pref="$_sg_file_pref"
+        fi
+    fi
+    _sg_kbps=$(scgkeg_get_config "$SCGKEG_DATA_DIR/global.up.conf" LIMIT_KPS 2>/dev/null || true)
+    scgkeg_valid_uint "$_sg_kbps" || _sg_kbps="none"
+    _sg_devices=0
+    if [ -f "$SCGKEG_DATA_DIR/qos.devices.up" ]; then
+        _sg_devices=$("$SCGKEG_WC" -l < "$SCGKEG_DATA_DIR/qos.devices.up" 2>/dev/null | "$SCGKEG_TR" -d ' ')
+    fi
+    [ -n "$_sg_devices" ] || _sg_devices=0
+    printf '%s|%s|%s|%s\n' "$_sg_iface" "$_sg_pref" "$_sg_kbps" "$_sg_devices"
+}
+
+# U2 (Phase 1: Universal Discovery Engine) — the honest one-line
+# rendering of the configured upload limit, from the probe verdict in
+# data/offload.probe (U1). $1 is the hotspot interface (may be empty;
+# the upload owner record is the fallback). The WebUI reads this exact
+# line (ui.js statusField "Upload limit"), so the verdict travels with
+# the rate: a bypassed limit is never shown as if it worked. Display
+# only — the enforcement path is untouched.
+#   no limit at all         Upload limit: <none>
+#   enforced                Upload limit: 256 kbit/s — enforced (probe: ...)
+#   bypassed / partial      Upload limit: 256 kbit/s — NOT enforced (bypassed): ...
+#   inconclusive / no probe / stale
+#                           Upload limit: 256 kbit/s — unverified (...)
+scgkeg_upload_limit_line() {
+    _ul_iface="${1:-}"
+    if [ -z "$_ul_iface" ]; then
+        _ul_iface=$(scgkeg_get_config "$SCGKEG_DATA_DIR/qos.owner.up" iface 2>/dev/null || true)
+    fi
+    _ul_kbps=$(scgkeg_get_config "$SCGKEG_DATA_DIR/global.up.conf" LIMIT_KPS 2>/dev/null || true)
+    _ul_devices=0
+    if [ -f "$SCGKEG_DATA_DIR/qos.devices.up" ]; then
+        _ul_devices=$("$SCGKEG_WC" -l < "$SCGKEG_DATA_DIR/qos.devices.up" 2>/dev/null |"$SCGKEG_TR" -d ' ')
+    fi
+    [ -n "$_ul_devices" ] || _ul_devices=0
+    if [ -z "$_ul_kbps" ] && [ "$_ul_devices" = "0" ]; then
+        printf 'Upload limit: <none>\n'
+        return 0
+    fi
+    if [ -n "$_ul_kbps" ]; then
+        _ul_configured="$_ul_kbps kbit/s"
+    else
+        _ul_configured="<none> (per-device limits only)"
+    fi
+    if [ ! -f "$SCGKEG_DATA_DIR/offload.probe" ]; then
+        printf 'Upload limit: %s — unverified (no probe result yet — run a speed test, then re-probe)\n' "$_ul_configured"
+        return 0
+    fi
+    _ul_verdict=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" verdict 2>/dev/null || true)
+    _ul_sig=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" signature 2>/dev/null || true)
+    _ul_now_sig=$(scgkeg_probe_signature "$_ul_iface")
+    if [ -n "$_ul_sig" ] && [ -n "$_ul_now_sig" ] && [ "$_ul_sig" != "$_ul_now_sig" ]; then
+        printf 'Upload limit: %s — unverified (stale probe result: the policy changed since the probe ran — re-probe pending)\n' "$_ul_configured"
+        return 0
+    fi
+    _ul_fraction=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" fraction_percent 2>/dev/null || true)
+    _ul_pref=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" pref 2>/dev/null || true)
+    _ul_police=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" police_bytes 2>/dev/null || true)
+    _ul_rx=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" iface_rx_bytes 2>/dev/null || true)
+    _ul_reason=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" reason 2>/dev/null || true)
+    _ul_ipv6=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" ipv6_caveat 2>/dev/null || true)
+    _ul_ipv6_note=""
+    if [ "$_ul_ipv6" = "1" ]; then
+        _ul_ipv6_note="; IPv6 traffic is unshaped, so the fraction is a lower bound for total upload"
+    fi
+    case "$_ul_verdict" in
+        enforced)
+            printf 'Upload limit: %s — enforced (probe: police saw %s%% of the upload, pref %s%s)\n' "$_ul_configured" "${_ul_fraction:-?}" "${_ul_pref:-?}" "$_ul_ipv6_note"
+            ;;
+        bypassed)
+            printf 'Upload limit: %s — NOT enforced (bypassed): police saw %s%% of the upload (police +%s B of interface +%s B, pref %s%s); the police stays installed — it only caps the non-offloaded residue\n' "$_ul_configured" "${_ul_fraction:-?}" "${_ul_police:-?}" "${_ul_rx:-?}" "${_ul_pref:-?}" "$_ul_ipv6_note"
+            ;;
+        partial)
+            printf 'Upload limit: %s — NOT enforced (partial): police saw %s%% of the upload (police +%s B of interface +%s B, pref %s%s); the police stays installed — it only caps the traffic that reaches it\n' "$_ul_configured" "${_ul_fraction:-?}" "${_ul_police:-?}" "${_ul_rx-?}" "${_ul_pref:-?}" "$_ul_ipv6_note"
+            ;;
+        inconclusive)
+            printf 'Upload limit: %s — unverified (%s — run a speed test, then re-probe)\n' "$_ul_configured" "${_ul_reason:-not enough traffic to judge}"
+            ;;
+        *)
+            printf 'Upload limit: %s — unverified (unrecognised probe verdict: %s)\n' "$_ul_configured" "${_ul_verdict:-<empty>}"
+            ;;
+    esac
+    return 0
+}
 # --- fq_codel leaf qdiscs ------------------------------------------------
 # Every HTB class this module installs (the default class 1:10 and each
 # per-device class 1:1xx) gets a fq_codel leaf qdisc, so the queue that

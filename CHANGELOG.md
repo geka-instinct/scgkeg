@@ -212,7 +212,28 @@
     no timezone option, no change to timer expiry semantics. Visible change
     on the reference device: log timestamps now read two hours earlier
     (UTC instead of EET) — that is the fix itself.
-  
+  ### Added
+
+- **Bypassed upload limits are now displayed as bypassed (U2 — Phase 1,
+  Universal Discovery Engine).** Wherever the upload limit is shown —
+  `qos_engine.sh status` (`Upload limit:`), the doctor's `upload-probe`
+  check, and the WebUI (which reads that same status line) — the
+  rendering is driven by the probe verdict in `data/offload.probe`
+  (`scripts/common.sh`: `scgkeg_upload_limit_line`,
+  `scgkeg_probe_signature`): `bypassed` / `partial` render as
+  `configured X — NOT enforced (bypassed|partial)` with the measured
+  numbers (police Sent bytes vs interface RX bytes, the fraction, the
+  pref), and the police is labelled as staying installed only to cap
+  the non-offloaded residue; `enforced` shows the limit as enforced
+  with the fraction; `inconclusive` / no probe yet / a probe result for
+  a different policy (stale signature) render as `unverified — run a
+  speed test, then re-probe`. A probe result left behind after the
+  limit was cleared is labelled historical by the doctor, never
+  presented as current. Display only: the enforcement path is
+  untouched, and the verdicts are covered by fixture-driven tests
+  (`tests/test_honesty.sh`: all four verdicts + no-probe + stale +
+  per-device-only). On-device verification is still pending.
+
 ## v1.4.1 (2026-12-05)
 
 ### Added

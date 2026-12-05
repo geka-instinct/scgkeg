@@ -598,10 +598,40 @@ check_probe() {
     verdict=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" verdict 2>/dev/null)
     fraction=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" fraction_percent 2>/dev/null)
     pref=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" pref 2>/dev/null)
+    kbps=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" configured_kbps 2>/dev/null)
+    police=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" police_bytes 2>/dev/null)
+    tx=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" iface_rx_bytes 2>/dev/null)
+    reason=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" reason 2>/dev/null)
+    # With no upload limit installed the last verdict is history, not
+    # the current state — say so instead of presenting it as current.
+    if [ ! -s "$SCGKEG_DATA_DIR/global.up.conf" ] && [ ! -s "$SCGKEG_DATA_DIR/qos.devices.up" ]; then
+        ok upload-probe "no upload limit installed — last probe verdict was ${verdict:-<none>} (historical)"
+        return
+    fi
+    # A verdict for another policy (rate/iface/pref changed since the
+    # probe ran) is stale: the supervisor re-probes, but until it does
+    # the doctor must not present the old verdict as current. The
+    # interface is the detected hotspot interface (check_interface ran
+    # first), falling back to the upload owner record — the same order
+    # the probe itself resolves it, so a per-device-only policy (which
+    # writes no owner record) still matches.
+    probe_iface="$iface"
+    if [ -z "$probe_iface" ]; then
+        probe_iface=$(scgkeg_get_config "$SCGKEG_DATA_DIR/qos.owner.up" iface 2>/dev/null || true)
+    fi
+    probe_sig=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" signature 2>/dev/null || true)
+    if [ -n "$probe_sig" ] && [ "$probe_sig" != "$(scgkeg_probe_signature "$probe_iface")" ]; then
+        warn upload-probe "stale probe result (the policy changed since the probe ran) — re-probe pending; the last verdict (${verdict:-<none>}) is not for the current policy"
+        return
+    fi
+    case "$kbps" in
+        ''|none) kbps_text="no global limit (per-device only)" ;;
+        *) kbps_text="configured ${kbps} kbit/s" ;;
+    esac
     case "$verdict" in
-        enforced) ok upload-probe "enforced — the police sees ${fraction:-?}% of the upload (pref ${pref:-?})" ;;
-        bypassed|partial) warn upload-probe "$verdict — the police sees only ${fraction:-?}% of the upload (pref ${pref:-?}); the upload limit is NOT enforced" ;;
-        inconclusive) ok upload-probe "inconclusive — not enough traffic to judge; run a client speed test, then re-probe" ;;
+        enforced) ok upload-probe "enforced — ${kbps_text}; the police sees ${fraction:-?}% of the upload (pref ${pref:-?})" ;;
+        bypassed|partial) warn upload-probe "$verdict — ${kbps_text} — NOT enforced: the police saw only ${fraction:-?}% of the upload (police +${police:-?} B of interface +${tx:-?} B, pref ${pref:-?}); the police stays installed and caps only the non-offloaded residue" ;;
+        inconclusive) ok upload-probe "inconclusive — ${reason:-not enough traffic to judge}; run a client speed test, then re-probe" ;;
         *) warn upload-probe "unrecognised probe verdict: ${verdict:-<empty>}" ;;
     esac
 }

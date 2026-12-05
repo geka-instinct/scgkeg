@@ -2869,7 +2869,10 @@ status() (
     else
         printf 'Verified state: unavailable\n'
     fi
-    printf 'Upload limit: %s\n' "$(scgkeg_get_config "$POLICY_UP_FILE" LIMIT_KPS 2>/dev/null || printf '<none>')"
+    # The upload limit is shown with its probe verdict (U2): a bypassed
+    # limit is never presented as if it worked. The WebUI reads this
+    # exact line (ui.js statusField "Upload limit").
+    scgkeg_upload_limit_line "$active"
     if [ -n "$active" ] && scgkeg_iface_exists "$active" && scgkeg_tc_ready; then
         if ingress_present "$active"; then
             printf 'Ingress qdisc: present on %s\n' "$active"

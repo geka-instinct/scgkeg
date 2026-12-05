@@ -1,0 +1,143 @@
+#!/bin/sh
+# Honest upload status (U2, Phase 1: Universal Discovery Engine).
+# status() and the doctor render the configured upload limit together
+# with the probe verdict from data/offload.probe (U1): a bypassed limit
+# is never shown as if it worked. The probe state is fixture-driven
+# here — the probe itself is covered by tests/test_probe.sh.
+set -u
+. "$(dirname "$0")/lib.sh"
+write_fixtures
+D="$STATE/data"; mkdir -p "$D" "$STATE/config" "$STATE/run" "$STATE/log"
+
+# write_probe VERDICT FRACTION POLICE_BYTES RX_BYTES SIGNATURE REASON [IPV6] [KBPS]
+write_probe() {
+    {
+        printf 'verdict=%s\n' "$1"
+        printf 'reason=%s\n' "$6"
+        printf 'iface=wlan1\n'
+        printf 'upstream=wlan0\n'
+        printf 'pref=999\n'
+        printf 'window=30\n'
+        printf 'police_bytes=%s\n' "$3"
+        printf 'iface_rx_bytes=%s\n' "$4"
+        printf 'upstream_bytes=420000\n'
+        printf 'police_dropped=10\n'
+        printf 'police_nodes=1\n'
+        printf 'fraction_percent=%s\n' "$2"
+        printf 'soc=SM6150\n'
+        printf 'configured_kbps=%s\n' "${8:-256}"
+        printf 'ipv6_caveat=%s\n' "${7:-0}"
+        printf 'signature=%s\n' "$5"
+        printf 'ts=1700000000\n'
+    } > "$D/offload.probe"
+}
+
+up_line() { run_script qos_engine.sh status 2>&1 | sed -n 's/^Upload limit: //p'; }
+
+# --- no upload limit at all ----------------------------------------------
+line=$(up_line)
+assert_eq "$line" "<none>" "no limit: status shows <none>"
+
+# --- limit installed, no probe result yet ---------------------------------
+run_script qos_engine.sh apply-global-up 256 wlan1 >/dev/null 2>&1
+assert_eq "$(sed -n 's/^LIMIT_KPS=//p' "$D/global.up.conf")" "256" "upload policy recorded"
+line=$(up_line)
+assert_contains "$line" "256 kbit/s — unverified" "no probe: limit is unverified, not enforced"
+assert_contains "$line" "run a speed test, then re-probe" "no probe: tells the user what to do next"
+assert_not_contains "$line" "enforced" "no probe: never claims enforcement"
+
+# --- enforced --------------------------------------------------------------
+write_probe enforced 90 900000 1000000 "wlan1|999|256|0" ""
+line=$(up_line)
+assert_contains "$line" "256 kbit/s — enforced" "enforced: limit shown as enforced"
+assert_contains "$line" "police saw 90% of the upload" "enforced: fraction shown"
+assert_contains "$line" "pref 999" "enforced: pref shown"
+
+# --- bypassed --------------------------------------------------------------
+write_probe bypassed 10 100000 1000000 "wlan1|999|256|0" ""
+line=$(up_line)
+assert_contains "$line" "256 kbit/s — NOT enforced (bypassed)" "bypassed: limit shown as NOT enforced"
+assert_contains "$line" "police saw 10% of the upload" "bypassed: fraction shown"
+assert_contains "$line" "police +100000 B of interface +1000000 B" "bypassed: measured numbers shown"
+assert_contains "$line" "pref 999" "bypassed: pref shown"
+assert_contains "$line" "police stays installed" "bypassed: police stays installed, labelled a partial measure"
+assert_contains "$line" "only caps the non-offloaded residue" "bypassed: residue role named"
+assert_not_contains "$line" "— enforced" "bypassed: never presented as enforced"
+
+# --- partial ---------------------------------------------------------------
+write_probe partial 60 600000 1000000 "wlan1|999|256|0" ""
+line=$(up_line)
+assert_contains "$line" "256 kbit/s — NOT enforced (partial)" "partial: limit shown as NOT enforced"
+assert_contains "$line" "police saw 60% of the upload" "partial: fraction shown"
+assert_contains "$line" "only caps the traffic that reaches it" "partial: residue role named"
+assert_not_contains "$line" "— enforced" "partial: never presented as enforced"
+
+# --- inconclusive ----------------------------------------------------------
+write_probe inconclusive "" "" "" "wlan1|999|256|0" "idle: only 0 bytes of interface TX in 30s"
+line=$(up_line)
+assert_contains "$line" "256 kbit/s — unverified" "inconclusive: limit is unverified, not enforced"
+assert_contains "$line" "idle: only 0 bytes of interface TX in 30s" "inconclusive: reason shown"
+assert_contains "$line" "run a speed test, then re-probe" "inconclusive: tells the user what to do next"
+assert_not_contains "$line" "enforced" "inconclusive: never claims enforcement"
+
+# --- stale probe result ----------------------------------------------------
+# The verdict says enforced, but it belongs to a 512 kbit/s policy that
+# no longer exists: status must not show it as current.
+write_probe enforced 90 900000 1000000 "wlan1|999|512|0" ""
+line=$(up_line)
+assert_contains "$line" "256 kbit/s — unverified" "stale: verdict for another policy is not shown as current"
+assert_contains "$line" "stale probe result" "stale: staleness named"
+assert_not_contains "$line" "— enforced" "stale: never presents the old verdict as enforced"
+
+# --- IPv6 caveat -----------------------------------------------------------
+write_probe bypassed 10 100000 1000000 "wlan1|999|256|0" "" 1
+line=$(up_line)
+assert_contains "$line" "NOT enforced (bypassed)" "ipv6: verdict still shown"
+assert_contains "$line" "lower bound for total upload" "ipv6: fraction labelled a lower bound"
+
+# --- the shared signature matches the probe's own format -------------------
+# U1's probe writes "wlan1|999|256|0" for this exact state; the honesty
+# rendering must compute the same string or every verdict looks stale.
+sig=$(sh -c '. "$0/scripts/common.sh" >/dev/null 2>&1; scgkeg_probe_signature wlan1' "$PROJECT_ROOT")
+assert_eq "$sig" "wlan1|999|256|0" "signature helper matches the probe format"
+
+# --- doctor (global limit) -------------------------------------------------
+write_probe bypassed 10 100000 1000000 "wlan1|999|256|0" ""
+doc=$(run_script doctor.sh 2>&1 || true)
+assert_contains "$doc" "WARN upload-probe: bypassed — configured 256 kbit/s — NOT enforced" "doctor bypassed: verdict with the configured rate"
+assert_contains "$doc" "police +100000 B of interface +1000000 B" "doctor bypassed: measured numbers shown"
+assert_contains "$doc" "police stays installed" "doctor bypassed: police stays installed"
+
+write_probe enforced 90 900000 1000000 "wlan1|999|256|0" ""
+doc=$(run_script doctor.sh 2>&1 || true)
+assert_contains "$doc" "OK   upload-probe: enforced — configured 256 kbit/s" "doctor enforced: verdict with the configured rate"
+assert_contains "$doc" "police sees 90% of the upload" "doctor enforced: fraction shown"
+
+# --- per-device-only upload limits -----------------------------------------
+run_script qos_engine.sh clear-global-up >/dev/null 2>&1
+run_script qos_engine.sh apply-device-up 192.168.43.5 128 wlan1 >/dev/null 2>&1
+assert_eq "$(wc -l < "$D/qos.devices.up" | tr -d ' ')" "1" "one per-device upload record"
+write_probe bypassed 10 100000 1000000 "wlan1|999|none|1" "" 0 none
+line=$(up_line)
+assert_contains "$line" "<none> (per-device limits only)" "per-device-only: no global limit, honestly labelled"
+assert_contains "$line" "NOT enforced (bypassed)" "per-device-only: the same verdict applies to the upload path"
+
+# --- doctor (per-device only, stale, historical) ---------------------------
+doc=$(run_script doctor.sh 2>&1 || true)
+assert_contains "$doc" "WARN upload-probe: bypassed — no global limit (per-device only) — NOT enforced" "doctor per-device: verdict without inventing a global rate"
+
+write_probe enforced 90 900000 1000000 "wlan1|999|256|0" "" 0 none
+doc=$(run_script doctor.sh 2>&1 || true)
+assert_contains "$doc" "WARN upload-probe: stale probe result" "doctor stale: old verdict not presented as current"
+
+# No limit installed: the last verdict is history, not the current state.
+rm -f "$D/global.up.conf" "$D/qos.devices.up"
+doc=$(run_script doctor.sh 2>&1 || true)
+assert_contains "$doc" "no upload limit installed — last probe verdict was enforced (historical)" "doctor no-limit: verdict labelled historical"
+
+# No probe file at all: the doctor says so, without inventing a verdict.
+rm -f "$D/offload.probe"
+doc=$(run_script doctor.sh 2>&1 || true)
+assert_contains "$doc" "OK   upload-probe: no probe result yet" "doctor no-probe: says so plainly"
+
+finish
