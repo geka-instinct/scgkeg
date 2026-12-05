@@ -73,7 +73,7 @@ have_settings() { [ -x "$SETTINGS_CMD" ]; }
 
 # Collapse a possibly multi-line command output to one log-safe line.
 one_line() {
-    printf '%s' "${1:-}" | tr '\n' ' ' | head -c 200
+    printf '%s' "${1:-}" | "$SCGKEG_TR" '\n' ' ' | "$SCGKEG_HEAD" -c 200
 }
 
 # Run `settings get` once and remember what it said: the value, the exit

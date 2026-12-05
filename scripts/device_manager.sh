@@ -113,7 +113,7 @@ refresh() {
             # address instead of assuming one address per device.
             if [ "${family:-ipv4}" = "ipv6" ]; then
                 if scgkeg_ipv6_global "$ip" 2>/dev/null; then
-                    printf '%s|%s|%s\n' "$(printf '%s' "$mac" | tr 'A-Z' 'a-z')" \
+                    printf '%s|%s|%s\n' "$(printf '%s' "$mac" | "$SCGKEG_TR" 'A-Z' 'a-z')" \
                         "$(scgkeg_normalise_ipv6 "$ip" 2>/dev/null || printf '%s' "$ip")" \
                         "$now" >> "${TMP_FILE}.v6"
                 fi
@@ -161,7 +161,7 @@ refresh() {
     "$SCGKEG_MV" -f "$TMP_FILE" "$DEVICES_FILE" 2>/dev/null || return 1
     "$SCGKEG_CHMOD" 0600 "$DEVICES_FILE" 2>/dev/null || true
     [ "$changed" -eq 0 ] || \
-        scgkeg_log "device database refreshed: records=$("$SCGKEG_WC" -l < "$DEVICES_FILE" 2>/dev/null | tr -d ' ')"
+        scgkeg_log "device database refreshed: records=$("$SCGKEG_WC" -l < "$DEVICES_FILE" 2>/dev/null | "$SCGKEG_TR" -d ' ')"
 }
 
 # The hotspot DHCP server (dnsmasq) records the hostname each client sent

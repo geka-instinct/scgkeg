@@ -41,13 +41,10 @@ STAMP="${SCGKEG_DIAG_STAMP:-$("$SCGKEG_DATE" '+%Y%m%d-%H%M%S' 2>/dev/null)}"
 [ -n "$STAMP" ] || STAMP=unknown
 
 SCGKEG_TC="${SCGKEG_TC:-$(find_cmd tc /system/bin/tc)}"
-SCGKEG_GETPROP="${SCGKEG_GETPROP:-$(find_cmd getprop /system/bin/getprop)}"
-SCGKEG_UNAME="${SCGKEG_UNAME:-$(find_cmd uname /system/bin/uname)}"
-SCGKEG_DMESG="${SCGKEG_DMESG:-$(find_cmd dmesg /system/bin/dmesg)}"
-SCGKEG_LOGCAT="${SCGKEG_LOGCAT:-$(find_cmd logcat /system/bin/logcat)}"
 SCGKEG_KSUD="${SCGKEG_KSUD:-$(find_cmd ksud /data/adb/ksu/bin/ksud)}"
 SCGKEG_MAGISK="${SCGKEG_MAGISK:-$(find_cmd magisk /system/bin/magisk)}"
-SCGKEG_LS="${SCGKEG_LS:-$(find_cmd ls /system/bin/ls)}"
+# getprop, uname, dmesg, logcat and ls are resolved by common.sh (above);
+# only the diag-only tools (tc, ksud, magisk) are resolved here.
 
 # ---------------------------------------------------------------------------
 # output plumbing
@@ -118,7 +115,9 @@ diag_writable() {
 
 "$SCGKEG_MKDIR" -p "$OUT_DIR" 2>/dev/null || true
 if ! diag_writable "$OUT_DIR"; then
-    for candidate in "$SCGKEG_LOG_DIR" "$SCGKEG_DATA_DIR" /data/local/tmp /tmp; do
+    # /sdcard does not exist on all ROMs; /storage/emulated/0 is the same
+    # place by its real path (audit 7.6). Probe it before the state dirs.
+    for candidate in /storage/emulated/0/Download "$SCGKEG_LOG_DIR" "$SCGKEG_DATA_DIR" /data/local/tmp /tmp; do
         [ -n "$candidate" ] || continue
         "$SCGKEG_MKDIR" -p "$candidate" 2>/dev/null || true
         if diag_writable "$candidate"; then
@@ -239,7 +238,7 @@ if diag_has "$SCGKEG_IP"; then
 else
     ifaces=""
 fi
-[ -n "$ifaces" ] || ifaces=$("$SCGKEG_SED" -n 's/^Interface[^:]*:[[:space:]]*//p' "$SCGKEG_DATA_DIR/global.conf" 2>/dev/null | head -n 1)
+[ -n "$ifaces" ] || ifaces=$("$SCGKEG_SED" -n 's/^Interface[^:]*:[[:space:]]*//p' "$SCGKEG_DATA_DIR/global.conf" 2>/dev/null | "$SCGKEG_SED" -n '1p')
 
 for iface in $ifaces; do
     scgkeg_valid_iface "$iface" || continue
@@ -334,7 +333,7 @@ fi
 # ---------------------------------------------------------------------------
 {
     printf '\n===== End =====\n'
-    printf 'Bundle lines: %s\n' "$("$SCGKEG_WC" -l < "$DIAG_TMP" 2>/dev/null | tr -d ' ')"
+    printf 'Bundle lines: %s\n' "$("$SCGKEG_WC" -l < "$DIAG_TMP" 2>/dev/null | "$SCGKEG_TR" -d ' ')"
 } >> "$DIAG_TMP"
 
 if ! "$SCGKEG_MV" -f "$DIAG_TMP" "$OUT_FILE" 2>/dev/null; then
