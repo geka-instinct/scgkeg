@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Added
+
+- **Runtime environment detection (`scripts/discovery.sh`).** A
+  detection-only library that measures the device once — Android SDK and
+  release, vendor SDK / VNDK, Tethering APEX version, SoC identity (≥2
+  sources combined, with which sources agreed), Wi-Fi driver and chipset,
+  ROM label, kernel release and GKI status (KMI marker + DLKM layout),
+  root manager and version, `tc`/`ip` version, state root, BusyBox path,
+  page size, and the hotspot interface MTU — and records the facts in
+  `data/environment`. It detects facts only: it never gates a backend,
+  never changes QoS behaviour, and never decides a verdict (that is C-C5 /
+  U1 / U4). `doctor.sh` prints the recorded environment instead of bare
+  `uname`/`getprop`; the diagnostic bundle includes `data/environment`
+  through its existing data-directory dump. No Repeated Apply ×10: no QoS
+  path is touched.
 ### Changed
 
 - **Tool resolution is now complete (S-30).** `tr`, `head`, `ls`, `cp`,

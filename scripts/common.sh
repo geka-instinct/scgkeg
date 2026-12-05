@@ -1660,5 +1660,12 @@ scgkeg_lock_release() {
     return 0
 }
 
+# Runtime environment detection (C-C1, scripts/discovery.sh): functions
+# only — sourcing it never runs detection. Every worker that sources
+# common.sh gets the recorded-environment helpers and the resolved
+# SCGKEG_GETPROP / SCGKEG_UNAME / ... command variables.
+# shellcheck disable=SC1090
+[ -f "$SCGKEG_ROOT/scripts/discovery.sh" ] && . "$SCGKEG_ROOT/scripts/discovery.sh"
+
 
 return 0 2>/dev/null || exit 0
