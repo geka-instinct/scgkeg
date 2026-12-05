@@ -1,0 +1,2 @@
+Interface wlan0
+	type managed

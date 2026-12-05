@@ -44,8 +44,38 @@ if [ -f "$COMMON" ]; then
     . "$COMMON" 2>/dev/null || true
 fi
 
+# Resolve `date` the way common.sh does (PATH, then the system locations,
+# then KernelSU BusyBox): this script runs before common.sh is available,
+# and a missing `date` used to silently empty every log timestamp (audit
+# 13.7). When no date binary exists at all the timestamp is the literal
+# string "no-date", so the gap is visible instead of silent.
+BOOT_DATE=$(command -v date 2>/dev/null || true)
+if [ -z "$BOOT_DATE" ]; then
+    for _date_path in /system/bin/date /system/xbin/date /vendor/bin/date; do
+        if [ -x "$_date_path" ]; then BOOT_DATE="$_date_path"; break; fi
+    done
+fi
+if [ -z "$BOOT_DATE" ] && [ -x "$KSU_BUSYBOX" ]; then
+    # shellcheck disable=SC2086 # word-splitting the applet list is intended
+    for _bb_applet in $("$KSU_BUSYBOX" --list 2>/dev/null || true); do
+        [ "$_bb_applet" = "date" ] && BOOT_DATE="$KSU_BUSYBOX date"
+    done
+fi
+unset _date_path _bb_applet
+
+# Timestamp for log lines (UTC, C-C12): the resolved `date`, or "no-date"
+# when none exists.
+boot_stamp() {
+    if [ -n "$BOOT_DATE" ]; then
+        # shellcheck disable=SC2086 # BOOT_DATE may be "busybox date"
+        $BOOT_DATE -u '+%Y-%m-%d %H:%M:%S' 2>/dev/null || printf 'no-date\n'
+    else
+        printf 'no-date\n'
+    fi
+}
+
 log() {
-    printf '[%s] %s\n' "$(date -u '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" "$*" >> "$LOG_FILE" 2>/dev/null || true
+    printf '[%s] %s\n' "$(boot_stamp)" "$*" >> "$LOG_FILE" 2>/dev/null || true
 }
 
 run_sh() {
@@ -73,7 +103,7 @@ if ! mkdir "$LOCK_DIR" 2>/dev/null; then
 fi
 
 boot_wait=0
-while [ "$(getprop sys.boot_completed 2>/dev/null)" != "1" ] && [ "$boot_wait" -lt 90 ]; do
+while [ "$("${SCGKEG_GETPROP:-getprop}" sys.boot_completed 2>/dev/null)" != "1" ] && [ "$boot_wait" -lt 90 ]; do
     sleep 2
     boot_wait=$((boot_wait + 2))
 done
@@ -97,7 +127,9 @@ QOS="$SCRIPTDIR/qos_engine.sh"
 DEVICES="$SCRIPTDIR/device_manager.sh"
 ANALYTICS="$SCRIPTDIR/analytics.sh"
 TIMERS="$SCRIPTDIR/timers.sh"
+QUOTAS="$SCRIPTDIR/quotas.sh"
 OFFLOAD="$SCRIPTDIR/offload.sh"
+PROBE="$SCRIPTDIR/datapath_probe.sh"
 
 log "service supervisor started; module=$ROOTDIR boot_wait=${boot_wait}s interval=${INTERVAL}s"
 
@@ -135,6 +167,19 @@ while [ ! -e "$STOP_FILE" ]; do
             fi
             if [ -f "$ANALYTICS" ]; then
                 run_sh "$ANALYTICS" sample >> "$LOG_FILE" 2>&1 || true
+            fi
+            if [ -f "$PROBE" ]; then
+                # The upload capability probe (U1): runs once after a
+                # limit is applied and client traffic has flowed, in the
+                # background so the supervisor loop never waits for its
+                # 30 s window. It only records a verdict; it never
+                # blocks or changes an apply.
+                run_sh "$PROBE" auto >> "$LOG_FILE" 2>&1 &
+                fi
+            # Quotas run last: they evaluate the fresh counters the sample
+            # just folded, after timers and the QoS reconcile have settled.
+            if [ -f "$QUOTAS" ]; then
+                run_sh "$QUOTAS" tick >> "$LOG_FILE" 2>&1 || true
             fi
         fi
     else

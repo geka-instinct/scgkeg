@@ -102,10 +102,11 @@ decimals are allowed (`1.5M` = 1536 kbit/s).
 
 | Script | Commands |
 |---|---|
-| `hotspot.sh` | `detect`, `list`, `reconcile`, `status` |
-| `qos_engine.sh` | `capabilities`, `apply-global RATE [IFACE]`, `clear-global`, `apply-global-up RATE [IFACE]`, `clear-global-up`, `apply-device IP RATE [IFACE]`, `remove-device IP`, `apply-device-up IP RATE [IFACE]`, `remove-device-up IP`, `reconcile`, `cleanup`, `status` |
+| `hotspot.sh` | `detect`, `gateway`, `list`, `reconcile`, `status` |
+| `qos_engine.sh` | `capabilities`, `apply-global RATE [IFACE]`, `clear-global`, `apply-global-up RATE [IFACE]`, `clear-global-up`, `apply-device IP RATE [IFACE]`, `remove-device IP`, `apply-device-up IP RATE [IFACE]`, `remove-device-up IP`, `reconcile`, `cleanup`, `emergency-cleanup`, `status`, `device-counters [IFACE]` |
+| `connectivity.sh` | `test [GATEWAY] [CLIENT-IP]`, `probe` |
 | `device_manager.sh` | `refresh`, `list`, `apply IP RATE [IFACE]`, `remove IP`, `clear`, `status` |
-| `analytics.sh` | `sample`, `status`, `history raw\|daily`, `prune` |
+| `analytics.sh` | `sample`, `status`, `devices`, `history raw\|daily\|devices`, `prune` |
 | `database.sh` | `init`, `get FILE KEY`, `set FILE KEY VALUE`, `delete FILE KEY`, `list FILE`, `backup`, `repair`, `migrate` |
 | `doctor.sh` | no arguments: full diagnostic, exit 1 if a check failed |
 | `diag_export.sh` | `[OUTDIR]`: write one diagnostic bundle (default `/sdcard/Download`) |
@@ -115,7 +116,9 @@ decimals are allowed (`1.5M` = 1536 kbit/s).
 ```
 root qdisc 1: htb default 10
   class 1:10        global limit (traffic without its own class)
+    fq_codel 10:    leaf AQM under the default class
   class 1:1xx       per-device limit, matched by u32 on destination IPv4
+    fq_codel <xx>:  leaf AQM under each device class
 ```
 
 Every operation follows the same shape: validate, check ownership, change,
@@ -147,6 +150,33 @@ re-applies the saved policy only if the live state drifted, and samples
 analytics. Nothing is re-applied while the kernel already matches, so the qdisc
 is not churned and flash is not rewritten every cycle. The loop only writes a
 log line when something actually changed.
+
+**Connection protection & automatic rollback.** Before an apply changes
+anything, the engine snapshots the policy in force (`data/qos.snapshot`),
+then runs a connectivity test (upstream gateway + one reachable client,
+`scripts/connectivity.sh`), applies the policy, verifies the kernel rules by
+read-back, and runs the connectivity test again. If the kernel verification
+fails, or the connectivity test fails when the identical baseline passed,
+the previous policy is restored — policy files and kernel state together,
+under the same lock — and the reason is logged to `data/qos.rollback.log`
+and `data/qos.error`. A failed baseline or an inconclusive test never rolls
+back: the test cannot tell a broken apply from a broken upstream, so the new
+policy stays and the warning is logged. The test proves local reachability
+only, never "the client has internet", and never judges whether a limit
+holds — that is `proof.sh`. `settings.conf: rollback_auto=0` disables
+automatic rollback (warnings only). If restoring the previous policy itself
+fails, the fallback is fail open to no-limit, loudly, and the policy files
+keep describing the previous policy so the next tick retries the restore.
+`qos_engine.sh emergency-cleanup` (manual only) removes the module's own
+rules and the policy files that describe them, and never touches a foreign
+qdisc or filter.
+**Leaf queueing.** Every HTB class carries a `fq_codel` leaf qdisc, so the
+queue under a limit is managed by an AQM instead of growing unbounded (the
+v1.3.3-mv1 diagnostic showed ~182 KB backlog / ~1.6 s queueing at 880 kbit/s
+with no leaf). The leaf is capability-gated: on a kernel without fq_codel the
+class still shapes without one, the apply never fails, and `doctor.sh`
+reports it (`fq-codel`). A missing leaf is restored by the reconcile cycle
+without rebuilding the tree.
 
 ## WebUI
 
@@ -249,6 +279,29 @@ su -c 'sh /data/adb/modules/scgkeg/scripts/qos_engine.sh status'
 su -c 'sh /data/adb/modules/scgkeg/scripts/qos_engine.sh clear-global-up'
 ```
 
+## IPv6 (dual-stack)
+
+Limits are dual-stack. A device limit installs an IPv6 filter next to its
+IPv4 filter, one per global IPv6 address of the device (the neighbour
+table is the source of truth, so a rotating privacy address is followed:
+the new address gets a filter, the old one loses it). Download shares one
+HTB class with IPv4, so IPv4+IPv6 download together cannot exceed the
+device rate. Upload is policed per protocol — the IPv4 and IPv6 police
+nodes each enforce the policy rate, so a device using both protocols can
+upload up to twice the rate in total.
+
+Whether the phone's `tc` accepts IPv6 filters at all is probed live
+before any install: a throwaway filter matching only `2001:db8::1` is
+installed, verified and removed. If the probe fails, IPv4 limits work
+unchanged and IPv6 is reported as `ipv6-unsupported`, never as shaped.
+`status` and the doctor report per-device coverage (`full` / `PARTIAL` /
+`unsupported`); setting `strict_dual_stack=1` in `settings.conf` makes
+the doctor fail a partially limited device instead of warning. Only
+global unicast addresses (`2000::/3`) are shaped — link-local, ULA and
+multicast are excluded. On-device verification of the IPv6 path is still
+pending (device testing is paused); IPv6 upload enforcement waits for
+the IPA-offload verdict, like IPv4 upload.
+
 ## Updates
 
 `module.prop` carries `updateJson`, which points at `update.json` in this repo,
@@ -258,14 +311,32 @@ and the download URL cannot drift apart.
 
 ## Limitations
 
-- Per-device limits need iproute2 `tc` and match IPv4 destinations only.
-- Upload limits are policing (drop), not shaping, and match IPv4 sources only.
-- Analytics are interface totals. Per-device byte counts would need
-  `tc -s class show` parsing or nftables accounting; not implemented.
+- Per-device limits need iproute2 `tc` and are dual-stack: an IPv6 filter
+  per global IPv6 address sits next to the IPv4 filter at the same class
+  (download) or prio (upload).
+- Upload limits are policing (drop), not shaping. Upload is capped per
+  protocol: the IPv4 and IPv6 police nodes each enforce the policy rate,
+  so a device using both protocols can upload up to twice the rate in
+  total. Download has no such asymmetry — both protocols share one HTB
+  class.
+- Whether the phone's `tc` accepts IPv6 filters is probed live at apply
+  time; if it does not, IPv4 limits still work and IPv6 is reported as
+  unsupported, never as shaped. On-device verification of the IPv6 path
+  is still pending (device testing is paused).
+- Analytics are interface totals, plus per-device byte counts keyed by MAC
+  (`analytics.devices`, daily rows): download from the HTB class counters,
+  upload from the ingress police counters. A device that moves to a new
+  address keeps its history; the catch-all upload slot and netd's BPF slots
+  are never attributed to a device. With only BusyBox `tc` there are no
+  per-device counters.
 - Global and per-device limits share one HTB root; changing the global limit
   re-applies device classes.
-- No quota enforcement (bytes per day) yet, although the device table has the
-  column for it.
+- Daily/weekly/monthly quotas per device (MAC-keyed): download is enforced
+  (throttle or soft-block at 1 kbit/s) with warnings at 80%/90%/100% and
+  automatic reset at the cycle boundary; upload usage is shown only as a
+  labelled lower bound ("policed traffic only") and takes no action until
+  the upload offload bypass is fixed. Quotas are IPv4-only. Commands:
+  `quotas.sh set|get|list|usage|status|grant|clear|tick`.
 - Replacing Android's own tethering qdisc can interfere with the system's
   tethering accounting. The default is to refuse; use with care.
 
@@ -279,7 +350,8 @@ for t in tests/test_*.sh; do TEST_SH=/bin/sh sh "$t"; done
 Tests run anywhere POSIX `sh` exists: they mock `ip`, `tc` and `id`, and cover
 rate parsing, interface selection, neighbour parsing, hierarchy building,
 ownership refusal, idempotent reconcile, per-device allocation, analytics
-aggregation and persistence.
+aggregation and persistence, and per-device byte accounting (counter
+parsers, delta folding, reset handling, MAC-keyed history).
 
 CI (`.github/workflows/build.yml`) runs the syntax check, ShellCheck, the tests
 and the build on every push, and attaches the zip to a GitHub release on a `v*`

@@ -51,6 +51,36 @@ fi
 find "$STAGE" -type f -name '*.sh' -exec chmod 0755 {} +
 find "$STAGE" -type f ! -name '*.sh' -exec chmod 0644 {} +
 
+# A bundled tc ships executable: the generic rule above leaves non-.sh
+# files at 0644, which would make the fallback binary unusable (the
+# resolver only accepts an executable bin/tc).
+if [ -f "$STAGE/bin/tc" ]; then
+    chmod 0755 "$STAGE/bin/tc"
+fi
+
+# A bundled tc is only shippable with a checksum record (bin/tc.sha256),
+# and the record must match the binary. The same rule is covered by
+# tests/test_bundled_tc.sh; this gate stops a bad binary at packaging
+# time. Without a sha256sum tool the binary cannot be verified here, so
+# the build warns and continues — CI always has the tool, and its test
+# step verifies the record.
+if [ -f "$STAGE/bin/tc" ]; then
+    if [ ! -f "$STAGE/bin/tc.sha256" ]; then
+        printf 'bin/tc is present but bin/tc.sha256 is missing: refusing to ship an unverified binary\n' >&2
+        exit 1
+    fi
+    if command -v sha256sum >/dev/null 2>&1; then
+        recorded=$(cut -d' ' -f1 "$STAGE/bin/tc.sha256" 2>/dev/null || true)
+        actual=$(sha256sum "$STAGE/bin/tc" | cut -d' ' -f1)
+        if [ "$actual" != "$recorded" ]; then
+            printf 'bin/tc does not match bin/tc.sha256: refusing to ship\n' >&2
+            exit 1
+        fi
+    else
+        printf 'warning: sha256sum is not available, bin/tc is not verified at build time\n' >&2
+    fi
+fi
+
 rm -f "$OUT"
 ( cd "$STAGE" && zip -r -X -q "../../$OUT" . -x '.*' )
 

@@ -1,0 +1,16 @@
+#!/bin/sh
+# Test double for magisk (`magisk -V` prints the version code).
+#
+# Fixture-driven: $IP_FIXTURE/magisk holds the `-V` output; a
+# $IP_FIXTURE/magisk.absent marker makes the command fail. The default —
+# no fixture file — is absent: the legacy fictional device runs KernelSU
+# only (audit 17.8). The Samsung fixture models the Magisk-present case.
+fixture="${IP_FIXTURE:-}"
+if [ -n "$fixture" ] && [ -f "$fixture/magisk.absent" ]; then
+    exit 1
+fi
+if [ -n "$fixture" ] && [ -f "$fixture/magisk" ]; then
+    cat "$fixture/magisk"
+    exit 0
+fi
+exit 1

@@ -1,0 +1,6 @@
+9: wlan2: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc mq state UP mode DORMANT group default qlen 1000
+    link/ether 12:34:56:78:9a:bc brd ff:ff:ff:ff:ff:ff
+    RX: bytes  packets  errors  dropped missed  mcast
+    1234567  8901  0  0  0  0
+    TX: bytes  packets  errors  dropped carrier collsns
+    7654321  1234  0  0  0  0

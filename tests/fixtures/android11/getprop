@@ -1,0 +1,14 @@
+ro.product.manufacturer=Google
+ro.product.model=Pixel 4a
+ro.product.device=sunfish
+ro.product.brand=google
+ro.build.version.release=11
+ro.build.version.sdk=30
+ro.build.display.id=RQ3A.211001.001
+ro.build.type=user
+ro.boot.verifiedbootstate=green
+ro.hardware=sm7150
+ro.board.platform=sm7150
+ro.vendor.build.version.sdk=30
+ro.build.version.incremental=RQ3A.211001.001
+ro.build.flavor=sunfish-user
