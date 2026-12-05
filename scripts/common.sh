@@ -945,6 +945,7 @@ scgkeg_fq_codel_leaf_count() {
         "$SCGKEG_AWK" '
             $1 == "qdisc" && $2 == "fq_codel" && $4 == "parent" && $5 ~ /^1:/ { n++ }
             END { print n + 0 }'
+}
 # --- Per-device counter parsers (V2-A) -------------------------------------
 # The two helpers below read a `tc -s` listing on stdin and print one row per
 # kernel object the module owns. They are pure parsers: the caller runs tc
