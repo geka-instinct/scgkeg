@@ -49,7 +49,13 @@ assert_contains "$st" "IPA offload in the kernel log: yes" "reference fixture: o
 # An existing engine flow, unchanged, against the reference fixture: the
 # global upload limit installs exactly one node on wlan2 and clears cleanly.
 run_script qos_engine.sh apply-global-up 512 wlan2 >/dev/null 2>&1
-assert_eq "$(grep -c 'pref 999' "$TC_STATE/ingressfilters.wlan2" 2>/dev/null)" "1" "reference fixture: one global upload node on wlan2"
+# One node per protocol at the shared prio 999 (PR #13 IPv6 catch-all):
+# an unscoped `grep -c 'pref 999'` counts the IPv4 node and its IPv6
+# sibling and reads 2. Count per protocol, like test_qos.sh does.
+up4_count=0; [ -f "$TC_STATE/ingressfilters.wlan2" ] && up4_count=$(grep -c "protocol ip pref 999" "$TC_STATE/ingressfilters.wlan2" || true)
+assert_eq "$up4_count" "1" "reference fixture: one global IPv4 upload node on wlan2"
+up6_count=0; [ -f "$TC_STATE/ingressfilters.wlan2" ] && up6_count=$(grep -c "protocol ipv6 pref 999" "$TC_STATE/ingressfilters.wlan2" || true)
+assert_eq "$up6_count" "1" "reference fixture: one global IPv6 upload node on wlan2 (one node per protocol at the shared prio)"
 run_script qos_engine.sh clear-global-up >/dev/null 2>&1
 after=$(grep -c 'pref 999' "$TC_STATE/ingressfilters.wlan2" 2>/dev/null || true)
 [ -n "$after" ] || after=0
