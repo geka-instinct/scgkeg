@@ -1586,7 +1586,7 @@ scgkeg_upload_limit_line() {
             printf 'Upload limit: %s — enforced (probe: police saw %s%% of the upload, pref %s%s)\n' "$_ul_configured" "${_ul_fraction:-?}" "${_ul_pref:-?}" "$_ul_ipv6_note"
             ;;
         bypassed)
-            printf 'Upload limit: %s — NOT enforced (bypassed): police saw %s%% of the upload (police +%s B of interface +%s B, pref %s%s); the police stays installed — it only caps the non-offloaded residue\n' "$_ul_configured" "${_ul_fraction:-?}" "${_ul_police:-?}" "${_urx-?}" "${_ul_pref:-?}" "$_ul_ipv6_note"
+            printf 'Upload limit: %s — NOT enforced (bypassed): police saw %s%% of the upload (police +%s B of interface +%s B, pref %s%s); the police stays installed — it only caps the non-offloaded residue\n' "$_ul_configured" "${_ul_fraction:-?}" "${_ul_police:-?}" "${_ul_rx:-?}" "${_ul_pref:-?}" "$_ul_ipv6_note"
             ;;
         partial)
             printf 'Upload limit: %s — NOT enforced (partial): police saw %s%% of the upload (police +%s B of interface +%s B, pref %s%s); the police stays installed — it only caps the traffic that reaches it\n' "$_ul_configured" "${_ul_fraction:-?}" "${_ul_police:-?}" "${_ul_rx-?}" "${_ul_pref:-?}" "$_ul_ipv6_note"
