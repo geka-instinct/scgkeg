@@ -45,6 +45,14 @@ export SCGKEG_KSUD="$BIN/ksud"
 export SCGKEG_DIAG_DIR="$TMP/download"
 export SCGKEG_DIAG_STAMP="20260101-000000"
 
+# The doctor's file-mode checks (V2-I) expect an installed module: git
+# stores every file at 644 and build.sh sets 0755 at package time, so a
+# source checkout genuinely has the wrong modes. Skip the mode checks when
+# the doctor runs against the checkout; tests/test_file_modes.sh stages a
+# fake installed module root and runs the checks there with
+# SCGKEG_DOCTOR_CHECK_MODES=1.
+export SCGKEG_DOCTOR_CHECK_MODES=0
+
 FAILED=0
 PASSED=0
 

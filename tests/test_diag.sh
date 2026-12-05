@@ -9,8 +9,13 @@ mkdir -p "$STATE/data" "$STATE/log" "$STATE/config" "$STATE/run"
 printf 'dev-1|192.168.43.5|aa:bb:cc:dd:ee:01|active|wlan1|512|none|2026-01-01 00:00:00\n' \
     > "$STATE/data/devices.conf"
 printf 'LIMIT_KPS=512\nINTERFACE=wlan1\n' > "$STATE/data/global.conf"
+# Quota state (V2-B) rides in the bundle through the data-file dump.
+printf 'aa:bb:cc:dd:ee:01|daily|1000000|0|throttle|128|1\n' > "$STATE/data/quotas.conf"
+printf 'aa:bb:cc:dd:ee:01|0|0|none|none|0|0|0|0|0|0|0|1|0|2026-01-01\n' > "$STATE/data/quotas.state"
+printf '2026-01-01|aa:bb:cc:dd:ee:01|123456|789|0\n' > "$STATE/data/analytics.devices"
 printf 'allow_replace_foreign=0\n' > "$STATE/config/settings.conf"
 printf 'service started\nreconcile ok\n' > "$STATE/log/test.log"
+printf '2026-01-01 00:00:00|global|root-missing|iface=wlan1 rate=512kps|restored\n' > "$STATE/data/qos.events"
 
 # A token file must never end up in the bundle.
 printf 'SENTINEL_SECRET_TOKEN_VALUE\n' > "$STATE/data/webui.token"
@@ -21,6 +26,11 @@ while [ "$i" -le 900 ]; do
     printf 'line-%04d\n' "$i" >> "$STATE/log/test.log"
     i=$((i + 1))
 done
+
+# The bundle must carry the police counters (`tc -s filter ... ingress`):
+# without them a diag cannot tell a bypassed filter from a broken rate.
+run_script qos_engine.sh apply-global-up 256 wlan1 >/dev/null 2>&1
+printf '999|123456|789|12\n' > "$TC_STATE/ingressstats.wlan1"
 
 out=$(run_script diag_export.sh 2>&1)
 rc=$?
@@ -41,9 +51,13 @@ assert_contains "$body" "KernelSU v1.0.0-test" "bundle records the root manager 
 assert_contains "$body" "===== Traffic control =====" "bundle has a traffic-control section"
 assert_contains "$body" "tc qdisc dev wlan1" "bundle dumps the qdisc of the hotspot interface"
 assert_contains "$body" "tc filter dev wlan1 (ingress)" "bundle dumps ingress filters"
+assert_contains "$body" "tc -s filter dev wlan1 (ingress counters)" "bundle dumps ingress filter counters"
+assert_contains "$body" "Sent 123456 bytes 789 pkt (dropped 12" "police counters are in the bundle"
 assert_contains "$body" "===== Saved settings =====" "bundle has a saved-settings section"
 assert_contains "$body" "allow_replace_foreign=0" "saved settings are read from the config directory"
 assert_contains "$body" "===== Engine =====" "bundle has an engine section"
+assert_contains "$body" "limit lost events" "bundle has a limit-lost events section"
+assert_contains "$body" "global|root-missing|iface=wlan1 rate=512kps|restored" "bundle includes the recorded limit-lost event"
 assert_contains "$body" "===== Hotspot clients =====" "bundle has a clients section"
 assert_contains "$body" "aa:bb:cc:dd:ee:01" "bundle includes client MAC addresses"
 assert_contains "$body" "192.168.43.5" "bundle includes client IP addresses"
@@ -58,7 +72,46 @@ assert_not_contains "$body" "SENTINEL_SECRET_TOKEN_VALUE" "the token file is nev
 assert_contains "$body" "(skipped: name looks like a secret)" "the skipped secret is named in the bundle"
 
 assert_contains "$body" "line-0900" "recent log lines are included"
+assert_contains "$body" "aa:bb:cc:dd:ee:01|daily|1000000|0|throttle|128|1" "bundle includes quotas.conf"
+assert_contains "$body" "quotas.state" "bundle names quotas.state"
+assert_contains "$body" "2026-01-01|aa:bb:cc:dd:ee:01|123456|789|0" "bundle includes analytics.devices"
 assert_not_contains "$body" "line-0001" "old log lines are truncated away"
+assert_contains "$body" "Log files are included as the last 400 lines only (SCGKEG_DIAG_LINES)" "the bundle header documents the log cap"
+
+# The supervisor log (service.log) is a separate file from the module log
+# (scgkeg.log): the first bundle ran without it, so its section must say so
+# instead of failing or silently dropping the section.
+assert_contains "$body" "--- supervisor log ($STATE/log/service.log) ---" "the bundle has a supervisor-log section"
+assert_contains "$body" "(missing)" "a missing supervisor log is reported, not fatal"
+
+# With service.log present its recent lines are in the bundle, bounded the
+# same way as the other logs (last DIAG_LINES_MAX lines only). The sentinel
+# lines go last so they survive the tail cap.
+i=1
+while [ "$i" -le 900 ]; do
+    printf 'svc-%04d\n' "$i" >> "$STATE/log/service.log"
+    i=$((i + 1))
+done
+printf 'supervisor started\nSVC-SENTINEL-TICK\n' >> "$STATE/log/service.log"
+out=$(run_script diag_export.sh 2>&1)
+rc=$?
+assert_eq "$rc" "0" "diag_export exits 0 with service.log present"
+body=$(cat "$bundle" 2>/dev/null)
+assert_contains "$body" "SVC-SENTINEL-TICK" "the supervisor log is included in the bundle"
+assert_contains "$body" "supervisor started" "supervisor log lines are included"
+assert_contains "$body" "svc-0900" "recent supervisor log lines are included"
+assert_not_contains "$body" "svc-0001" "old supervisor log lines are truncated away"
+
+# When the export runs under the supervisor, SCGKEG_LOG_FILE already is
+# service.log: it must appear once, not twice under two labels.
+SCGKEG_LOG_FILE="$STATE/log/service.log" run_script diag_export.sh > /dev/null 2>&1
+# Reset for the later export runs (the child scripts read it from the
+# environment); the value is the one lib.sh set.
+# shellcheck disable=SC2034
+SCGKEG_LOG_FILE="$STATE/log/test.log"
+svc_count=$(grep -c 'SVC-SENTINEL-TICK' "$bundle" 2>/dev/null)
+assert_eq "$svc_count" "1" "service.log is not dumped twice when it is already the module log"
+assert_not_contains "$(cat "$bundle" 2>/dev/null)" "--- supervisor log ($STATE/log/service.log) ---" "the duplicate supervisor section is skipped"
 
 # An explicit output directory wins.
 custom="$TMP/custom"

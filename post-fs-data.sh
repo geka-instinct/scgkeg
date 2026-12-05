@@ -15,7 +15,7 @@ esac
 ROOTDIR=$MODDIR
 [ -n "$ROOTDIR" ] || ROOTDIR=.
 
-STATE_DIR="/data/adb/ksu/scgkeg"
+STATE_DIR="${SCGKEG_STATE_DIR:-/data/adb/ksu/scgkeg}"
 CONFIG_DIR="$STATE_DIR/config"
 DATA_DIR="$STATE_DIR/data"
 RUN_DIR="$STATE_DIR/run"
@@ -59,11 +59,45 @@ done
 rm -f "$RUN_DIR/stop" 2>/dev/null || true
 rm -rf "$RUN_DIR/service.lock" 2>/dev/null || true
 
+# Boot permission repair (v2.0.0 V2-I). The installer or a file transfer can
+# strip the exec bit — diag_export.sh was found at 644 on device 2026-12-04
+# and nothing caught it until doctor grew mode checks. Once per boot, ensure
+# the modes of the files this module owns: 0755 for everything it must
+# execute, 0600 for the state files (the directories are already forced to
+# 0700 above). This is a bounded boot action, not a background service: it
+# touches only files under $ROOTDIR and the state dir, and chmod is
+# idempotent, so a second run changes nothing.
+repair_modes() {
+    repaired_exec=0
+    repaired_state=0
+    for f in "$ROOTDIR/post-fs-data.sh" "$ROOTDIR/service.sh" "$ROOTDIR/uninstall.sh" \
+        "$ROOTDIR/action.sh" "$ROOTDIR/build.sh" "$ROOTDIR/bin/tc"; do
+        [ -f "$f" ] || continue
+        chmod 0755 "$f" 2>/dev/null || continue
+        repaired_exec=$((repaired_exec + 1))
+    done
+    for f in "$ROOTDIR"/scripts/*.sh "$ROOTDIR"/tests/mocks/*; do
+        [ -f "$f" ] || continue
+        chmod 0755 "$f" 2>/dev/null || continue
+        repaired_exec=$((repaired_exec + 1))
+    done
+    for f in "$CONFIG_DIR/schema.version" "$CONFIG_DIR/settings.conf" \
+        "$DATA_DIR/global.conf" "$DATA_DIR/devices.conf" "$DATA_DIR/qos.devices" \
+        "$DATA_DIR/device.bind" "$DATA_DIR/timers.conf" "$DATA_DIR/global.up.conf" \
+        "$DATA_DIR/qos.devices.up" "$RUN_DIR/module_root" "$LOG_FILE"; do
+        [ -f "$f" ] || continue
+        chmod 0600 "$f" 2>/dev/null || continue
+        repaired_state=$((repaired_state + 1))
+    done
+    log "permission repair: ensured 0755 on $repaired_exec executable(s), 0600 on $repaired_state state file(s)"
+}
+repair_modes
+
 printf '%s\n' "$ROOTDIR" > "$RUN_DIR/module_root" 2>/dev/null || true
 chmod 0600 "$RUN_DIR/module_root" 2>/dev/null || true
 
 missing=""
-for script in common.sh hotspot.sh qos_engine.sh device_manager.sh analytics.sh database.sh doctor.sh; do
+for script in common.sh hotspot.sh qos_engine.sh device_manager.sh analytics.sh database.sh doctor.sh webui_job.sh; do
     [ -f "$ROOTDIR/scripts/$script" ] || missing="$missing $script"
 done
 [ -z "$missing" ] || log "WARNING: missing module scripts:$missing"

@@ -1,0 +1,209 @@
+#!/bin/sh
+# V2-F: full IPv6 per-device shaping (dual-stack).
+# Every case runs against the tc mock (which models `protocol ipv6` /
+# `match ip6 dst|src`); on-device verification is pending — device testing
+# is paused by the user — so nothing here proves the real kernel accepts
+# `match ip6`. That is what the live capability probe gates on the device.
+set -u
+. "$(dirname "$0")/lib.sh"
+write_fixtures
+
+# The capability probe is pinned on for most cases: they assert what the
+# engine does when the kernel accepts `match ip6` filters. The probe
+# itself — live and forced-failure — is tested separately below.
+export SCGKEG_TC_IPV6_OVERRIDE=1
+
+# --------------------------------------------------------------------------
+# Unit tests: validation and normalisation (common.sh)
+# --------------------------------------------------------------------------
+norm() {
+    SCGKEG_STATE_DIR="$STATE" "$TEST_SH" -c '. "$PROJECT_ROOT/scripts/common.sh" >/dev/null 2>&1; scgkeg_normalise_ipv6 "$1"' _ "$1"
+}
+valid() {
+    SCGKEG_STATE_DIR="$STATE" "$TEST_SH" -c '. "$PROJECT_ROOT/scripts/common.sh" >/dev/null 2>&1; if scgkeg_valid_ipv6 "$1"; then echo yes; else echo no; fi' _ "$1"
+}
+global() {
+    SCGKEG_STATE_DIR="$STATE" "$TEST_SH" -c '. "$PROJECT_ROOT/scripts/common.sh" >/dev/null 2>&1; if scgkeg_ipv6_global "$1"; then echo yes; else echo no; fi' _ "$1"
+}
+
+assert_eq "$(norm '2001:db8::5')" '2001:0db8:0000:0000:0000:0000:0000:0005' "compressed address expands to the canonical form"
+assert_eq "$(norm '2001:0DB8:0:0:0:0:0:5')" '2001:0db8:0000:0000:0000:0000:0000:0005' "two textual forms of one address normalise to the same record"
+assert_eq "$(norm '2001:db8:0:1::9')" '2001:0db8:0000:0001:0000:0000:0000:0009' "middle :: expansion pads the right groups"
+assert_eq "$(valid '2001:db8::5')" 'yes' "a global unicast address is valid"
+assert_eq "$(valid '::1')" 'yes' "loopback is syntactically valid"
+assert_eq "$(valid '2001:db8::5%wlan2')" 'no' "a zone id is rejected"
+assert_eq "$(valid '2001:db8:::5')" 'no' "a triple colon is rejected"
+assert_eq "$(valid '2001:db8::5/64')" 'no' "a prefix suffix is rejected"
+assert_eq "$(valid '')" 'no' "an empty address is rejected"
+assert_eq "$(valid '2001:db8::zzzz')" 'no' "non-hex groups are rejected"
+assert_eq "$(global '2001:db8::5')" 'yes' "2001:db8::/32 counts as global unicast"
+assert_eq "$(global '::1')" 'no' "loopback is not global"
+assert_eq "$(global 'fe80::1')" 'no' "link-local is not global"
+assert_eq "$(global 'fd00::1')" 'no' "ULA is not global"
+assert_eq "$(global 'ff02::1')" 'no' "multicast is not global"
+
+# --------------------------------------------------------------------------
+# Fixture: two global IPv6 addresses for one device (stable + temporary),
+# one ULA address that must never be shaped, and the link-local row the
+# stock fixture already carries.
+# --------------------------------------------------------------------------
+printf '2001:db8::5 dev wlan1 lladdr aa:bb:cc:dd:ee:01 REACHABLE\n' >> "$FIXTURE/neigh.wlan1"
+printf '2001:db8:0:1::9 dev wlan1 lladdr aa:bb:cc:dd:ee:01 REACHABLE\n' >> "$FIXTURE/neigh.wlan1"
+printf 'fd00::6 dev wlan1 lladdr aa:bb:cc:dd:ee:02 REACHABLE\n' >> "$FIXTURE/neigh.wlan1"
+run_script hotspot.sh reconcile >/dev/null 2>&1
+
+unshaped=$(run_script qos_engine.sh status 2>/dev/null | grep 'IPv6:' || true)
+assert_contains "$unshaped" '2001:db8::5' "the snapshot's global IPv6 addresses are reported before any limit is applied"
+assert_contains "$unshaped" '2001:db8:0:1::9' "the temporary privacy address is reported too, not just the stable one"
+assert_not_contains "$unshaped" 'fd00::6' "a ULA address is never reported as unshaped traffic"
+assert_not_contains "$unshaped" 'fe80::' "a link-local address is never reported as unshaped traffic"
+
+# --------------------------------------------------------------------------
+# Live capability probe (no override): installs, verifies and removes a
+# throwaway filter, and names its cause when the kernel rejects it.
+# --------------------------------------------------------------------------
+run_script qos_engine.sh apply-global 512 wlan1 >/dev/null 2>&1
+unset SCGKEG_TC_IPV6_OVERRIDE
+caps=$(run_script qos_engine.sh capabilities)
+assert_contains "$caps" 'tc_ipv6=1' "the live probe reports IPv6 support when the kernel accepts match ip6"
+assert_not_contains "$(cat "$TC_STATE/filters.wlan1" 2>/dev/null)" '501' "the egress probe leaves no filter behind"
+assert_not_contains "$(cat "$TC_STATE/ingressfilters.wlan1" 2>/dev/null)" '501' "the ingress probe leaves no filter behind"
+: > "$TC_STATE/fail-ipv6"
+caps=$(run_script qos_engine.sh capabilities)
+assert_contains "$caps" 'tc_ipv6=0' "a rejecting tc is reported as unsupported, not as a broken apply"
+assert_contains "$caps" 'tc_ipv6_error=' "the probe failure names its cause"
+rm -f "$TC_STATE/fail-ipv6"
+export SCGKEG_TC_IPV6_OVERRIDE=1
+
+# --------------------------------------------------------------------------
+# (a) IPv6 download filter install + read-back
+# --------------------------------------------------------------------------
+out=$(run_script qos_engine.sh apply-device 192.168.43.5 256 wlan1)
+assert_contains "$out" 'full' "applying a device limit when both protocols are shaped reports full coverage"
+assert_contains "$(cat "$TC_STATE/filters.wlan1")" 'protocol ipv6 pref 100 u32 match ip6 dst 2001:0db8:0000:0000:0000:0000:0000:0005/128 flowid 1:100' "the stable address gets an IPv6 filter at the same pref and class as IPv4"
+assert_contains "$(cat "$TC_STATE/filters.wlan1")" 'match ip6 dst 2001:0db8:0000:0001:0000:0000:0000:0009/128 flowid 1:100' "the temporary address gets its own IPv6 filter at the same pref and class"
+assert_contains "$(cat "$TC_STATE/filters.wlan1")" 'match c0a82b05/ffffffff flowid 1:100' "the IPv4 filter is still installed at the same pref"
+assert_contains "$(cat "$STATE/data/qos.devices.v6")" '2001:0db8:0000:0000:0000:0000:0000:0005|256|1:100|wlan1|aa:bb:cc:dd:ee:01' "the stable address is recorded in qos.devices.v6"
+assert_contains "$(cat "$STATE/data/qos.devices.v6")" '2001:0db8:0000:0001:0000:0000:0000:0009|256|1:100|wlan1|aa:bb:cc:dd:ee:01' "the temporary address is recorded in qos.devices.v6"
+
+# (b) IPv4+IPv6 together: one class carries the rate once, status says full.
+assert_eq "$(grep -c 'class htb 1:100' "$TC_STATE/classes.wlan1")" '1' "one HTB class carries the shared download cap, not one per protocol"
+st=$(run_script qos_engine.sh status)
+assert_contains "$st" 'IPv6 coverage 192.168.43.5 (aa:bb:cc:dd:ee:01): full' "status reports the device fully limited when both protocols are shaped"
+doc=$(run_script doctor.sh 2>&1 || true)
+assert_contains "$doc" 'ipv6-shaped' "the doctor reports every known address shaped"
+assert_not_contains "$doc" 'ipv6-unshaped' "the doctor does not warn about shaped addresses"
+
+# (c) IPv4 unaffected: a device with no global IPv6 address gets no IPv6
+# tc calls at all, and a failed probe leaves IPv4 working.
+before=$(grep -c 'protocol ipv6' "$TC_STATE/calls")
+out=$(run_script qos_engine.sh apply-device 192.168.43.6 128 wlan1)
+after=$(grep -c 'protocol ipv6' "$TC_STATE/calls")
+assert_eq "$after" "$before" "an IPv4-only device causes no IPv6 tc calls at all"
+assert_not_contains "$(cat "$TC_STATE/filters.wlan1")" 'protocol ipv6 pref 101' "no IPv6 sibling is installed for the IPv4-only device"
+assert_contains "$(cat "$TC_STATE/filters.wlan1")" 'match c0a82b06/ffffffff flowid 1:101' "the IPv4-only device still gets its IPv4 filter"
+export SCGKEG_TC_IPV6_OVERRIDE=0
+out=$(run_script qos_engine.sh apply-device 192.168.43.5 256 wlan1)
+assert_contains "$out" 'unsupported' "a failed probe is reported, not hidden"
+assert_contains "$(cat "$TC_STATE/filters.wlan1")" 'match c0a82b05/ffffffff flowid 1:100' "IPv4 proceeds untouched when the probe fails"
+st=$(run_script qos_engine.sh status)
+assert_contains "$st" 'ipv6-unsupported' "status names the unsupported state distinctly"
+doc=$(run_script doctor.sh 2>&1 || true)
+assert_contains "$doc" 'ipv6-unsupported' "the doctor reports ipv6-unsupported when the probe fails"
+assert_not_contains "$doc" 'ipv6-unshaped' "an unsupported kernel is not reported as unshaped"
+export SCGKEG_TC_IPV6_OVERRIDE=1
+
+# (d) Repeated Apply Regression Test (mandatory): ten applies, then a rate
+# change — exactly one node per protocol per address, latest rate wins.
+i=0
+while [ "$i" -lt 10 ]; do
+    run_script qos_engine.sh apply-device 192.168.43.5 256 wlan1 >/dev/null 2>&1
+    i=$((i + 1))
+done
+run_script qos_engine.sh apply-device 192.168.43.5 128 wlan1 >/dev/null 2>&1
+run_script qos_engine.sh apply-device 192.168.43.5 128 wlan1 >/dev/null 2>&1
+assert_eq "$(grep -c 'protocol ip pref 100' "$TC_STATE/filters.wlan1")" '1' "ten applies leave exactly one IPv4 download node at the pref"
+assert_eq "$(grep -c 'protocol ipv6 pref 100' "$TC_STATE/filters.wlan1")" '2' "ten applies leave exactly one IPv6 download node per address at the shared pref"
+assert_eq "$(grep -c 'match ip6 dst 2001:0db8:0000:0000:0000:0000:0000:0005/128' "$TC_STATE/filters.wlan1")" '1' "the stable address keeps one download node"
+assert_eq "$(grep -c 'match ip6 dst 2001:0db8:0000:0001:0000:0000:0000:0009/128' "$TC_STATE/filters.wlan1")" '1' "the temporary address keeps one download node"
+assert_contains "$(cat "$TC_STATE/classes.wlan1")" 'class htb 1:100 parent 1:1 rate 128Kbit' "the latest rate wins after repeated applies"
+
+# (e) Upload police, both protocols, and the global catch-alls.
+out=$(run_script qos_engine.sh apply-device-up 192.168.43.5 256 wlan1)
+assert_contains "$out" 'full' "applying a device upload limit when both protocols are policed reports full coverage"
+assert_eq "$(grep -c 'protocol ip pref 10 ' "$TC_STATE/ingressfilters.wlan1")" '1' "one IPv4 upload police node at the device prio"
+assert_eq "$(grep -c 'protocol ipv6 pref 10 ' "$TC_STATE/ingressfilters.wlan1")" '2' "one IPv6 upload police node per address at the same prio"
+assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" 'match ip6 src 2001:0db8:0000:0000:0000:0000:0000:0005/128 police rate 256Kbit' "the stable address gets an IPv6 upload police node at the policy rate"
+assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" 'match ip6 src 2001:0db8:0000:0001:0000:0000:0000:0009/128 police rate 256Kbit' "the temporary address gets an IPv6 upload police node at the policy rate"
+out=$(run_script qos_engine.sh apply-global-up 512 wlan1)
+assert_contains "$out" 'full' "applying the global upload limit when both catch-alls install reports full coverage"
+assert_eq "$(grep -c 'protocol ip pref 999 ' "$TC_STATE/ingressfilters.wlan1")" '1' "one IPv4 global upload catch-all at prio 999"
+assert_eq "$(grep -c 'protocol ipv6 pref 999 ' "$TC_STATE/ingressfilters.wlan1")" '1' "one IPv6 global upload catch-all at the same prio 999"
+assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" 'protocol ipv6 pref 999 u32 match u32 0x0 0x0 police rate 512Kbit' "the IPv6 catch-all matches all IPv6 sources at the global rate"
+
+# (i) Accounting summation (fixture-level, PR #5 contract): the per-protocol
+# counters at one prio each read 1 and sum to the total nodes at that prio,
+# keyed by the same MAC — one MAC row, not one row per protocol.
+counts=$(SCGKEG_STATE_DIR="$STATE" "$TEST_SH" -c '. "$PROJECT_ROOT/scripts/common.sh" >/dev/null 2>&1; printf "%s %s" "$(scgkeg_ingress_police_count wlan1 10 ip)" "$(scgkeg_ingress_police_count wlan1 10 ipv6)"' _)
+assert_eq "$counts" '1 2' "per-protocol upload counters at one prio are each readable (1 IPv4 node, 2 IPv6 nodes)"
+total=$(grep -c 'pref 10 ' "$TC_STATE/ingressfilters.wlan1")
+assert_eq "$total" '3' "the per-protocol counters sum to the total nodes at the prio"
+
+# --------------------------------------------------------------------------
+# (f) Address-set following: rotate the temporary address, reconcile.
+# --------------------------------------------------------------------------
+sed -i '/2001:db8:0:1::9/d' "$FIXTURE/neigh.wlan1"
+printf '2001:db8::77 dev wlan1 lladdr aa:bb:cc:dd:ee:01 REACHABLE\n' >> "$FIXTURE/neigh.wlan1"
+run_script hotspot.sh reconcile >/dev/null 2>&1
+run_script qos_engine.sh reconcile >/dev/null 2>&1
+assert_contains "$(cat "$TC_STATE/filters.wlan1")" 'match ip6 dst 2001:0db8:0000:0000:0000:0000:0000:0077/128 flowid 1:100' "reconcile installs a filter for the new address"
+assert_not_contains "$(cat "$TC_STATE/filters.wlan1")" '2001:0db8:0000:0001:0000:0000:0000:0009' "reconcile removes the filter for the rotated-away address"
+assert_contains "$(cat "$TC_STATE/filters.wlan1")" 'match c0a82b05/ffffffff flowid 1:100' "reconcile leaves the IPv4 filter untouched"
+assert_contains "$(cat "$STATE/data/qos.devices.v6")" '2001:0db8:0000:0000:0000:0000:0000:0077|128|1:100|wlan1|aa:bb:cc:dd:ee:01' "the new address is recorded at the current rate"
+assert_not_contains "$(cat "$STATE/data/qos.devices.v6")" '2001:0db8:0000:0001:0000:0000:0000:0009' "the rotated-away address is no longer recorded"
+assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" 'match ip6 src 2001:0db8:0000:0000:0000:0000:0000:0077/128 police rate 256Kbit' "reconcile follows the address set on upload too"
+assert_not_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" '2001:0db8:0000:0001:0000:0000:0000:0009' "the stale upload node for the rotated-away address is gone"
+
+# (k) device_manager: the address set is recorded per MAC, and a v6-only
+# lookup finds the same policy as the v4 lookup.
+run_script device_manager.sh refresh >/dev/null 2>&1
+assert_contains "$(cat "$STATE/data/devices.v6")" 'aa:bb:cc:dd:ee:01|2001:0db8:0000:0000:0000:0000:0000:0005' "devices.v6 records the stable address for the MAC"
+assert_contains "$(cat "$STATE/data/devices.v6")" 'aa:bb:cc:dd:ee:01|2001:0db8:0000:0000:0000:0000:0000:0077' "devices.v6 records the new address for the MAC"
+assert_not_contains "$(cat "$STATE/data/devices.v6")" 'fd00::6' "devices.v6 never records a ULA address"
+pol=$(SCGKEG_STATE_DIR="$STATE" "$TEST_SH" -c '. "$PROJECT_ROOT/scripts/device_manager.sh" >/dev/null 2>&1; policy_for "2001:db8::5"' _ refresh)
+assert_eq "$pol" '128kps' "a v6-only policy lookup finds the same policy as the v4 lookup"
+
+# --------------------------------------------------------------------------
+# (g) Strict Dual-Stack Enforcement: a forced IPv6 install failure makes
+# the device partially limited, never a bare "Applied" success.
+# --------------------------------------------------------------------------
+printf 'strict_dual_stack=1\n' > "$STATE/config/settings.conf"
+: > "$TC_STATE/fail-ipv6"
+out=$(run_script qos_engine.sh apply-device 192.168.43.5 256 wlan1)
+assert_contains "$out" 'PARTIAL' "a failed IPv6 install is reported as partial, not as a bare success"
+assert_not_contains "$out" 'fully limited' "no fully-limited claim is printed for a partially limited device"
+st=$(run_script qos_engine.sh status)
+assert_contains "$st" 'PARTIAL' "status reports the device partially limited under Strict"
+assert_contains "$st" 'Strict: not fully limited' "status names Strict mode in the partial report"
+rm -f "$TC_STATE/fail-ipv6"
+
+# (h) Doctor + capability, three distinct states: with Strict on, the
+# partial device fails the doctor; with Strict off the same state warns.
+doc=$(run_script doctor.sh 2>&1); rc=$?
+assert_contains "$doc" 'FAIL ipv6-unshaped' "Strict mode promotes unshaped IPv6 to a failure"
+assert_eq "$rc" '1' "the doctor exits non-zero under Strict with a partially limited device"
+printf 'strict_dual_stack=0\n' > "$STATE/config/settings.conf"
+doc=$(run_script doctor.sh 2>&1); rc=$?
+assert_contains "$doc" 'ipv6-unshaped' "with Strict off the same state is a warning"
+assert_eq "$rc" '0' "a warning alone does not fail the doctor"
+run_script qos_engine.sh apply-device 192.168.43.5 128 wlan1 >/dev/null 2>&1
+doc=$(run_script doctor.sh 2>&1 || true)
+assert_contains "$doc" 'ipv6-shaped' "once every address is covered again the doctor reports shaped"
+assert_not_contains "$doc" 'ipv6-unshaped' "and stops warning"
+
+# Proof output names the IPv6 state instead of letting a holding download
+# verdict imply both protocols are shaped.
+proof_out=$(run_script proof.sh 5 2>/dev/null)
+assert_contains "$proof_out" 'protocol ipv6' "proof lists the installed IPv6 download filters"
+
+finish

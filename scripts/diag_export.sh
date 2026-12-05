@@ -149,6 +149,7 @@ DIAG_TMP="$OUT_FILE.part"
     printf 'interface names, kernel and tc state, and module logs. Nothing is\n'
     printf 'redacted beyond obvious secrets (the WebUI token file is skipped).\n'
     printf 'Review it before sending it to anyone you do not trust.\n'
+    printf 'Log files are included as the last %s lines only (SCGKEG_DIAG_LINES).\n' "$DIAG_LINES_MAX"
 } >> "$DIAG_TMP"
 
 # ---------------------------------------------------------------------------
@@ -246,6 +247,13 @@ for iface in $ifaces; do
     diag_run "tc class dev $iface" "$SCGKEG_TC" class show dev "$iface"
     diag_run "tc filter dev $iface (egress)" "$SCGKEG_TC" filter show dev "$iface"
     diag_run "tc filter dev $iface (ingress)" "$SCGKEG_TC" filter show dev "$iface" ingress
+    diag_run "tc filter dev $iface protocol ipv6 (egress)" "$SCGKEG_TC" filter show dev "$iface" protocol ipv6
+    diag_run "tc filter dev $iface protocol ipv6 (ingress)" "$SCGKEG_TC" filter show dev "$iface" ingress protocol ipv6
+    # The counters, not just the listing: without `tc -s filter ... ingress`
+    # a diag cannot tell a bypassed police filter from a broken rate — the
+    # 2026-12-04 upload test (256 kbit/s installed, fast.com read 5.8 Mbps)
+    # was unanswerable from the bundle for exactly this reason.
+    diag_run "tc -s filter dev $iface (ingress counters)" "$SCGKEG_TC" -s filter show dev "$iface" ingress
     diag_run "tc -s qdisc dev $iface" "$SCGKEG_TC" -s qdisc show dev "$iface"
     diag_run "tc -s class dev $iface (bytes per class)" "$SCGKEG_TC" -s class show dev "$iface"
     diag_run "tc -s filter dev $iface (hits)" "$SCGKEG_TC" -s filter show dev "$iface"
@@ -263,6 +271,9 @@ diag_run "status" "$SCGKEG_SH" "$SCGKEG_ROOT/scripts/qos_engine.sh" status
 diag_gw=$(scgkeg_run "$SCGKEG_ROOT/scripts/hotspot.sh" gateway 2>/dev/null || true)
 diag_client=$("$SCGKEG_AWK" -F'|' '$3 == "REACHABLE" && ($5 == "" || $5 == "ipv4") { print $1; exit }' "$SCGKEG_DATA_DIR/clients.snapshot" 2>/dev/null || true)
 diag_run "connectivity test" "$SCGKEG_SH" "$SCGKEG_ROOT/scripts/connectivity.sh" test "$diag_gw" "$diag_client"
+# V2-K: the "limit lost" events are also in the data-file dump above, but a
+# named section is what a reader greps for when a limit vanished.
+diag_file "limit lost events" "$SCGKEG_DATA_DIR/qos.events"
 
 diag_section "Hardware offload and traffic proof"
 diag_run "offload status" "$SCGKEG_SH" "$SCGKEG_ROOT/scripts/offload.sh" status
@@ -292,7 +303,13 @@ diag_file "analytics log" "$SCGKEG_DATA_DIR/analytics.log"
 # 10. logs: module log, logcat, dmesg
 # ---------------------------------------------------------------------------
 diag_section "Module log"
-diag_file "service log" "$SCGKEG_LOG_FILE"
+# SCGKEG_LOG_FILE is the module log (scgkeg.log) in a standalone export; the
+# supervisor log (service.log) is a separate file. Under the supervisor
+# SCGKEG_LOG_FILE already is service.log, so include it only once.
+diag_file "module log" "$SCGKEG_LOG_FILE"
+if [ "$SCGKEG_LOG_DIR/service.log" != "$SCGKEG_LOG_FILE" ]; then
+    diag_file "supervisor log" "$SCGKEG_LOG_DIR/service.log"
+fi
 
 diag_section "logcat (tc / hotspot related)"
 if diag_has "$SCGKEG_LOGCAT"; then

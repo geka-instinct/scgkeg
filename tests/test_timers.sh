@@ -10,6 +10,23 @@ snap() { printf '%s\n' "$@" > "$D/clients.snapshot"; }
 snap '192.168.43.5|aa:bb:cc:dd:ee:01|REACHABLE|wlan1|ipv4' '192.168.43.6|aa:bb:cc:dd:ee:02|REACHABLE|wlan1|ipv4'
 classes() { cat "$TC_STATE/classes.wlan1" 2>/dev/null; }
 
+# --- the timer waker is stubbed for the whole file -------------------------
+# A real waker would sleep for the timer's duration and then tick against
+# this test's state, so every timed set below arms the mock instead: it
+# records the exact command (and the lock flag it was spawned with) and
+# spawns nothing. The end-to-end test further down re-enables the real
+# nohup for one short timer.
+WAKER_LOG="$TMP/waker.log"
+export WAKER_LOG
+cat > "$BIN/nohup" <<'EOF'
+#!/bin/sh
+# Mock nohup: record the command it would have detached, spawn nothing.
+printf '%s\n' "$*" >> "${WAKER_LOG:-/dev/null}"
+printf 'SCGKEG_LOCK_HELD=%s\n' "${SCGKEG_LOCK_HELD:-}" >> "${WAKER_LOG:-/dev/null}"
+EOF
+chmod 0755 "$BIN/nohup"
+export SCGKEG_NOHUP="$BIN/nohup"
+
 # --- durations --------------------------------------------------------------
 . "$PROJECT_ROOT/scripts/common.sh"
 assert_eq "$(scgkeg_duration_seconds 90s)" "90" "90s"
@@ -244,6 +261,132 @@ unset SCGKEG_LOCK_HELD
 rm -rf "$STATE/run/state.lock"
 run_script timers.sh cancel global >/dev/null 2>&1
 [ -f "$D/timers.conf" ] && fail "cancel left the timer" || pass "cancel after the lock tests removes the timer"
+
+# --- the timer rate is stored as a sixth field (V2-B interlock) ---------
+# timers.conf rows are scope|key|expires|action|previous|rate: the rate is
+# what a quota restore consults when a timer is still running.
+run_script qos_engine.sh apply-device 192.168.43.5 512 >/dev/null 2>&1
+run_script timers.sh device 192.168.43.5 256 10m >/dev/null 2>&1
+assert_contains "$(cat "$D/timers.conf")" "device|192.168.43.5|" "device timer stored"
+assert_contains "$(cat "$D/timers.conf")" "|restore|512|256" "timer rate stored as the sixth field"
+assert_contains "$(run_script timers.sh list)" "device|192.168.43.5|" "a six-field timer is listed"
+past=$(( $(date +%s) - 5 ))
+sed -i "s/^device|192.168.43.5|[0-9]*|/device|192.168.43.5|$past|/" "$D/timers.conf"
+run_script timers.sh tick
+assert_contains "$(classes)" "512Kbit" "a six-field timer still expires and restores"
+[ -f "$D/timers.conf" ] && fail "expired six-field timer left behind" || pass "expired six-field timer removed"
+# --- the one-shot waker restores on time -----------------------------------
+# The supervisor only ticks once per INTERVAL (30 s), so a restore could
+# fire up to ~30 s after expiry. store() arms a detached waker that sleeps
+# until the expiry and then ticks once; the supervisor tick stays the
+# backstop. Everything below runs against the mock nohup above (no real
+# waker spawns) except the end-to-end test, which uses the real nohup.
+: > "$WAKER_LOG"
+
+# setting a timed limit arms a waker for its expiry
+run_script qos_engine.sh apply-global 256 wlan1 >/dev/null 2>&1
+set_at=$(date +%s)
+run_script timers.sh global 512 10m >/dev/null 2>&1
+wake_line=$(grep '_wake' "$WAKER_LOG" 2>/dev/null | tail -n 1)
+assert_contains "$wake_line" "_wake" "setting a timed limit arms a waker"
+wake_epoch=$(printf '%s' "$wake_line" | sed -n 's/.*_wake \([0-9][0-9]*\).*/\1/p')
+[ -n "$wake_epoch" ] && [ "$wake_epoch" -ge $((set_at + 590)) ] && [ "$wake_epoch" -le $((set_at + 610)) ] \
+    && pass "waker is armed for the timer expiry (10m)" \
+    || fail "waker armed for the wrong epoch: '$wake_epoch' (expected $((set_at + 600)))"
+assert_contains "$(cat "$D/timers.conf")" "|restore|256" "the timer itself is stored normally"
+
+# the waker does not inherit the state lock from the process that set the timer
+( export SCGKEG_LOCK_HELD=1; run_script timers.sh global 128 10m >/dev/null 2>&1 )
+assert_not_contains "$(cat "$WAKER_LOG" 2>/dev/null)" "SCGKEG_LOCK_HELD=1" "the waker is spawned with the lock flag cleared"
+
+# _wake after expiry restores the previous limit, exactly like a tick
+past=$(( $(date +%s) - 5 ))
+sed -i "s/^global|global|[0-9]*|/global|global|$past|/" "$D/timers.conf"
+run_script timers.sh _wake "$past" >/dev/null 2>&1
+assert_contains "$(classes)" "256Kbit" "a waker tick after expiry restores the previous limit"
+assert_not_contains "$(classes)" "128Kbit" "timed limit is gone after the waker tick"
+[ -f "$D/timers.conf" ] && fail "waker left the record behind" || pass "waker removed the record"
+assert_contains "$(cat "$STATE/log/scgkeg.log" 2>/dev/null)" "timer expired: global limit restored to 256kbit/s" "the waker restore is logged to the data log"
+run_script timers.sh _wake "$past" >/dev/null 2>&1
+assert_contains "$(classes)" "256Kbit" "a second waker tick is a no-op"
+
+# _wake before expiry waits (mocked sleep) and then does nothing
+run_script timers.sh global 512 10m >/dev/null 2>&1
+SLEEP_LOG="$TMP/sleep.log"
+export SLEEP_LOG
+cat > "$BIN/sleep-instant" <<'EOF'
+#!/bin/sh
+# Mock sleep: record the requested delay, return at once.
+printf '%s\n' "$*" >> "${SLEEP_LOG:-/dev/null}"
+EOF
+chmod 0755 "$BIN/sleep-instant"
+: > "$SLEEP_LOG"
+future=$(( $(date +%s) + 600 ))
+( export SCGKEG_SLEEP="$BIN/sleep-instant"; run_script timers.sh _wake "$future" >/dev/null 2>&1 )
+delay=$(tail -n 1 "$SLEEP_LOG" 2>/dev/null)
+[ -n "$delay" ] && [ "$delay" -ge 580 ] && [ "$delay" -le 600 ] \
+    && pass "the waker sleeps until the expiry (delay ${delay}s)" \
+    || fail "the waker slept for the wrong delay: '$delay' (expected ~600)"
+assert_contains "$(classes)" "512Kbit" "a waker tick before expiry changes nothing"
+[ -f "$D/timers.conf" ] && pass "the timer is still stored" || fail "a waker tick before expiry dropped the timer"
+
+# _wake after an early cancel does nothing: the timer is gone, the limit stays
+run_script timers.sh cancel global >/dev/null 2>&1
+run_script timers.sh _wake "$past" >/dev/null 2>&1
+assert_contains "$(classes)" "512Kbit" "a waker tick after cancel keeps the current limit"
+
+# a sleeping waker must not hold the state lock: it would block every other
+# operation for the timer's whole duration
+cat > "$BIN/sleep-block" <<'EOF'
+#!/bin/sh
+# Mock sleep: record the delay, then block until the test releases it.
+printf '%s\n' "$*" >> "${SLEEP_LOG:-/dev/null}"
+i=0
+while [ ! -f "${SLEEP_FLAG:-/nonexistent}" ] && [ "$i" -lt 150 ]; do
+    /bin/sleep 0.2
+    i=$((i + 1))
+done
+EOF
+chmod 0755 "$BIN/sleep-block"
+SLEEP_FLAG="$TMP/sleep-release"
+export SLEEP_FLAG
+run_script timers.sh global 512 10m >/dev/null 2>&1
+: > "$SLEEP_LOG"
+rm -f "$SLEEP_FLAG"
+future=$(( $(date +%s) + 600 ))
+( export SCGKEG_SLEEP="$BIN/sleep-block"; run_script timers.sh _wake "$future" ) &
+waker_pid=$!
+i=0
+while [ ! -s "$SLEEP_LOG" ] && [ "$i" -lt 50 ]; do /bin/sleep 0.2; i=$((i + 1)); done
+[ -s "$SLEEP_LOG" ] && pass "the waker sleeps first" || fail "the waker never reached its sleep"
+[ -d "$STATE/run/state.lock" ] && fail "the waker holds the state lock while sleeping" || pass "the waker holds no lock while sleeping"
+start=$(date +%s)
+run_script timers.sh global 256 10m >/dev/null 2>&1
+elapsed=$(( $(date +%s) - start ))
+[ "$elapsed" -lt 5 ] && pass "a concurrent apply is not blocked by a sleeping waker (${elapsed}s)" || fail "a sleeping waker blocked the apply for ${elapsed}s"
+touch "$SLEEP_FLAG"
+wait "$waker_pid" && pass "the waker exits after one tick" || fail "the waker exited with an error"
+assert_contains "$(classes)" "256Kbit" "the waker tick after release changes nothing due"
+
+# end to end: a real detached waker restores the limit on time, with no
+# supervisor tick involved at all
+run_script timers.sh cancel global >/dev/null 2>&1
+run_script qos_engine.sh apply-global 256 wlan1 >/dev/null 2>&1
+(
+    SCGKEG_NOHUP=$(command -v nohup)
+    export SCGKEG_NOHUP
+    run_script timers.sh global 512 3s >/dev/null 2>&1
+)
+assert_contains "$(classes)" "512Kbit" "short timed limit installed"
+i=0
+restored=0
+while [ "$i" -lt 10 ]; do
+    case "$(classes)" in *256Kbit*) restored=1; break ;; esac
+    sleep 1
+    i=$((i + 1))
+done
+[ "$restored" = "1" ] && pass "a real waker restores the limit within ~2 s of expiry (no tick)" || fail "the real waker did not restore the limit in time"
+[ -f "$D/timers.conf" ] && fail "waker left the record behind" || pass "waker removed the record"
 
 # --- efficiency (v1.3.3-mv1) ----------------------------------------------
 # scgkeg_epoch_ymd must use $SCGKEG_AWK, not a bare awk: with a broken awk
