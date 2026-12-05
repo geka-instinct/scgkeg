@@ -96,7 +96,7 @@ async function resolveModuleDir() {
 
 // The allowlist is checked here and again by webui_job.sh on the device;
 // the server-side check is the authoritative one.
-const ALLOWED_SCRIPTS = new Set(["hotspot.sh", "qos_engine.sh", "device_manager.sh", "timers.sh", "proof.sh", "offload.sh", "analytics.sh", "database.sh", "doctor.sh", "diag_export.sh", "webui_job.sh"]);
+const ALLOWED_SCRIPTS = new Set(["hotspot.sh", "qos_engine.sh", "device_manager.sh", "timers.sh", "proof.sh", "offload.sh", "analytics.sh", "database.sh", "doctor.sh", "diag_export.sh", "webui_job.sh", "quotas.sh"]);
 
 async function run(scriptName, args = []) {
   const dir = await resolveModuleDir();
@@ -139,6 +139,24 @@ export function assertIPv4(ip) {
 export function assertInterface(iface) {
   const value = String(iface ?? "").trim();
   if (value && !/^[A-Za-z0-9_.:-]+$/.test(value)) throw new Error("Invalid interface name.");
+  return value;
+}
+
+export function assertMAC(mac) {
+  const value = String(mac ?? "").trim().toLowerCase();
+  if (!/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/.test(value)) throw new Error("A MAC address like aa:bb:cc:dd:ee:01 is required.");
+  return value;
+}
+
+export function assertBytes(bytes) {
+  const value = String(bytes ?? "").trim();
+  if (!/^[0-9]+$/.test(value)) throw new Error("Bytes must be a whole number (0 = unlimited).");
+  return value;
+}
+
+export function assertPeriod(period) {
+  const value = String(period ?? "").trim();
+  if (!["daily", "weekly", "monthly"].includes(value)) throw new Error("Period must be daily, weekly or monthly.");
   return value;
 }
 
@@ -258,6 +276,33 @@ export const api = {
   async analyticsHistory(format = "daily") {
     if (!["daily", "raw"].includes(format)) throw new Error("Unsupported history format.");
     return run("analytics.sh", ["history", format]);
+  },
+  async quotas() {
+    return parseRecords(await run("quotas.sh", ["list"]));
+  },
+  async quota(mac) {
+    return parseRecords(await run("quotas.sh", ["get", assertMAC(mac)]));
+  },
+  async quotaUsage(mac) {
+    return parseRecords(await run("quotas.sh", ["usage", assertMAC(mac)]));
+  },
+  async setQuota(mac, period, downBytes, upBytes, action, throttleKbps = "", cycleStartDay = "") {
+    if (!["throttle", "soft-block"].includes(action)) throw new Error("Quota action must be throttle or soft-block.");
+    if (action === "throttle" && !String(throttleKbps).trim()) throw new Error("Throttle rate is required for the throttle action.");
+    let day = 1;
+    if (String(cycleStartDay).trim()) {
+      day = Number(cycleStartDay);
+      if (!Number.isInteger(day) || day < 1 || day > 31) throw new Error("Cycle start day must be 1-31.");
+    }
+    const args = ["set", assertMAC(mac), assertPeriod(period), assertBytes(downBytes), assertBytes(upBytes), action,
+      String(throttleKbps).trim() ? assertRate(throttleKbps) : "0", String(day)];
+    return run("quotas.sh", args);
+  },
+  async grantQuota(mac, downBytes, upBytes) {
+    return run("quotas.sh", ["grant", assertMAC(mac), assertBytes(downBytes), assertBytes(upBytes)]);
+  },
+  async clearQuota(mac) {
+    return run("quotas.sh", ["clear", assertMAC(mac)]);
   },
   async sampleNow() {
     return run("analytics.sh", ["sample"]);

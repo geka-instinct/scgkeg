@@ -412,6 +412,17 @@ assert_contains "$(cat "$TC_STATE/filters.wlan1")" "c0a82b09/ffffffff" "lost dev
 assert_contains "$(cat "$SCGKEG_LOG_FILE")" "device policy restored" "the repair is logged"
 assert_contains "$(cat "$STATE/data/qos.events" 2>/dev/null)" "device-policy-lost" "the device repair is recorded as a limit-lost event"
 
+# --- reconcile restores a per-device upload filter that disappeared ----
+# (V2-B: reconcile used to repair only download policies.)
+run_script qos_engine.sh apply-device-up 192.168.43.9 128 wlan1 >/dev/null 2>&1
+assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "192.168.43.9" "device upload filter installed"
+grep -v "192.168.43.9" "$TC_STATE/ingressfilters.wlan1" > "$TC_STATE/f.new" 2>/dev/null; mv "$TC_STATE/f.new" "$TC_STATE/ingressfilters.wlan1"
+rm -f "$SCGKEG_LOG_FILE"
+run_script qos_engine.sh reconcile >/dev/null 2>&1
+assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "192.168.43.9" "lost device upload filter is restored"
+assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "128Kbit" "the restored upload filter carries the recorded rate"
+assert_contains "$(cat "$SCGKEG_LOG_FILE")" "device upload policy restored" "the upload repair is logged"
+
 # --- one writer at a time --------------------------------------------
 mkdir -p "$STATE/run/state.lock"; printf '%s\n' "$$" > "$STATE/run/state.lock/pid"
 out=$(SCGKEG_LOCK_TIMEOUT=2; export SCGKEG_LOCK_TIMEOUT; run_script qos_engine.sh apply-global 512 wlan1 2>&1) && fail "a live lock did not block the apply" || pass "a live lock blocks a second writer"

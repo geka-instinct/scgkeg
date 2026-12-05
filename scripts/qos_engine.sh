@@ -1472,7 +1472,7 @@ cleanup() (
     else
         clear_global_up
     fi
-    "$SCGKEG_RM" -f "$DEVICE_FILE" "$DEVICE_V6_FILE" "$DEVICE_UP_V6_FILE" "$ERROR_FILE" "$BIND_FILE" "$SCGKEG_DATA_DIR/timers.conf" "$EVENTS_FILE" 2>/dev/null || true
+    "$SCGKEG_RM" -f "$DEVICE_FILE" "$ERROR_FILE" "$BIND_FILE" "$SCGKEG_DATA_DIR/timers.conf" "$SCGKEG_DATA_DIR/quotas.conf" "$SCGKEG_DATA_DIR/quotas.state" "$DEVICE_V6_FILE" "$DEVICE_UP_V6_FILE" "$EVENTS_FILE" 2>/dev/null || true
     return 0
 )
 
@@ -1967,6 +1967,36 @@ reconcile() (
             record_limit_lost upload repair-failed "iface=$active rate=${up_rate}kps"
             scgkeg_log "WARNING: upload limit repair failed on $active: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
         fi
+    fi
+
+    # Per-device upload filters are repaired the same way as the download
+    # classes above: a driver reset or another tool can drop one filter
+    # while the global police survives, and the old reconcile never
+    # re-checked them — a quota upload action (or any per-device upload
+    # limit) would silently vanish. Only the recorded filters for this
+    # interface are touched, and only when the single-node read-back
+    # disagrees with the record. Resolve tc here: every tc call above
+    # runs in a child subshell, so the parent reconcile process has not
+    # resolved SCGKEG_TC_HTB yet.
+    scgkeg_tc_resolve >/dev/null 2>&1 || true
+    if [ -f "$DEVICE_UP_FILE" ] && [ "$SCGKEG_TC_HTB" = "1" ]; then
+        while IFS='|' read -r dip dkbps dprio dif dts; do
+            [ -n "$dip" ] || continue
+            [ -n "$dprio" ] || continue
+            [ "$dif" = "$active" ] || continue
+            ingress_device_single "$active" "$dprio" "$dip" "$dkbps" && continue
+            ingress_present "$active" || ingress_ensure_qdisc "$active" >/dev/null 2>&1 || continue
+            burst=$(scgkeg_police_burst_bytes "$dkbps")
+            # Delete-then-add, like every other upload install: a bare
+            # `filter replace` stacks a new node per repair cycle.
+            scgkeg_ingress_del "$active" "$dprio" 2>/dev/null || true
+            install_device_up_filter "$active" "$dprio" "$dip" "$dkbps" "$burst" 2>/dev/null || continue
+            if ingress_device_single "$active" "$dprio" "$dip" "$dkbps"; then
+                scgkeg_log "device upload policy restored: ip=$dip prio=$dprio rate=${dkbps}kps iface=$active"
+            else
+                scgkeg_log "WARNING: device upload policy for $dip could not be restored on $active"
+            fi
+        done < "$DEVICE_UP_FILE"
     fi
     # The IPA offload path is switched on when the hotspot starts, before
     # any limit is applied — so a restart can leave the setting lost while

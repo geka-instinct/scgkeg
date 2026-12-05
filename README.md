@@ -311,8 +311,12 @@ and the download URL cannot drift apart.
   per-device counters.
 - Global and per-device limits share one HTB root; changing the global limit
   re-applies device classes.
-- No quota enforcement (bytes per day) yet, although the device table has the
-  column for it.
+- Daily/weekly/monthly quotas per device (MAC-keyed): download is enforced
+  (throttle or soft-block at 1 kbit/s) with warnings at 80%/90%/100% and
+  automatic reset at the cycle boundary; upload usage is shown only as a
+  labelled lower bound ("policed traffic only") and takes no action until
+  the upload offload bypass is fixed. Quotas are IPv4-only. Commands:
+  `quotas.sh set|get|list|usage|status|grant|clear|tick`.
 - Replacing Android's own tethering qdisc can interfere with the system's
   tethering accounting. The default is to refuse; use with care.
 

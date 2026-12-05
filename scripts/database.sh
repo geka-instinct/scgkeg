@@ -49,6 +49,8 @@ valid_file() {
         timers.conf) printf '%s/timers.conf\n' "$SCGKEG_DATA_DIR" ;;
         global.up.conf) printf '%s/global.up.conf\n' "$SCGKEG_DATA_DIR" ;;
         qos.devices.up) printf '%s/qos.devices.up\n' "$SCGKEG_DATA_DIR" ;;
+        quotas.conf) printf '%s/quotas.conf\n' "$SCGKEG_DATA_DIR" ;;
+        quotas.state) printf '%s/quotas.state\n' "$SCGKEG_DATA_DIR" ;;
         qos.devices.v6) printf '%s/qos.devices.v6\n' "$SCGKEG_DATA_DIR" ;;
         qos.devices.up.v6) printf '%s/qos.devices.up.v6\n' "$SCGKEG_DATA_DIR" ;;
         devices.v6) printf '%s/devices.v6\n' "$SCGKEG_DATA_DIR" ;;
@@ -130,7 +132,7 @@ backup() {
     stamp=$(scgkeg_now)
     dir="$BACKUP_DIR/$stamp"
     "$SCGKEG_MKDIR" -p "$dir" || return 1
-    for file in global.conf devices.conf qos.devices settings.conf device.bind timers.conf global.up.conf qos.devices.up analytics.devices qos.devices.v6 qos.devices.up.v6 devices.v6; do
+    for file in global.conf devices.conf qos.devices settings.conf device.bind timers.conf global.up.conf qos.devices.up quotas.conf quotas.state analytics.devices qos.devices.v6 qos.devices.up.v6 devices.v6; do
         target=$(valid_file "$file") || return 1
         [ -f "$target" ] && cp -f "$target" "$dir/$file" 2>/dev/null || true
     done
@@ -156,7 +158,7 @@ repair() {
     [ -d "$newest" ] || return 1
     [ -f "$newest/schema.version" ] || return 1
     [ "$("$SCGKEG_CAT" "$newest/schema.version" 2>/dev/null)" = "$SCHEMA_VERSION" ] || return 1
-    for file in global.conf devices.conf qos.devices settings.conf device.bind timers.conf global.up.conf qos.devices.up analytics.devices qos.devices.v6 qos.devices.up.v6 devices.v6; do
+    for file in global.conf devices.conf qos.devices settings.conf device.bind timers.conf global.up.conf qos.devices.up quotas.conf quotas.state analytics.devices qos.devices.v6 qos.devices.up.v6 devices.v6; do
         source="$newest/$file"
         target=$(valid_file "$file") || return 1
         [ -f "$source" ] || continue

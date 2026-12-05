@@ -9,6 +9,10 @@ mkdir -p "$STATE/data" "$STATE/log" "$STATE/config" "$STATE/run"
 printf 'dev-1|192.168.43.5|aa:bb:cc:dd:ee:01|active|wlan1|512|none|2026-01-01 00:00:00\n' \
     > "$STATE/data/devices.conf"
 printf 'LIMIT_KPS=512\nINTERFACE=wlan1\n' > "$STATE/data/global.conf"
+# Quota state (V2-B) rides in the bundle through the data-file dump.
+printf 'aa:bb:cc:dd:ee:01|daily|1000000|0|throttle|128|1\n' > "$STATE/data/quotas.conf"
+printf 'aa:bb:cc:dd:ee:01|0|0|none|none|0|0|0|0|0|0|0|1|0|2026-01-01\n' > "$STATE/data/quotas.state"
+printf '2026-01-01|aa:bb:cc:dd:ee:01|123456|789|0\n' > "$STATE/data/analytics.devices"
 printf 'allow_replace_foreign=0\n' > "$STATE/config/settings.conf"
 printf 'service started\nreconcile ok\n' > "$STATE/log/test.log"
 printf '2026-01-01 00:00:00|global|root-missing|iface=wlan1 rate=512kps|restored\n' > "$STATE/data/qos.events"
@@ -68,6 +72,9 @@ assert_not_contains "$body" "SENTINEL_SECRET_TOKEN_VALUE" "the token file is nev
 assert_contains "$body" "(skipped: name looks like a secret)" "the skipped secret is named in the bundle"
 
 assert_contains "$body" "line-0900" "recent log lines are included"
+assert_contains "$body" "aa:bb:cc:dd:ee:01|daily|1000000|0|throttle|128|1" "bundle includes quotas.conf"
+assert_contains "$body" "quotas.state" "bundle names quotas.state"
+assert_contains "$body" "2026-01-01|aa:bb:cc:dd:ee:01|123456|789|0" "bundle includes analytics.devices"
 assert_not_contains "$body" "line-0001" "old log lines are truncated away"
 assert_contains "$body" "Log files are included as the last 400 lines only (SCGKEG_DIAG_LINES)" "the bundle header documents the log cap"
 
