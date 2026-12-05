@@ -68,6 +68,10 @@ SCGKEG_UNLIMITED_KBPS="${SCGKEG_UNLIMITED_KBPS:-100000}"
 # quantum is supplied the kernel uses it verbatim and skips that warning
 # check, so leaf classes stay quiet at any rate.
 SCGKEG_HTB_QUANTUM_BYTES="${SCGKEG_HTB_QUANTUM_BYTES:-1500}"
+# How long a recorded "fq_codel is not supported" stays trusted before the
+# engine probes again (a kernel module loaded later, or a new boot, can
+# gain fq_codel support). A positive record never ages out.
+SCGKEG_FQ_CODEL_REPROBE_SECONDS="${SCGKEG_FQ_CODEL_REPROBE_SECONDS:-86400}"
 SCGKEG_DEVICE_MINOR_BASE="${SCGKEG_DEVICE_MINOR_BASE:-100}"
 SCGKEG_DEVICE_MINOR_MAX="${SCGKEG_DEVICE_MINOR_MAX:-999}"
 
@@ -168,6 +172,56 @@ SCGKEG_IW="${SCGKEG_IW:-$(find_cmd iw /system/bin/iw)}"
 # Used only to verify the bundled tc against bin/tc.sha256; a missing tool
 # means the checksum cannot be checked here, never a silent pass.
 SCGKEG_SHA256SUM="${SCGKEG_SHA256SUM:-$(find_cmd sha256sum /system/bin/sha256sum)}"
+SCGKEG_STAT="${SCGKEG_STAT:-$(find_cmd stat /system/bin/stat)}"
+SCGKEG_LS="${SCGKEG_LS:-$(find_cmd ls /system/bin/ls)}"
+
+# scgkeg_file_mode FILE — print the octal mode of FILE (e.g. 755), or print
+# nothing and return 1 when the mode cannot be read. stat -c %a first (GNU
+# and BusyBox both support it); `ls -ld` permission-string parsing as the
+# fallback for a system without stat. Used by the doctor file-mode checks
+# (V2-I); the boot repair in post-fs-data.sh chmods unconditionally instead,
+# so it does not need this helper.
+scgkeg_file_mode() {
+    mode_file=${1:-}
+    [ -n "$mode_file" ] && [ -e "$mode_file" ] || return 1
+    if scgkeg_cmd_usable "$SCGKEG_STAT"; then
+        mode_out=$("$SCGKEG_STAT" -c %a "$mode_file" 2>/dev/null || true)
+        case "$mode_out" in
+            ''|*[!0-7]*) ;;
+            *) printf '%s\n' "$mode_out"; return 0 ;;
+        esac
+    fi
+    if scgkeg_cmd_usable "$SCGKEG_LS"; then
+        mode_perm=$("$SCGKEG_LS" -ld "$mode_file" 2>/dev/null | "$SCGKEG_AWK" '{ print $1 }' 2>/dev/null || true)
+        case "$mode_perm" in
+            ??????????)
+                # Drop the file-type character; fold setuid/setgid/sticky
+                # into the plain exec bit they stand for, then convert each
+                # rwx triplet to its octal digit.
+                mode_perm=$(printf '%s' "$mode_perm" | "$SCGKEG_SED" 's/s/x/g; s/S/-/g; s/t/x/g; s/T/-/g' 2>/dev/null || true)
+                mode_octal=$(printf '%s' "$mode_perm" | "$SCGKEG_AWK" '{
+                    s = substr($0, 2)
+                    out = ""
+                    for (g = 0; g < 3; g++) {
+                        v = 0
+                        if (substr(s, g*3+1, 1) == "r") v += 4
+                        if (substr(s, g*3+2, 1) == "w") v += 2
+                        if (substr(s, g*3+3, 1) == "x") v += 1
+                        out = out v
+                    }
+                    print out
+                }' 2>/dev/null || true)
+                case "$mode_octal" in
+                    ???) printf '%s\n' "$mode_octal"; return 0 ;;
+                esac
+                ;;
+        esac
+    fi
+    return 1
+}
+# Detacher for the timer waker (timers.sh): `nohup` if present, else the bare
+# name, in which case the spawn falls back to a plain background launch.
+SCGKEG_NOHUP="${SCGKEG_NOHUP:-$(find_cmd nohup nohup)}"
 
 scgkeg_init_state() {
     "$SCGKEG_MKDIR" -p "$SCGKEG_CONFIG_DIR" "$SCGKEG_DATA_DIR" \
@@ -934,6 +988,124 @@ scgkeg_egress_duplicates() {
         printf '%s|%s|%s|%s|%s|%s\n' "$minor" "$count" "${dkbps:-}" "${dkbps:-}" "$dip" "$dclass"
     done < "$SCGKEG_DATA_DIR/qos.devices"
     return 0
+}
+
+# --- fq_codel leaf qdiscs ------------------------------------------------
+# Every HTB class this module installs (the default class 1:10 and each
+# per-device class 1:1xx) gets a fq_codel leaf qdisc, so the queue that
+# builds up under a limit is managed by an AQM instead of growing
+# unbounded (the v1.3.3-mv1 diagnostic showed ~182 KB HTB backlog /
+# ~1.6 s queueing at 880 kbit/s with no leaf). A leaf lives at parent
+# <classid> with handle <minor>:, e.g. class 1:10 carries
+# `qdisc fq_codel 10: parent 1:10`. The leaf is best-effort and
+# capability-gated: on a kernel without fq_codel the class still works
+# without one. SCGKEG_FQ_CODEL_OVERRIDE forces the capability (1 =
+# supported, 0 = unsupported) for tests; the engine records the probed
+# outcome in data/qos.fq_codel.
+
+# The handle a leaf qdisc takes under CLASSID ("1:10" -> "10:").
+scgkeg_leaf_handle_for() {
+    printf '%s:\n' "${1#*:}"
+}
+
+# True when `tc qdisc show` lists a fq_codel leaf under CLASSID on IFACE.
+# The root line of a default fq_codel qdisc has no parent field, so it
+# can never match here.
+scgkeg_leaf_fq_codel_ok() {
+    leaf_iface="${1:-}"
+    leaf_class="${2:-}"
+    scgkeg_valid_iface "$leaf_iface" || return 1
+    [ -n "$leaf_class" ] || return 1
+    scgkeg_tc qdisc show dev "$leaf_iface" 2>/dev/null | scgkeg_strip_noise | \
+        "$SCGKEG_AWK" -v id="$leaf_class" '
+            $1 == "qdisc" && $2 == "fq_codel" && $4 == "parent" && $5 == id { found = 1 }
+            END { exit !found }'
+}
+
+# Number of fq_codel leaves parented under an HTB class (1:*) on IFACE.
+scgkeg_fq_codel_leaf_count() {
+    count_iface="${1:-}"
+    scgkeg_valid_iface "$count_iface" || return 1
+    scgkeg_tc qdisc show dev "$count_iface" 2>/dev/null | scgkeg_strip_noise | \
+        "$SCGKEG_AWK" '
+            $1 == "qdisc" && $2 == "fq_codel" && $4 == "parent" && $5 ~ /^1:/ { n++ }
+            END { print n + 0 }'
+}
+# --- Per-device counter parsers (V2-A) -------------------------------------
+# The two helpers below read a `tc -s` listing on stdin and print one row per
+# kernel object the module owns. They are pure parsers: the caller runs tc
+# once per direction and resolves the rows to MACs. Both spellings of the
+# u32 match are understood: the dotted `match ip src 10.0.0.5/32` that
+# `tc -p` prints and the hex `match 0aee02d9/ffffffff` of the default
+# output. Interval expressions ({8}) are avoided: some old awks do not
+# support them.
+#
+# Parse `tc -s class show` and print one `classid|bytes` line per device
+# class (minor in SCGKEG_DEVICE_MINOR_BASE..MAX). The root and global
+# classes are ignored; a class with no Sent line produces no row.
+scgkeg_class_counters() {
+    "$SCGKEG_AWK" -v base="$SCGKEG_DEVICE_MINOR_BASE" \
+        -v max="$SCGKEG_DEVICE_MINOR_MAX" '
+        /^class htb 1:/ {
+            cur = ""
+            if ($3 ~ /^1:[0-9]+$/) {
+                split($3, a, ":")
+                if (a[2] + 0 >= base && a[2] + 0 <= max) cur = $3
+            }
+        }
+        /^ Sent [0-9]+ bytes/ && cur != "" {
+            print cur "|" $2
+            cur = ""
+        }'
+}
+
+# Parse `tc -s filter show dev IF ingress` and print one
+# `prio|src_ip|bytes|drops` line per per-device police slot (prio
+# SCGKEG_INGRESS_PRIO_MIN..MAX). Sent bytes are the bytes the police let
+# through; drops is the packet count the police dropped, reported
+# separately from usage. The catch-all slot (pref 999) and netd's BPF slots
+# (pref 2/3) are outside the range and never produce a row. A block with no
+# Sent line (no counters) produces no row.
+scgkeg_ingress_counters() {
+    "$SCGKEG_AWK" -v min="$SCGKEG_INGRESS_PRIO_MIN" \
+        -v max="$SCGKEG_INGRESS_PRIO_MAX" '
+        /^filter / {
+            pref = ""; src = ""
+            for (i = 1; i <= NF; i++) {
+                if ($i == "pref" || $i == "prio") pref = $(i + 1)
+            }
+        }
+        {
+            for (i = 1; i <= NF; i++) {
+                if ($i == "src" && $(i + 1) ~ /^[0-9][0-9.]*(\/[0-9]+)?$/) {
+                    src = $(i + 1)
+                    sub(/\/.*/, "", src)
+                } else if ($i == "match" && $(i + 1) ~ /^[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]\/ffffffff$/) {
+                    h = tolower($(i + 1))
+                    sub(/\/.*/, "", h)
+                    src = ""
+                    for (k = 1; k <= 7; k += 2) {
+                        pair = substr(h, k, 2)
+                        v = 0
+                        for (j = 1; j <= 2; j++) {
+                            c = substr(pair, j, 1)
+                            v = v * 16 + index("0123456789abcdef", c) - 1
+                        }
+                        src = src (src == "" ? "" : ".") v
+                    }
+                }
+            }
+        }
+        /^ Sent [0-9]+ bytes/ {
+            if (pref != "" && pref + 0 >= min && pref + 0 <= max && src != "" && src != "0.0.0.0") {
+                drops = 0
+                for (i = 1; i <= NF; i++) {
+                    if ($i == "(dropped" || $i == "dropped") drops = $(i + 1) + 0
+                }
+                print pref "|" src "|" $2 "|" drops
+            }
+            pref = ""; src = ""
+        }'
 }
 
 # --- Single-writer lock --------------------------------------------------
