@@ -132,8 +132,9 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add update.json
-          if git diff --cached --quiet; then
-            echo "update.json already matches ${{ github.ref_name }}"
+          git fetch origin main
+          if git diff --cached --quiet origin/main -- update.json; then
+            echo "update.json already matches main"
             exit 0
           fi
           git commit -m "update.json for ${{ github.ref_name }}"
