@@ -41,13 +41,10 @@ STAMP="${SCGKEG_DIAG_STAMP:-$("$SCGKEG_DATE" '+%Y%m%d-%H%M%S' 2>/dev/null)}"
 [ -n "$STAMP" ] || STAMP=unknown
 
 SCGKEG_TC="${SCGKEG_TC:-$(find_cmd tc /system/bin/tc)}"
-SCGKEG_GETPROP="${SCGKEG_GETPROP:-$(find_cmd getprop /system/bin/getprop)}"
-SCGKEG_UNAME="${SCGKEG_UNAME:-$(find_cmd uname /system/bin/uname)}"
-SCGKEG_DMESG="${SCGKEG_DMESG:-$(find_cmd dmesg /system/bin/dmesg)}"
-SCGKEG_LOGCAT="${SCGKEG_LOGCAT:-$(find_cmd logcat /system/bin/logcat)}"
 SCGKEG_KSUD="${SCGKEG_KSUD:-$(find_cmd ksud /data/adb/ksu/bin/ksud)}"
 SCGKEG_MAGISK="${SCGKEG_MAGISK:-$(find_cmd magisk /system/bin/magisk)}"
-SCGKEG_LS="${SCGKEG_LS:-$(find_cmd ls /system/bin/ls)}"
+# getprop, uname, dmesg, logcat and ls are resolved by common.sh (above);
+# only the diag-only tools (tc, ksud, magisk) are resolved here.
 
 # ---------------------------------------------------------------------------
 # output plumbing
@@ -118,7 +115,9 @@ diag_writable() {
 
 "$SCGKEG_MKDIR" -p "$OUT_DIR" 2>/dev/null || true
 if ! diag_writable "$OUT_DIR"; then
-    for candidate in "$SCGKEG_LOG_DIR" "$SCGKEG_DATA_DIR" /data/local/tmp /tmp; do
+    # /sdcard does not exist on all ROMs; /storage/emulated/0 is the same
+    # place by its real path (audit 7.6). Probe it before the state dirs.
+    for candidate in /storage/emulated/0/Download "$SCGKEG_LOG_DIR" "$SCGKEG_DATA_DIR" /data/local/tmp /tmp; do
         [ -n "$candidate" ] || continue
         "$SCGKEG_MKDIR" -p "$candidate" 2>/dev/null || true
         if diag_writable "$candidate"; then
@@ -149,6 +148,7 @@ DIAG_TMP="$OUT_FILE.part"
     printf 'interface names, kernel and tc state, and module logs. Nothing is\n'
     printf 'redacted beyond obvious secrets (the WebUI token file is skipped).\n'
     printf 'Review it before sending it to anyone you do not trust.\n'
+    printf 'Log files are included as the last %s lines only (SCGKEG_DIAG_LINES).\n' "$DIAG_LINES_MAX"
 } >> "$DIAG_TMP"
 
 # ---------------------------------------------------------------------------
@@ -181,6 +181,12 @@ printf '\nksu dir:\n' >> "$DIAG_TMP"
 # 3. module state and configuration
 # ---------------------------------------------------------------------------
 diag_section "Module state"
+# The recorded runtime environment (C-C1): measure once when there is no
+# record yet, so the bundle always carries data/environment even on a
+# device where doctor.sh has never run.
+if [ ! -f "$SCGKEG_DATA_DIR/environment" ]; then
+    "$SCGKEG_SH" "$SCGKEG_ROOT/scripts/discovery.sh" detect >/dev/null 2>&1 || true
+fi
 diag_run "state tree" "$SCGKEG_LS" -laR "$SCGKEG_STATE_DIR"
 
 if [ -d "$SCGKEG_CONFIG_DIR" ]; then
@@ -195,6 +201,10 @@ if [ -d "$SCGKEG_DATA_DIR" ]; then
         diag_file "data" "$data_file"
     done
 fi
+# Explicit lines for the rollback records, so the bundle shows them even
+# if the data/ loop above changes: data/qos.snapshot (the pre-apply
+# policy) and data/qos.rollback.log (one line per rollback).
+diag_file "rollback log" "$SCGKEG_DATA_DIR/qos.rollback.log"
 
 diag_section "Saved settings"
 # The path is printed with the contents: a previous bundle said "(no
@@ -234,7 +244,7 @@ if diag_has "$SCGKEG_IP"; then
 else
     ifaces=""
 fi
-[ -n "$ifaces" ] || ifaces=$("$SCGKEG_SED" -n 's/^Interface[^:]*:[[:space:]]*//p' "$SCGKEG_DATA_DIR/global.conf" 2>/dev/null | head -n 1)
+[ -n "$ifaces" ] || ifaces=$("$SCGKEG_SED" -n 's/^Interface[^:]*:[[:space:]]*//p' "$SCGKEG_DATA_DIR/global.conf" 2>/dev/null | "$SCGKEG_SED" -n '1p')
 
 for iface in $ifaces; do
     scgkeg_valid_iface "$iface" || continue
@@ -242,6 +252,13 @@ for iface in $ifaces; do
     diag_run "tc class dev $iface" "$SCGKEG_TC" class show dev "$iface"
     diag_run "tc filter dev $iface (egress)" "$SCGKEG_TC" filter show dev "$iface"
     diag_run "tc filter dev $iface (ingress)" "$SCGKEG_TC" filter show dev "$iface" ingress
+    diag_run "tc filter dev $iface protocol ipv6 (egress)" "$SCGKEG_TC" filter show dev "$iface" protocol ipv6
+    diag_run "tc filter dev $iface protocol ipv6 (ingress)" "$SCGKEG_TC" filter show dev "$iface" ingress protocol ipv6
+    # The counters, not just the listing: without `tc -s filter ... ingress`
+    # a diag cannot tell a bypassed police filter from a broken rate — the
+    # 2026-12-04 upload test (256 kbit/s installed, fast.com read 5.8 Mbps)
+    # was unanswerable from the bundle for exactly this reason.
+    diag_run "tc -s filter dev $iface (ingress counters)" "$SCGKEG_TC" -s filter show dev "$iface" ingress
     diag_run "tc -s qdisc dev $iface" "$SCGKEG_TC" -s qdisc show dev "$iface"
     diag_run "tc -s class dev $iface (bytes per class)" "$SCGKEG_TC" -s class show dev "$iface"
     diag_run "tc -s filter dev $iface (hits)" "$SCGKEG_TC" -s filter show dev "$iface"
@@ -253,6 +270,15 @@ done
 diag_section "Engine"
 diag_run "capabilities" "$SCGKEG_SH" "$SCGKEG_ROOT/scripts/qos_engine.sh" capabilities
 diag_run "status" "$SCGKEG_SH" "$SCGKEG_ROOT/scripts/qos_engine.sh" status
+# The connectivity test once, with the same targets the engine uses
+# (upstream gateway + one reachable client). It only reads, and its
+# verdict shows whether a rollback could have fired on this phone.
+diag_gw=$(scgkeg_run "$SCGKEG_ROOT/scripts/hotspot.sh" gateway 2>/dev/null || true)
+diag_client=$("$SCGKEG_AWK" -F'|' '$3 == "REACHABLE" && ($5 == "" || $5 == "ipv4") { print $1; exit }' "$SCGKEG_DATA_DIR/clients.snapshot" 2>/dev/null || true)
+diag_run "connectivity test" "$SCGKEG_SH" "$SCGKEG_ROOT/scripts/connectivity.sh" test "$diag_gw" "$diag_client"
+# V2-K: the "limit lost" events are also in the data-file dump above, but a
+# named section is what a reader greps for when a limit vanished.
+diag_file "limit lost events" "$SCGKEG_DATA_DIR/qos.events"
 
 diag_section "Hardware offload and traffic proof"
 diag_run "offload status" "$SCGKEG_SH" "$SCGKEG_ROOT/scripts/offload.sh" status
@@ -282,7 +308,13 @@ diag_file "analytics log" "$SCGKEG_DATA_DIR/analytics.log"
 # 10. logs: module log, logcat, dmesg
 # ---------------------------------------------------------------------------
 diag_section "Module log"
-diag_file "service log" "$SCGKEG_LOG_FILE"
+# SCGKEG_LOG_FILE is the module log (scgkeg.log) in a standalone export; the
+# supervisor log (service.log) is a separate file. Under the supervisor
+# SCGKEG_LOG_FILE already is service.log, so include it only once.
+diag_file "module log" "$SCGKEG_LOG_FILE"
+if [ "$SCGKEG_LOG_DIR/service.log" != "$SCGKEG_LOG_FILE" ]; then
+    diag_file "supervisor log" "$SCGKEG_LOG_DIR/service.log"
+fi
 
 diag_section "logcat (tc / hotspot related)"
 if diag_has "$SCGKEG_LOGCAT"; then
@@ -307,7 +339,7 @@ fi
 # ---------------------------------------------------------------------------
 {
     printf '\n===== End =====\n'
-    printf 'Bundle lines: %s\n' "$("$SCGKEG_WC" -l < "$DIAG_TMP" 2>/dev/null | tr -d ' ')"
+    printf 'Bundle lines: %s\n' "$("$SCGKEG_WC" -l < "$DIAG_TMP" 2>/dev/null | "$SCGKEG_TR" -d ' ')"
 } >> "$DIAG_TMP"
 
 if ! "$SCGKEG_MV" -f "$DIAG_TMP" "$OUT_FILE" 2>/dev/null; then

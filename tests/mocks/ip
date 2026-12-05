@@ -2,6 +2,10 @@
 # Test double for Android's ip command. Controlled by IP_FIXTURE.
 fixture="${IP_FIXTURE:?IP_FIXTURE not set}"
 case "$*" in
+  "-V")
+    printf 'ip utility, iproute2-ss171113\n'
+    exit 0
+    ;;
   "-o -4 addr show")
     cat "$fixture/addrs" 2>/dev/null
     exit 0
