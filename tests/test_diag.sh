@@ -66,6 +66,42 @@ assert_contains "$body" "(skipped: name looks like a secret)" "the skipped secre
 
 assert_contains "$body" "line-0900" "recent log lines are included"
 assert_not_contains "$body" "line-0001" "old log lines are truncated away"
+assert_contains "$body" "Log files are included as the last 400 lines only (SCGKEG_DIAG_LINES)" "the bundle header documents the log cap"
+
+# The supervisor log (service.log) is a separate file from the module log
+# (scgkeg.log): the first bundle ran without it, so its section must say so
+# instead of failing or silently dropping the section.
+assert_contains "$body" "--- supervisor log ($STATE/log/service.log) ---" "the bundle has a supervisor-log section"
+assert_contains "$body" "(missing)" "a missing supervisor log is reported, not fatal"
+
+# With service.log present its recent lines are in the bundle, bounded the
+# same way as the other logs (last DIAG_LINES_MAX lines only). The sentinel
+# lines go last so they survive the tail cap.
+i=1
+while [ "$i" -le 900 ]; do
+    printf 'svc-%04d\n' "$i" >> "$STATE/log/service.log"
+    i=$((i + 1))
+done
+printf 'supervisor started\nSVC-SENTINEL-TICK\n' >> "$STATE/log/service.log"
+out=$(run_script diag_export.sh 2>&1)
+rc=$?
+assert_eq "$rc" "0" "diag_export exits 0 with service.log present"
+body=$(cat "$bundle" 2>/dev/null)
+assert_contains "$body" "SVC-SENTINEL-TICK" "the supervisor log is included in the bundle"
+assert_contains "$body" "supervisor started" "supervisor log lines are included"
+assert_contains "$body" "svc-0900" "recent supervisor log lines are included"
+assert_not_contains "$body" "svc-0001" "old supervisor log lines are truncated away"
+
+# When the export runs under the supervisor, SCGKEG_LOG_FILE already is
+# service.log: it must appear once, not twice under two labels.
+SCGKEG_LOG_FILE="$STATE/log/service.log" run_script diag_export.sh > /dev/null 2>&1
+# Reset for the later export runs (the child scripts read it from the
+# environment); the value is the one lib.sh set.
+# shellcheck disable=SC2034
+SCGKEG_LOG_FILE="$STATE/log/test.log"
+svc_count=$(grep -c 'SVC-SENTINEL-TICK' "$bundle" 2>/dev/null)
+assert_eq "$svc_count" "1" "service.log is not dumped twice when it is already the module log"
+assert_not_contains "$(cat "$bundle" 2>/dev/null)" "--- supervisor log ($STATE/log/service.log) ---" "the duplicate supervisor section is skipped"
 
 # An explicit output directory wins.
 custom="$TMP/custom"

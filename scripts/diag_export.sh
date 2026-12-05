@@ -149,6 +149,7 @@ DIAG_TMP="$OUT_FILE.part"
     printf 'interface names, kernel and tc state, and module logs. Nothing is\n'
     printf 'redacted beyond obvious secrets (the WebUI token file is skipped).\n'
     printf 'Review it before sending it to anyone you do not trust.\n'
+    printf 'Log files are included as the last %s lines only (SCGKEG_DIAG_LINES).\n' "$DIAG_LINES_MAX"
 } >> "$DIAG_TMP"
 
 # ---------------------------------------------------------------------------
@@ -287,7 +288,13 @@ diag_file "analytics log" "$SCGKEG_DATA_DIR/analytics.log"
 # 10. logs: module log, logcat, dmesg
 # ---------------------------------------------------------------------------
 diag_section "Module log"
-diag_file "service log" "$SCGKEG_LOG_FILE"
+# SCGKEG_LOG_FILE is the module log (scgkeg.log) in a standalone export; the
+# supervisor log (service.log) is a separate file. Under the supervisor
+# SCGKEG_LOG_FILE already is service.log, so include it only once.
+diag_file "module log" "$SCGKEG_LOG_FILE"
+if [ "$SCGKEG_LOG_DIR/service.log" != "$SCGKEG_LOG_FILE" ]; then
+    diag_file "supervisor log" "$SCGKEG_LOG_DIR/service.log"
+fi
 
 diag_section "logcat (tc / hotspot related)"
 if diag_has "$SCGKEG_LOGCAT"; then

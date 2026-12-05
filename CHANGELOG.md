@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Fixed
+
+- **The diagnostic bundle now includes the supervisor log (`log/service.log`).**
+  The bundle's "service log" section actually dumped the module log
+  (`log/scgkeg.log`): `diag_export.sh` runs standalone, so `common.sh`
+  defaulted `SCGKEG_LOG_FILE` to `scgkeg.log`, while the supervisor writes
+  its tick, reconcile and timer-restore events to `service.log` — a real
+  124 KiB supervisor log was missing from a 2026-12-04 bundle, so
+  supervisor timing could not be proven from a diag. The bundle now
+  includes `service.log` as its own "supervisor log" section, capped the
+  same way as every other log (last 400 lines, `SCGKEG_DIAG_LINES`), and
+  the header says so. The old section is relabelled "module log" (it was
+  never the service log). When the export runs under the supervisor,
+  where `SCGKEG_LOG_FILE` already is `service.log`, it is included once
+  instead of twice. A missing `service.log` is reported as `(missing)`,
+  like any other absent log.
 ### Added
 
 - **Doctor checks file modes, and boot repairs them (V2-I).** The connector
