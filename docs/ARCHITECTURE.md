@@ -235,6 +235,17 @@ appends a raw sample, folds the delta into today's row for that interface, and
 prunes at most once an hour. Interface totals are never presented as per-device
 usage.
 
+`analytics.sh history devices-weekly [mac]` (V2-C) aggregates the retained
+per-device daily rows (`data/analytics.devices`, written by the V2-A
+accounting) into one row per Monday-start week and MAC:
+`week_start|mac|down_bytes|up_bytes|up_drops|days`, where `week_start` is the
+Monday of the week and `days` is the number of daily rows folded in, so a
+partial week is visible as such. It is a window over the retained rows, not
+a separate store: only rows inside the same 30-day retention window `prune`
+applies are counted, and a device that changes MAC appears as a new device.
+Weeks are computed by pure awk date arithmetic (the inverse of
+`scgkeg_epoch_ymd`), since Android's toybox `date` has no portable
+day-of-week option.
 ## Quotas (V2-B, unreleased)
 
 Daily quotas per device, MAC-keyed (`data/quotas.conf` + `data/quotas.state`;

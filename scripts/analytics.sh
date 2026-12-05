@@ -7,9 +7,19 @@
 #   sample                 collect one interface sample and fold it into today
 #   status                 show the latest sample and the rates it implies
 #   history [daily|raw]    print retained history
+#   history devices-weekly [mac]
+#                          print per-device usage aggregated by Monday-start
+#                          week (V2-C), one row per week+MAC
+#   prune                  apply retention limits
+#
+# Only kernel interface counters are recorded. Aggregate interface bytes are
+# never presented as per-device usage; per-device accounting needs tc class
+# statistics (see docs/ARCHITECTURE.md). The weekly view (V2-C) reads the
+# per-device daily rows V2-A folds into data/analytics.devices
+# (day|mac|down|up|drops, 30-day retention, PR #5); it is a window over those
+# retained rows, not a separate store, so it prints nothing until V2-A lands.
 #   history devices        print the per-device daily rows (V2-A)
 #   devices                print today's per-device rows (V2-A)
-#   prune                  apply retention limits
 #
 # Interface totals are still the interface totals and are never presented as
 # per-device usage. Per-device accounting (V2-A) reads the kernel counters
@@ -45,8 +55,10 @@ RAW_FILE="$SCGKEG_DATA_DIR/analytics.samples"
 DAILY_FILE="$SCGKEG_DATA_DIR/analytics.daily"
 LAST_FILE="$SCGKEG_RUN_DIR/analytics.last"
 PRUNE_MARK="$SCGKEG_RUN_DIR/analytics.pruned"
-QOS_ENGINE="$ROOTDIR/scripts/qos_engine.sh"
+# Per-device daily rows, written by the V2-A accounting (PR #5):
+# day|mac|down_bytes|up_bytes|up_drops. The weekly view only reads this file.
 DEVICES_DAILY_FILE="$SCGKEG_DATA_DIR/analytics.devices"
+QOS_ENGINE="$ROOTDIR/scripts/qos_engine.sh"
 DEVICES_LAST_FILE="$SCGKEG_RUN_DIR/analytics.devices.last"
 RETENTION_RAW=86400
 RETENTION_DAILY=2592000
@@ -315,6 +327,78 @@ count_rows() {
     "$SCGKEG_AWK" 'NF { n++ } END { print n + 0 }' "$1" 2>/dev/null
 }
 
+# Weekly per-device history (V2-C). Aggregates the retained per-device
+# daily rows (data/analytics.devices, day|mac|down|up|drops) into one row
+# per Monday-start week and MAC:
+#   week_start|mac|down_bytes|up_bytes|up_drops|days
+# where week_start is the Monday (YYYY-MM-DD) of the week and days is the
+# number of daily rows folded in — so a partial week (a device seen on 2
+# of 7 days, or a week at the retention edge) is visible as such instead
+# of looking like a full week. An optional MAC argument restricts the view
+# to one device. Only rows inside the 30-day retention window are counted,
+# the same window prune() applies, so a week at the edge never mixes a
+# pruned day back in. Weeks are computed by pure awk date arithmetic
+# (days-from-civil / civil-from-days, the inverse of scgkeg_epoch_ymd):
+# Android's toybox date has no portable day-of-week option, and the view
+# must not depend on the date(1) flavour. Rows that fail validation
+# (bad day, non-numeric bytes, a day that does not round-trip, e.g. Feb 30)
+# are skipped, never counted. A missing devices file prints nothing.
+devices_weekly() {
+    mac_filter="${1:-}"
+    [ -f "$DEVICES_DAILY_FILE" ] || return 0
+    now=$(scgkeg_now)
+    cutoff_day=$(scgkeg_epoch_ymd "$((now - RETENTION_DAILY))" 2>/dev/null || printf '')
+    tmp="${DEVICES_DAILY_FILE}.weekly.$$"
+    "$SCGKEG_AWK" -F'|' -v cutoff="$cutoff_day" -v want="$mac_filter" '
+        function days_from_civil(y, m, d,    yy, era, yoe, doy, doe) {
+            yy = y - (m <= 2)
+            era = int(yy / 400)
+            yoe = yy - era * 400
+            doy = int((153 * (m + (m > 2 ? -3 : 9)) + 2) / 5) + d - 1
+            doe = yoe * 365 + int(yoe / 4) - int(yoe / 100) + doy
+            return era * 146097 + doe - 719468
+        }
+        function civil_from_days(z,    era, doe, yoe, y, doy, mp, d, m) {
+            z += 719468
+            era = int(z / 146097); doe = z - era * 146097
+            yoe = int((doe - int(doe / 1460) + int(doe / 36524) - int(doe / 146096)) / 365)
+            y = yoe + era * 400
+            doy = doe - (365 * yoe + int(yoe / 4) - int(yoe / 100))
+            mp = int((5 * doy + 2) / 153)
+            d = doy - int((153 * mp + 2) / 5) + 1
+            m = mp < 10 ? mp + 3 : mp - 9
+            if (m <= 2) y++
+            return sprintf("%04d-%02d-%02d", y, m, d)
+        }
+        NF == 5 && $1 ~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$/ \
+            && $2 != "" && $3 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ && $5 ~ /^[0-9]+$/ \
+            && (cutoff == "" || $1 >= cutoff) \
+            && (want == "" || tolower($2) == tolower(want)) {
+            split($1, p, "-")
+            days = days_from_civil(p[1] + 0, p[2] + 0, p[3] + 0)
+            # A day that does not round-trip is not a real calendar day.
+            if (civil_from_days(days) != $1) next
+            # 1970-01-01 was a Thursday, so Monday-based weekday is (days+3)%7.
+            week = civil_from_days(days - ((days + 3) % 7))
+            key = week "|" $2
+            down[key] += $3; up[key] += $4; drops[key] += $5; ndays[key]++
+        }
+        END {
+            for (k in down) {
+                split(k, a, "|")
+                printf "%s|%s|%d|%d|%d|%d\n", a[1], a[2], down[k], up[k], drops[k], ndays[k]
+            }
+        }
+    ' "$DEVICES_DAILY_FILE" > "$tmp" 2>/dev/null || { rm -f "$tmp" 2>/dev/null; return 1; }
+    if scgkeg_cmd_usable "$SCGKEG_SORT"; then
+        LC_ALL=C "$SCGKEG_SORT" "$tmp" 2>/dev/null || "$SCGKEG_CAT" "$tmp" 2>/dev/null
+    else
+        "$SCGKEG_CAT" "$tmp" 2>/dev/null
+    fi
+    rm -f "$tmp" 2>/dev/null
+    return 0
+}
+
 status() {
     if [ -f "$LAST_FILE" ]; then
         IFS='|' read -r ts iface rx tx < "$LAST_FILE"
@@ -359,13 +443,14 @@ case "${1:-status}" in
         case "${2:-daily}" in
             daily) "$SCGKEG_CAT" "$DAILY_FILE" 2>/dev/null || true ;;
             raw) "$SCGKEG_CAT" "$RAW_FILE" 2>/dev/null || true ;;
+            devices-weekly) devices_weekly "${3:-}" ;;
             devices) "$SCGKEG_CAT" "$DEVICES_DAILY_FILE" 2>/dev/null || true ;;
-            *) printf 'Usage: %s history {raw|daily|devices}\n' "$0" >&2; exit 2 ;;
+            *) printf 'Usage: %s history {raw|daily|devices|devices-weekly [mac]}\n' "$0" >&2; exit 2 ;;
         esac
         ;;
     prune) prune ;;
     *)
-        printf 'Usage: %s {sample|status|devices|history [raw|daily|devices]|prune}\n' "$0" >&2
+        printf 'Usage: %s {sample|status|devices|history [raw|daily|devices|devices-weekly [mac]]|prune}\n' "$0" >&2
         exit 2
         ;;
 esac

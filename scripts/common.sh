@@ -176,6 +176,7 @@ SCGKEG_KILL="${SCGKEG_KILL:-$(find_cmd kill /system/bin/kill)}"
 # shellcheck disable=SC2209 # kill is the fallback command name
 scgkeg_cmd_usable "$SCGKEG_KILL" || SCGKEG_KILL=kill
 SCGKEG_IW="${SCGKEG_IW:-$(find_cmd iw /system/bin/iw)}"
+SCGKEG_SORT="${SCGKEG_SORT:-$(find_cmd sort /system/bin/sort)}"
 # Used only to verify the bundled tc against bin/tc.sha256; a missing tool
 # means the checksum cannot be checked here, never a silent pass.
 SCGKEG_SHA256SUM="${SCGKEG_SHA256SUM:-$(find_cmd sha256sum /system/bin/sha256sum)}"
