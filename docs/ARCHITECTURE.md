@@ -74,7 +74,14 @@ root 1: htb default 10
   1:1xx   per-device limits  htb rate <kbps>kbit ceil <kbps>kbit
             fq_codel <xx>:   leaf AQM under each device class
           filter parent 1: protocol ip prio <xx> u32 match ip dst <ip>/32 flowid 1:<xx>
+          filter parent 1: protocol ipv6 prio <xx> u32 match ip6 dst <ipv6>/128 flowid 1:<xx>
 ```
+
+The IPv6 sibling filter points at the same class and prio as the IPv4
+filter, so IPv4+IPv6 download share one cap: the two protocols together
+cannot exceed the device rate. Upload is different — see the ingress
+section below: each protocol gets its own police node at the same rate,
+so upload is capped per protocol.
 
 Class minors are allocated from the device table (first free from 100), so two
 addresses can never share a class. The old `100 + (last octet % 100)` scheme
@@ -198,10 +205,13 @@ expiry, finds nothing due and is a no-op; it never re-arms itself.
 | Path | Content |
 |---|---|
 | `config/schema.version` | schema marker (1) |
-| `config/settings.conf` | `interval`, `allow_replace_foreign` |
+| `config/settings.conf` | `interval`, `allow_replace_foreign`, `strict_dual_stack` |
 | `data/global.conf` | `LIMIT_KPS`, `LIMIT_KBIT`, `IFACE`, `MODE`, `TS` |
 | `data/devices.conf` | `id\|ip\|mac\|state\|iface\|policy\|quota\|last_seen` |
 | `data/qos.devices` | `ip\|kbps\|classid\|iface\|ts` |
+| `data/qos.devices.v6` | `addr\|kbps\|classid\|iface\|mac\|ts` |
+| `data/qos.devices.up.v6` | `addr\|kbps\|prio\|iface\|mac\|ts` |
+| `data/devices.v6` | `mac\|addr\|last_seen` |
 | `data/qos.owner` | `iface`, `root`, `kind` |
 | `data/qos.fq_codel` | `supported`, `ts` of the last leaf-probe outcome |
 | `data/qos.error` | last failure message |
@@ -342,12 +352,12 @@ checkout; `tests/test_file_modes.sh` stages a fake installed module root
 and runs the checks there with the checks enabled.
 
 ## Extension points
-
+  - Full IPv6 per-device shaping — shipped (see the IPv6 section below);
+  what is still open is on-device verification of the capability probe
+  and of the upload direction under the IPA-offload verdict.
 - Per-device byte accounting: done in V2-A (`analytics.devices`, keyed by
   MAC). Quotas (V2-B) and weekly history (V2-C) build on those counters;
   never relabel interface totals as per-device usage.
-- Full IPv6 per-device shaping (`protocol ipv6`, `match ip6 dst`) — see the
-  IPv6 section below; detection and warning only in v1.3.3-mv1.
 - Quota enforcement on top of the accounting counters (the device table already
   has a `quota` column).
 - Native netlink backend to drop the `tc` binary dependency.
@@ -372,9 +382,18 @@ A plain ingress qdisc the module installed itself keeps `parent ffff:`:
 tc qdisc add dev <if> handle ffff: ingress          # only when no hook exists
 tc filter add dev <if> ingress protocol ip prio 999 u32 match u32 0 0 \
     police rate <kbps>kbit burst <bytes> drop       # shared clsact hook
+tc filter add dev <if> ingress protocol ipv6 prio 999 u32 match u32 0 0 \
+    police rate <kbps>kbit burst <bytes> drop       # IPv6 catch-all, same prio
 tc filter add dev <if> ingress protocol ip prio <10..99> u32 \
     match ip src <device>/32 police rate <kbps>kbit burst <bytes> drop
+tc filter add dev <if> ingress protocol ipv6 prio <10..99> u32 \
+    match ip6 src <ipv6>/128 police rate <kbps>kbit burst <bytes> drop
 ```
+
+Upload is capped per protocol, not per device: the IPv4 and IPv6 police
+nodes at one prio each enforce the policy rate independently, so a device
+using both protocols can upload up to twice the rate in total. The
+download side has no such asymmetry — both protocols share one HTB class.
 
 `scgkeg_set_ingress_parent()` resolves the selector per interface, and every
 ingress filter command (install, verify, delete, status, doctor probe,
@@ -441,26 +460,78 @@ holds: packets counted in the class at or below the limit. A "holding"
 verdict with a stale IPA line and no restart warning is still only as good
 as the window it measured.
 
-## IPv6: detected and warned about, not shaped (v1.3.3-mv1)
+## IPv6: dual-stack shaping (V2-F, Unreleased)
 
-Every limit this module installs matches IPv4 only (`protocol ip`,
-`match ip dst` / `match ip src`). A client with a global IPv6 address can
-therefore bypass its limit entirely, and nothing in the UI may pretend
-otherwise.
+Limits are dual-stack. Every device limit installs an IPv6 sibling filter
+next to its IPv4 filter, in both directions:
 
-What v1.3.3-mv1 does instead:
+- **Download:** one IPv6 filter per known global IPv6 address of the
+  device, `protocol ipv6 prio <xx> u32 match ip6 dst <addr>/128`, at the
+  same prio and pointing at the same HTB class as the IPv4 filter. IPv4
+  and IPv6 download therefore share one cap: the two protocols together
+  cannot exceed the device rate. The global download limit needs no extra
+  work — the HTB default class already caps IPv6 download in aggregate.
+- **Upload:** one police node per protocol at the same prio (10–99), each
+  at the policy rate, plus a second catch-all police filter
+  `protocol ipv6 prio 999 u32 match u32 0 0` at the global rate. Upload is
+  therefore capped **per protocol**: a device using both protocols can
+  upload up to twice the rate in total. This is inherent to police nodes
+  (there is no shared queue to police against) and is reported honestly,
+  not split `R/2` per protocol.
 
-- `hotspot.sh` already records IPv6 neighbours in `clients.snapshot` with
-  a family marker; `scgkeg_ipv6_unshaped()` (common.sh) lists the global
-  ones — link-local `fe80::/10` and `::1` are excluded, they cannot carry
-  internet traffic.
-- `doctor.sh` warns `ipv6-unshaped` when such a client is connected, and
-  `qos_engine.sh status` prints the same warning with the addresses.
-- The WebUI devices hint says IPv6 traffic is not shaped.
+Discovery follows the address **set** per MAC, not one address: the
+neighbour snapshot (`clients.snapshot`, family marker) is the source of
+truth, `device_manager.sh refresh` records the current set in
+`data/devices.v6` (`mac|addr|last_seen`), and `reconcile()` follows it
+like IPv4 MAC→IP rebinding — a rotated privacy address gets a filter,
+a rotated-away one loses it, and the IPv4 filter is never touched by a
+v6 change. Device identity stays the MAC; IPv4 remains the primary key
+for timers and `devices.conf`. A privacy-address rotation leaves up to
+one supervisor tick plus neighbour-table detection lag of unshaped IPv6;
+the tick is not shortened for this.
 
-What it does not do, deliberately: install an opt-in IPv6 filter. The `tc`
-test double prints every filter as `protocol ip` and cannot distinguish an
-`ip6` match, so a `protocol ipv6` filter would ship with no mock coverage
-and could break the IPv4 path it shares. Full IPv6 shaping needs a mock
-that models `ip6` filters (and a real-device check that the phone's `tc`
-accepts `match ip6 dst`), and stays open.
+Only global unicast addresses count (`2000::/3`). Link-local `fe80::/10`,
+`::1`, ULA `fc00::/7` and multicast `ff00::/8` are excluded by one
+predicate (`scgkeg_ipv6_global()`), used by detection, shaping and the
+doctor alike. All addresses are stored and compared in fully expanded
+lowercase form, so one address written two ways is never two addresses.
+
+**Capability gate.** Whether `tc` ss171113 / kernel 4.14.357 accepts
+`match ip6 dst/src` at all is unestablished on the reference device, so
+every IPv6 install is gated by a live probe (`scgkeg_tc_ipv6()`):
+it installs a throwaway `protocol ipv6` filter matching only the
+documentation address `2001:db8::1` (RFC 3849, never real traffic),
+verifies it, and deletes it, recording the exact `tc` stderr on failure.
+On probe failure IPv4 proceeds untouched, IPv6 filters are never
+attempted, and the state is reported as `ipv6-unsupported` — distinct
+from `ipv6-unshaped` (an address exists with no filter). The probe runs
+only when a device actually has a global IPv6 address, so IPv4-only
+applies make no extra `tc` calls.
+
+**Coverage is computed live**, from the snapshot plus a kernel read-back,
+never from a stored claim. `status()` prints a per-device coverage line
+(`full` / `PARTIAL` / `unsupported` / `unknown`); the doctor reports
+`ipv6-shaped`, `ipv6-unshaped` or `ipv6-unsupported` as three distinct
+states; `proof.sh` names an uncovered address as an IPv6 bypass the
+class counters cannot see (download class counters aggregate both
+protocols, so a "holding" download verdict says nothing about an
+uncovered address).
+
+**Strict Dual-Stack Enforcement** (`strict_dual_stack=1` in
+`settings.conf`, default off) is reporting and admission, not a
+fail-closed apply: a device is reported fully limited only when every
+protocol it uses is shaped, the doctor promotes `ipv6-unshaped` to a
+failure, and a partial apply never prints a bare "Applied" success.
+A failed IPv6 address leaves its verified siblings installed and
+recorded; only the failed address is uncovered and retried by reconcile,
+and the IPv4 limit is never touched by an IPv6 failure.
+
+**Open, still unverified on device** (device testing is paused): whether
+the hotspot assigns global IPv6 at all; the exact `tc filter show`
+rendering of an `ip6` match; whether a pref-scoped `filter del` without
+a protocol removes one protocol or both (the engine always deletes with
+protocol + match, so it does not depend on the answer); whether the
+kernel actually matches `ip6` (install success is not proof); and IPv6
+upload enforcement, which waits for the IPA-offload verdict — the same
+bypass that defeats IPv4 upload policing would defeat IPv6 upload
+policing.

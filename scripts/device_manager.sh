@@ -55,6 +55,8 @@ scgkeg_init_state || exit 1
 
 CLIENTS_FILE="$SCGKEG_DATA_DIR/clients.snapshot"
 DEVICES_FILE="$SCGKEG_DATA_DIR/devices.conf"
+DEVICES_V6_FILE="$SCGKEG_DATA_DIR/devices.v6"
+BIND_FILE="$SCGKEG_DATA_DIR/device.bind"
 QOS_DEVICES="$SCGKEG_DATA_DIR/qos.devices"
 TMP_FILE="$SCGKEG_RUN_DIR/devices.$$"
 
@@ -69,9 +71,21 @@ identity_for() {
 }
 
 # Policy text for an address, read from the QoS engine's own records so the
-# device list can never claim a limit that is not installed.
+# device list can never claim a limit that is not installed. A v6-only
+# lookup finds the same policy as the v4 lookup: the address belongs to a
+# MAC, and the MAC owns the policy.
 policy_for() {
     ip="$1"
+    case "$ip" in
+        *:*)
+            [ -f "$CLIENTS_FILE" ] && [ -f "$BIND_FILE" ] || { printf -- '-\n'; return 0; }
+            mac=$("$SCGKEG_AWK" -F'|' -v a="$ip" 'tolower($1) == tolower(a) { print tolower($2); exit }' "$CLIENTS_FILE" 2>/dev/null)
+            [ -n "$mac" ] || { printf -- '-\n'; return 0; }
+            kbps=$("$SCGKEG_AWK" -F'|' -v m="$mac" 'tolower($2) == m && $1 == "down" { print $3; exit }' "$BIND_FILE" 2>/dev/null)
+            if [ -n "$kbps" ]; then printf '%skps\n' "$kbps"; else printf -- '-\n'; fi
+            return 0
+            ;;
+    esac
     [ -f "$QOS_DEVICES" ] || { printf -- '-\n'; return 0; }
     kbps=$("$SCGKEG_AWK" -F'|' -v ip="$ip" '$1 == ip { print $2; exit }' "$QOS_DEVICES" 2>/dev/null)
     if [ -n "$kbps" ]; then printf '%skps\n' "$kbps"; else printf -- '-\n'; fi
@@ -84,19 +98,42 @@ refresh() {
     scgkeg_run "$HOTSPOT" reconcile >/dev/null 2>&1 || \
         { [ -f "$CLIENTS_FILE" ] || scgkeg_warn "hotspot discovery did not find an active interface"; }
     : > "$TMP_FILE" || return 1
+    : > "${TMP_FILE}.v6" || return 1
     now=$(scgkeg_now)
 
     if [ -f "$CLIENTS_FILE" ]; then
         while IFS='|' read -r ip mac state iface family; do
             [ -n "$ip" ] || continue
-            # IPv4 first: a client usually has both a v4 and a v6 neighbour
-            # entry, and the v4 address is the one a policy is keyed on.
-            [ "${family:-ipv4}" = "ipv6" ] && continue
+            # IPv6 rows do not get a device record of their own — one
+            # physical phone with both a v4 and a v6 neighbour entry
+            # stays a single record, keyed on its IPv4 address — but
+            # the device's current global IPv6 address SET is recorded
+            # alongside it in devices.v6 (mac|addr|last_seen, one row
+            # per address), so the engine can follow a rotating privacy
+            # address instead of assuming one address per device.
+            if [ "${family:-ipv4}" = "ipv6" ]; then
+                if scgkeg_ipv6_global "$ip" 2>/dev/null; then
+                    printf '%s|%s|%s\n' "$(printf '%s' "$mac" | tr 'A-Z' 'a-z')" \
+                        "$(scgkeg_normalise_ipv6 "$ip" 2>/dev/null || printf '%s' "$ip")" \
+                        "$now" >> "${TMP_FILE}.v6"
+                fi
+                continue
+            fi
             id=$(identity_for "$mac" "$ip")
             policy=$(policy_for "$ip")
             printf '%s|%s|%s|%s|%s|%s|%s|%s\n' \
                 "$id" "$ip" "$mac" "$state" "$iface" "$policy" "-" "$now" >> "$TMP_FILE"
         done < "$CLIENTS_FILE"
+    fi
+
+    if [ -s "${TMP_FILE}.v6" ]; then
+        "$SCGKEG_AWK" -F'|' '!seen[$1 FS $2]++' "${TMP_FILE}.v6" > "${TMP_FILE}.v6.dedup" 2>/dev/null && \
+            "$SCGKEG_MV" -f "${TMP_FILE}.v6.dedup" "${TMP_FILE}.v6" 2>/dev/null || true
+        "$SCGKEG_CHMOD" 0600 "${TMP_FILE}.v6" 2>/dev/null || true
+        "$SCGKEG_MV" -f "${TMP_FILE}.v6" "$DEVICES_V6_FILE" 2>/dev/null || true
+        "$SCGKEG_CHMOD" 0600 "$DEVICES_V6_FILE" 2>/dev/null || true
+    else
+        "$SCGKEG_RM" -f "${TMP_FILE}.v6" "$DEVICES_V6_FILE" 2>/dev/null || true
     fi
 
     if [ -f "$DEVICES_FILE" ]; then

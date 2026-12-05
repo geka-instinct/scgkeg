@@ -195,8 +195,10 @@ rm -f "$TC_STATE/ingressfilters.wlan1" "$TC_STATE/calls"
 run_script qos_engine.sh apply-global-up 256 wlan1 >/dev/null 2>&1 && pass "shared-clsact global upload applied" || fail "shared-clsact global upload failed"
 run_script qos_engine.sh apply-device-up 192.168.43.5 128 wlan1 >/dev/null 2>&1 && pass "shared-clsact device upload applied" || fail "shared-clsact device upload failed"
 run_script qos_engine.sh apply-device-up 192.168.43.6 64 wlan1 >/dev/null 2>&1 && pass "shared-clsact second device upload applied" || fail "shared-clsact second device upload failed"
-up_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && up_count=$(grep -c police "$TC_STATE/ingressfilters.wlan1" || true)
-assert_eq "$up_count" "3" "global plus two device police filters installed on clsact"
+up_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && up_count=$(grep -c "protocol ip .*police" "$TC_STATE/ingressfilters.wlan1" || true)
+assert_eq "$up_count" "3" "global plus two device IPv4 police filters installed on clsact"
+up6_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && up6_count=$(grep -c "protocol ipv6 .*police" "$TC_STATE/ingressfilters.wlan1" || true)
+assert_eq "$up6_count" "1" "the IPv6 global catch-all is installed alongside the IPv4 one"
 
 rm -f "$TC_STATE/calls"
 run_script qos_engine.sh clear-global-up >/dev/null 2>&1 && pass "clear-global-up succeeds on shared clsact" || fail "clear-global-up failed on shared clsact"
@@ -234,6 +236,10 @@ grep -q 'qdisc del dev wlan1 ingress' "$TC_STATE/calls" \
 [ -f "$STATE/data/qos.devices.up" ] && fail "device upload records survived cleanup on shared clsact" || pass "device upload records removed by cleanup on shared clsact"
 
 # --- a re-apply leaves exactly one node at the pref -----------------------
+# The capability probe is pinned on for the upload tests below, so the IPv6
+# catch-all behaviour is deterministic instead of depending on whatever
+# root qdisc the earlier tests left behind.
+export SCGKEG_TC_IPV6_OVERRIDE=1
 # `filter replace` without a handle creates a NEW u32 node per apply
 # instead of replacing the old one (diag 20261204-094003: three pref-999
 # police nodes, 256/256/1024, kernel enforcing the oldest while the
@@ -246,8 +252,10 @@ rm -f "$TC_STATE/ingressfilters.wlan1" "$TC_STATE/calls" "$STATE/data/qos.owner.
 run_script qos_engine.sh apply-global-up 256 wlan1 >/dev/null 2>&1 && pass "first upload apply works" || fail "first upload apply failed"
 run_script qos_engine.sh apply-global-up 256 wlan1 >/dev/null 2>&1 && pass "second upload apply works" || fail "second upload apply failed"
 run_script qos_engine.sh apply-global-up 1024 wlan1 >/dev/null 2>&1 && pass "third upload apply works" || fail "third upload apply failed"
-up_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && up_count=$(grep -c "pref 999" "$TC_STATE/ingressfilters.wlan1" || true)
-assert_eq "$up_count" "1" "three upload applies leave exactly one pref-999 node"
+up_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && up_count=$(grep -c "protocol ip pref 999" "$TC_STATE/ingressfilters.wlan1" || true)
+assert_eq "$up_count" "1" "three upload applies leave exactly one IPv4 pref-999 node"
+up6_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && up6_count=$(grep -c "protocol ipv6 pref 999" "$TC_STATE/ingressfilters.wlan1" || true)
+assert_eq "$up6_count" "1" "three upload applies leave exactly one IPv6 pref-999 node (one node per protocol at the shared prio)"
 assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "1024Kbit" "the one remaining node carries the newest rate"
 assert_not_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "256Kbit" "no stale node survives a re-apply"
 # The same stacking happened on the download side (four identical nodes

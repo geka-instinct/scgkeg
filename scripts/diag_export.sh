@@ -243,6 +243,8 @@ for iface in $ifaces; do
     diag_run "tc class dev $iface" "$SCGKEG_TC" class show dev "$iface"
     diag_run "tc filter dev $iface (egress)" "$SCGKEG_TC" filter show dev "$iface"
     diag_run "tc filter dev $iface (ingress)" "$SCGKEG_TC" filter show dev "$iface" ingress
+    diag_run "tc filter dev $iface protocol ipv6 (egress)" "$SCGKEG_TC" filter show dev "$iface" protocol ipv6
+    diag_run "tc filter dev $iface protocol ipv6 (ingress)" "$SCGKEG_TC" filter show dev "$iface" ingress protocol ipv6
     # The counters, not just the listing: without `tc -s filter ... ingress`
     # a diag cannot tell a bypassed police filter from a broken rate — the
     # 2026-12-04 upload test (256 kbit/s installed, fast.com read 5.8 Mbps)

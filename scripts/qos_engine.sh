@@ -85,6 +85,19 @@ trap 'qos_cleanup_exit' EXIT INT TERM HUP
 
 POLICY_FILE="$SCGKEG_DATA_DIR/global.conf"
 DEVICE_FILE="$SCGKEG_DATA_DIR/qos.devices"
+# IPv6 siblings of the device records above, one row per address:
+#   qos.devices.v6:    addr|kbps|classid|iface|mac|ts (download filter)
+#   qos.devices.up.v6: addr|kbps|prio|iface|mac|ts   (upload police)
+# A device has one IPv4 address but a SET of IPv6 addresses (stable SLAAC
+# plus rotating privacy addresses), so the set lives in its own files
+# instead of being folded into the single-IP device.bind record. The
+# download filter for every address points at the same HTB class, so
+# IPv4+IPv6 download share one cap; upload is policed per protocol, so
+# IPv4 and IPv6 upload can each reach the rate (2x in total) — that
+# asymmetry is inherent to the two mechanisms and is documented, not
+# hidden. See docs/ARCHITECTURE.md.
+DEVICE_V6_FILE="$SCGKEG_DATA_DIR/qos.devices.v6"
+DEVICE_UP_V6_FILE="$SCGKEG_DATA_DIR/qos.devices.up.v6"
 OWNER_FILE="$SCGKEG_DATA_DIR/qos.owner"
 ERROR_FILE="$SCGKEG_DATA_DIR/qos.error"
 # V2-K: structured "limit lost" events, one line per loss
@@ -115,6 +128,17 @@ clear_error() (
     "$SCGKEG_RM" -f "$ERROR_FILE" 2>/dev/null || true
 )
 
+# Record a partial-IPv6-coverage note where the WebUI/status can show it,
+# without failing the command that just succeeded. Used only under Strict
+# Dual-Stack Enforcement: the IPv4 limit is installed, but the device is
+# not fully limited, and the apply must not print a bare success. The note
+# is overwritten by the next success or failure, like any last-error line.
+note_partial_ipv6() (
+    printf '%s\n' "$*" > "${ERROR_FILE}.new" 2>/dev/null || true
+    "$SCGKEG_MV" -f "${ERROR_FILE}.new" "$ERROR_FILE" 2>/dev/null || true
+    scgkeg_log "WARNING: $*"
+)
+
 capabilities() (
     if scgkeg_tc_resolve; then tc_ok=1; else tc_ok=0; fi
     printf 'tc_available=%s\n' "$tc_ok"
@@ -131,6 +155,21 @@ capabilities() (
     printf 'tc_ingress=%s\n' "$SCGKEG_TC_HTB"
     printf 'tc_fq_codel=%s\n' "$(fq_codel_capability_text)"
     printf 'upload_mode=ingress-police\n'
+    # tc_ipv6 is the live capability probe (common.sh): 1 when this tc and
+    # kernel accept `match ip6` filters, 0 when they reject them, unknown
+    # when the probe could not run (no htb root and no ingress hook).
+    cap_iface=$(iface_from_state 2>/dev/null || true)
+    cap_ipv6=unknown
+    if [ -n "$cap_iface" ]; then
+        if scgkeg_tc_ipv6 "$cap_iface" 2>/dev/null; then
+            cap_ipv6=1
+        else
+            cap_rc=$?
+            [ "$cap_rc" = "1" ] && cap_ipv6=0 || cap_ipv6=unknown
+        fi
+    fi
+    printf 'tc_ipv6=%s\n' "$cap_ipv6"
+    [ "$cap_ipv6" = "0" ] && printf 'tc_ipv6_error=%s\n' "${SCGKEG_TC_IPV6_ERROR:-probe failed}"
 )
 
 require_tc() {
@@ -503,7 +542,7 @@ clear_global() (
         }
         scgkeg_log "global QoS removed: iface=$iface"
     fi
-    "$SCGKEG_RM" -f "$OWNER_FILE" "$POLICY_FILE" "$DEVICE_FILE" "$ERROR_FILE" 2>/dev/null || true
+    "$SCGKEG_RM" -f "$OWNER_FILE" "$POLICY_FILE" "$DEVICE_FILE" "$DEVICE_V6_FILE" "$ERROR_FILE" 2>/dev/null || true
     clear_limit_lost global
     return 0
 )
@@ -565,30 +604,40 @@ kind=ingress"
 
 # tc prints the filter slot as "pref" and the police rate as e.g. "512Kbit";
 # accept either spelling of the slot so this survives iproute2 wording changes.
+# The third argument names the protocol (default `ip`): the IPv6 catch-all
+# shares prio 999 with the IPv4 one, so the rate check must look at the
+# node of its own protocol. Real tc prints the police action on the
+# continuation line after the `filter ... pref N` line, while the test mock
+# prints the whole node on one line; the awk tracks the protocol of the
+# current filter block, so both layouts work.
 ingress_global_matches() (
     iface="$1"
     kbps="$2"
+    proto="${3:-ip}"
     scgkeg_set_ingress_parent "$iface"
     # shellcheck disable=SC2086
     listing=$(scgkeg_tc filter show dev "$iface" $SCGKEG_INGRESS_PARENT 2>/dev/null | scgkeg_strip_noise)
     [ -n "$listing" ] || return 1
-    printf '%s\n' "$listing" | "$SCGKEG_GREP" -Eqi "(pref|prio)[[:space:]]+$SCGKEG_INGRESS_GLOBAL_PRIO([[:space:]]|$)" || return 1
-    printf '%s\n' "$listing" | "$SCGKEG_AWK" -v want="$kbps" '
-        BEGIN { ok = 1 }
-        {
-            for (i = 1; i < NF; i++) {
-                if ($i == "rate") {
-                    text = tolower($(i + 1))
-                    value = text
-                    sub(/[^0-9.].*$/, "", value)
-                    mult = 1
-                    if (text ~ /mbit|mbps/) mult = 1000
-                    if (text ~ /gbit|gbps/) mult = 1000000
-                    if (value != "" && (value * mult) + 0.5 >= want - 1 && (value * mult) - 0.5 <= want + 1) { ok = 0 }
-                }
+    printf '%s\n' "$listing" | "$SCGKEG_AWK" -v want="$kbps" -v proto="$proto" -v prio="$SCGKEG_INGRESS_GLOBAL_PRIO" '
+        /^filter / {
+            cur = ""; pr = ""
+            for (i = 1; i <= NF; i++) {
+                if ($i == "pref" || $i == "prio") cur = $(i + 1)
+                if ($i == "protocol") pr = $(i + 1)
             }
         }
-        END { exit ok }
+        /rate/ && cur == prio && pr == proto {
+            for (i = 1; i < NF; i++) if ($i == "rate") {
+                text = tolower($(i + 1))
+                value = text
+                sub(/[^0-9.].*$/, "", value)
+                mult = 1
+                if (text ~ /mbit|mbps/) mult = 1000
+                if (text ~ /gbit|gbps/) mult = 1000000
+                if (value != "" && (value * mult) + 0.5 >= want - 1 && (value * mult) - 0.5 <= want + 1) { found = 1 }
+            }
+        }
+        END { exit found ? 0 : 1 }
     '
 )
 
@@ -618,6 +667,19 @@ install_global_up_filter() (
         police rate "${kbps}kbit" burst "$burst" drop 2>"$ERROR_FILE"
 )
 
+# The IPv6 catch-all: same prio 999, same rate, `protocol ipv6`. It is a
+# second police node, not a second limit: upload is policed per protocol,
+# so the global upload cap is R per protocol (2R in total) — see the
+# file header comment on DEVICE_V6_FILE.
+install_global_up_filter6() (
+    iface="$1"; kbps="$2"; burst="$3"
+    scgkeg_set_ingress_parent "$iface"
+    # shellcheck disable=SC2086
+    scgkeg_tc filter add dev "$iface" $SCGKEG_INGRESS_PARENT protocol ipv6 \
+        prio "$SCGKEG_INGRESS_GLOBAL_PRIO" u32 match u32 0 0 \
+        police rate "${kbps}kbit" burst "$burst" drop 2>"$ERROR_FILE"
+)
+
 install_device_up_filter() (
     iface="$1"; prio="$2"; address="$3"; kbps="$4"; burst="$5"
     scgkeg_set_ingress_parent "$iface"
@@ -627,21 +689,41 @@ install_device_up_filter() (
         police rate "${kbps}kbit" burst "$burst" drop 2>"$ERROR_FILE"
 )
 
-# True when the catch-all pref holds exactly one police node and it
-# carries the requested rate. The old check (any node matches) passed
-# with three stacked nodes while the kernel enforced the oldest.
+# The IPv6 sibling of a per-device upload police filter: same prio, same
+# rate, `match ip6 src <addr>/128`.
+install_device_up_filter6() (
+    iface="$1"; prio="$2"; address="$3"; kbps="$4"; burst="$5"
+    scgkeg_set_ingress_parent "$iface"
+    # shellcheck disable=SC2086
+    scgkeg_tc filter add dev "$iface" $SCGKEG_INGRESS_PARENT protocol ipv6 \
+        prio "$prio" u32 match ip6 src "$address"/128 \
+        police rate "${kbps}kbit" burst "$burst" drop 2>"$ERROR_FILE"
+)
+
+# True when the catch-all pref holds exactly one police node of PROTOCOL
+# and it carries the requested rate. The old check (any node matches)
+# passed with three stacked nodes while the kernel enforced the oldest.
 ingress_global_single() (
-    iface="$1"; kbps="$2"
-    [ "$(scgkeg_ingress_police_count "$iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" 2>/dev/null)" = "1" ] || return 1
-    ingress_global_matches "$iface" "$kbps"
+    iface="$1"; kbps="$2"; proto="${3:-ip}"
+    [ "$(scgkeg_ingress_police_count "$iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" "$proto" 2>/dev/null)" = "1" ] || return 1
+    ingress_global_matches "$iface" "$kbps" "$proto"
 )
 
 # True when the device pref holds exactly one police node, it matches the
-# device address, and it carries the requested rate.
+# device address, and it carries the requested rate. For IPv6 the count
+# is per address: a device with two IPv6 addresses has two nodes at one
+# prio by design.
 ingress_device_single() (
-    iface="$1"; prio="$2"; address="$3"; kbps="$4"
-    [ "$(scgkeg_ingress_police_count "$iface" "$prio" 2>/dev/null)" = "1" ] || return 1
-    rate=$(scgkeg_ingress_first_rate_kbit "$iface" "$prio" 2>/dev/null || true)
+    iface="$1"; prio="$2"; address="$3"; kbps="$4"; proto="${5:-ip}"
+    if [ "$proto" = "ipv6" ]; then
+        [ "$(scgkeg_ingress_police_count_for_ip "$iface" "$prio" "$address/128" ipv6 2>/dev/null)" = "1" ] || return 1
+        rate=$(scgkeg_ingress_first_rate_kbit "$iface" "$prio" ipv6 2>/dev/null || true)
+        [ -n "$rate" ] && [ "$rate" = "$kbps" ] || return 1
+        scgkeg_ingress_has_ip6 "$iface" "$prio" "$address" 2>/dev/null
+        return $?
+    fi
+    [ "$(scgkeg_ingress_police_count "$iface" "$prio" ip 2>/dev/null)" = "1" ] || return 1
+    rate=$(scgkeg_ingress_first_rate_kbit "$iface" "$prio" ip 2>/dev/null || true)
     [ -n "$rate" ] && [ "$rate" = "$kbps" ] || return 1
     scgkeg_set_ingress_parent "$iface"
     # shellcheck disable=SC2086
@@ -701,6 +783,26 @@ apply_global_up() (
         fi
     fi
 
+    # IPv6 catch-all, same prio and rate, installed after the IPv4 node is
+    # verified. A v6 failure rolls back only the v6 node: the verified IPv4
+    # catch-all above stays in place and the apply still succeeds, with the
+    # gap logged and reported — never a silent IPv4-only limit, and never a
+    # failed IPv4 apply because IPv6 could not be installed.
+    up_v6=unknown
+    if scgkeg_tc_ipv6 "$iface"; then
+        scgkeg_ingress_del "$iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" ipv6 2>/dev/null || true
+        if install_global_up_filter6 "$iface" "$kbps" "$burst" && ingress_global_single "$iface" "$kbps" ipv6; then
+            up_v6=full
+        else
+            scgkeg_ingress_del "$iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" ipv6 2>/dev/null || true
+            up_v6=partial-ipv6
+            scgkeg_log "WARNING: IPv6 upload catch-all could not be installed on $iface; global upload is IPv4-only"
+        fi
+    else
+        [ "$?" = "1" ] && up_v6=unsupported || up_v6=unknown
+        scgkeg_log "IPv6 upload catch-all not installed on $iface (capability: $up_v6); global upload is IPv4-only"
+    fi
+
     save_owner_up "$iface" || { write_error "could not save upload ownership state"; return 1; }
     scgkeg_atomic_write "$POLICY_UP_FILE" "LIMIT_KPS=$kbps
 LIMIT_KBIT=${kbps}kbit
@@ -708,8 +810,13 @@ IFACE=$iface
 MODE=ingress-police
 TS=$(scgkeg_now)" || return 1
     clear_error
-    scgkeg_log "upload policy applied: iface=$iface rate=${kbps}kps mode=ingress-police"
-    printf 'Applied upload limit: %skbit/s on %s (ingress policing, excess dropped)\n' "$kbps" "$iface"
+    scgkeg_log "upload policy applied: iface=$iface rate=${kbps}kps mode=ingress-police ipv6=$up_v6"
+    case "$up_v6" in
+        full) printf 'Applied upload limit: %skbit/s on %s (ingress policing, excess dropped; IPv6 catch-all installed, fully limited)\n' "$kbps" "$iface" ;;
+        partial-ipv6) printf 'Applied upload limit: %skbit/s on %s (ingress policing, excess dropped; IPv6 catch-all NOT installed — IPv4 only)\n' "$kbps" "$iface" ;;
+        unsupported) printf 'Applied upload limit: %skbit/s on %s (ingress policing, excess dropped; IPv6 unsupported by this tc/kernel — IPv4 only)\n' "$kbps" "$iface" ;;
+        *) printf 'Applied upload limit: %skbit/s on %s (ingress policing, excess dropped; IPv6 capability unknown — IPv4 only)\n' "$kbps" "$iface" ;;
+    esac
     return 0
 )
 
@@ -767,6 +874,14 @@ remove_owned_upload_filters() (
                 write_error "failed to delete upload police filter prio $dprio for $dip on $dif: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
                 return 1
             }
+            # The IPv6 sibling shares the prio: a pref-scoped delete that
+            # names only one protocol would leave the other behind, and
+            # the verification below (any protocol at the prio) would
+            # then fail the removal.
+            scgkeg_ingress_del "$dif" "$dprio" ipv6 2>"$ERROR_FILE" || {
+                write_error "failed to delete IPv6 upload police filter prio $dprio for $dip on $dif: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
+                return 1
+            }
         done < "$DEVICE_UP_FILE"
     fi
     if [ -n "$owner" ] && scgkeg_iface_exists "$owner" && ingress_present "$owner"; then
@@ -776,6 +891,10 @@ remove_owned_upload_filters() (
         if printf '%s\n' "$listing" | "$SCGKEG_GREP" -Eqi "(pref|prio)[[:space:]]+$SCGKEG_INGRESS_GLOBAL_PRIO([[:space:]]|$)"; then
             scgkeg_ingress_del "$owner" "$SCGKEG_INGRESS_GLOBAL_PRIO" 2>"$ERROR_FILE" || {
                 write_error "failed to delete upload police filter prio $SCGKEG_INGRESS_GLOBAL_PRIO on $owner: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
+                return 1
+            }
+            scgkeg_ingress_del "$owner" "$SCGKEG_INGRESS_GLOBAL_PRIO" ipv6 2>"$ERROR_FILE" || {
+                write_error "failed to delete IPv6 upload police filter prio $SCGKEG_INGRESS_GLOBAL_PRIO on $owner: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
                 return 1
             }
         fi
@@ -833,7 +952,7 @@ clear_global_up() (
             return 1
         fi
     fi
-    "$SCGKEG_RM" -f "$OWNER_UP_FILE" "$POLICY_UP_FILE" "$DEVICE_UP_FILE" 2>/dev/null || true
+    "$SCGKEG_RM" -f "$OWNER_UP_FILE" "$POLICY_UP_FILE" "$DEVICE_UP_FILE" "$DEVICE_UP_V6_FILE" 2>/dev/null || true
     clear_limit_lost upload
     return 0
 )
@@ -859,6 +978,162 @@ device_up_alloc_prio() (
         prio=$((prio + 1))
     done
     return 1
+)
+
+# --- IPv6 per-device shaping ----------------------------------------------
+# A device limit is installed for the IPv4 address and, when the tc/kernel
+# accepts `match ip6` filters, for every known global IPv6 address of the
+# same MAC. Download: one filter per address, all pointing at the same HTB
+# class, so IPv4+IPv6 download share one cap. Upload: one police node per
+# address at the same prio, each at the device rate — policing holds no
+# shared state, so upload is R per protocol (2R in total). That asymmetry
+# is inherent to the two mechanisms and is documented, not hidden.
+#
+# Every helper in this section prints a coverage word and returns 0: the
+# IPv4 limit is installed and verified before any of this runs, and an
+# IPv6 failure must never fail the IPv4 apply. A failure leaves only that
+# address uninstalled — the verified IPv4 limit and any verified IPv6
+# siblings stand, and the follow pass in reconcile() retries the missing
+# address next cycle. Coverage words:
+#   full | partial-ipv6 | unsupported | unknown | none
+# `none` means the device has no known global IPv6 address (or no MAC to
+# look one up by): there is nothing to shape, and the apply made no extra
+# tc call at all — not even the probe.
+
+# Rewrite the IPv6 record file for one device slot (classid for download,
+# prio for upload): drop every row for that slot on that interface, then
+# append one row per installed address. Records are
+# addr|kbps|slot|iface|mac|ts, 0600, atomic rename.
+write_device_v6_records() (
+    file="$1"; slot="$2"; iface="$3"; mac="$4"; kbps="$5"; addrs="$6"
+    temp="${file}.new.$$"
+    if [ -f "$file" ]; then
+        "$SCGKEG_AWK" -F'|' -v s="$slot" -v f="$iface" '$3 != s || $4 != f' "$file" > "$temp" 2>/dev/null || : > "$temp"
+    else
+        : > "$temp"
+    fi
+    now=$(scgkeg_now)
+    for w_addr in $addrs; do
+        printf '%s|%s|%s|%s|%s|%s\n' "$w_addr" "$kbps" "$slot" "$iface" "$mac" "$now" >> "$temp"
+    done
+    "$SCGKEG_CHMOD" 0600 "$temp" 2>/dev/null || true
+    "$SCGKEG_MV" -f "$temp" "$file" 2>/dev/null
+    [ -s "$file" ] || "$SCGKEG_RM" -f "$file" 2>/dev/null
+)
+
+# Drop every IPv6 record for one slot on one interface.
+drop_device_v6_records() (
+    file="$1"; slot="$2"; iface="$3"
+    [ -f "$file" ] || return 0
+    temp="${file}.new.$$"
+    "$SCGKEG_AWK" -F'|' -v s="$slot" -v f="$iface" '$3 != s || $4 != f' "$file" > "$temp" 2>/dev/null || { "$SCGKEG_RM" -f "$temp" 2>/dev/null; return 1; }
+    "$SCGKEG_MV" -f "$temp" "$file" 2>/dev/null || return 1
+    [ -s "$file" ] || "$SCGKEG_RM" -f "$file" 2>/dev/null
+    return 0
+)
+
+# Install one IPv6 download filter for ADDRESS at PRIO pointing at
+# CLASSID, delete-then-add, verified by read-back.
+install_device_v6_filter() (
+    iface="$1"; prio="$2"; address="$3"; classid="$4"
+    scgkeg_egress_v6_del "$iface" "$prio" "$address" 2>/dev/null || true
+    if ! scgkeg_tc filter add dev "$iface" parent "$SCGKEG_ROOT_HANDLE" protocol ipv6 prio "$prio" u32 \
+        match ip6 dst "$address"/128 flowid "$classid" 2>>"$ERROR_FILE"; then
+        return 1
+    fi
+    scgkeg_filter_has_ip "$iface" "$SCGKEG_ROOT_HANDLE" "$address" "$classid" ipv6 || return 1
+    [ "$(scgkeg_egress_filter_count_for_ip "$iface" "$prio" "$address/128" ipv6 2>/dev/null)" = "1" ] || return 1
+    return 0
+)
+
+# Install the IPv6 download siblings for one device limit. Prints the
+# coverage word.
+apply_device_v6() (
+    iface="$1"; address="$2"; minor="$3"; classid="$4"; kbps="$5"
+    mac=$(bind_mac_for_ip "$address" 2>/dev/null || true)
+    [ -n "$mac" ] || { printf 'none\n'; return 0; }
+    addrs=$(scgkeg_ipv6_addrs_for_mac "$mac" 2>/dev/null || true)
+    [ -n "$addrs" ] || { printf 'none\n'; return 0; }
+    if scgkeg_tc_ipv6 "$iface"; then
+        :
+    else
+        [ "$?" = "1" ] && { printf 'unsupported\n'; return 0; } || { printf 'unknown\n'; return 0; }
+    fi
+    installed=""; uncovered=""
+    for v6_addr in $addrs; do
+        if install_device_v6_filter "$iface" "$minor" "$v6_addr" "$classid"; then
+            installed="$installed $v6_addr"
+        else
+            uncovered="$uncovered $v6_addr"
+        fi
+    done
+    installed=$(printf '%s' "$installed" | "$SCGKEG_SED" 's/^ //')
+    uncovered=$(printf '%s' "$uncovered" | "$SCGKEG_SED" 's/^ //')
+    write_device_v6_records "$DEVICE_V6_FILE" "$classid" "$iface" "$mac" "$kbps" "$installed" || true
+    if [ -n "$uncovered" ]; then
+        scgkeg_log "WARNING: IPv6 download filter(s) could not be installed for $address (mac=$mac): $uncovered"
+        printf 'partial-ipv6\n'
+    else
+        printf 'full\n'
+    fi
+    return 0
+)
+
+# Install the IPv6 upload siblings for one device upload limit. Prints the
+# coverage word.
+apply_device_up_v6() (
+    iface="$1"; address="$2"; prio="$3"; kbps="$4"
+    mac=$(bind_mac_for_ip "$address" 2>/dev/null || true)
+    [ -n "$mac" ] || { printf 'none\n'; return 0; }
+    addrs=$(scgkeg_ipv6_addrs_for_mac "$mac" 2>/dev/null || true)
+    [ -n "$addrs" ] || { printf 'none\n'; return 0; }
+    if scgkeg_tc_ipv6 "$iface"; then
+        :
+    else
+        [ "$?" = "1" ] && { printf 'unsupported\n'; return 0; } || { printf 'unknown\n'; return 0; }
+    fi
+    burst=$(scgkeg_police_burst_bytes "$kbps")
+    installed=""; uncovered=""
+    for v6_addr in $addrs; do
+        scgkeg_ingress_v6_del "$iface" "$prio" "$v6_addr" 2>/dev/null || true
+        if install_device_up_filter6 "$iface" "$prio" "$v6_addr" "$kbps" "$burst" && \
+            ingress_device_single "$iface" "$prio" "$v6_addr" "$kbps" ipv6; then
+            installed="$installed $v6_addr"
+        else
+            scgkeg_ingress_v6_del "$iface" "$prio" "$v6_addr" 2>/dev/null || true
+            uncovered="$uncovered $v6_addr"
+        fi
+    done
+    installed=$(printf '%s' "$installed" | "$SCGKEG_SED" 's/^ //')
+    uncovered=$(printf '%s' "$uncovered" | "$SCGKEG_SED" 's/^ //')
+    write_device_v6_records "$DEVICE_UP_V6_FILE" "$prio" "$iface" "$mac" "$kbps" "$installed" || true
+    if [ -n "$uncovered" ]; then
+        scgkeg_log "WARNING: IPv6 upload filter(s) could not be installed for $address (mac=$mac): $uncovered"
+        printf 'partial-ipv6\n'
+    else
+        printf 'full\n'
+    fi
+    return 0
+)
+
+# Remove every IPv6 filter and record for one device slot (classid for
+# download, prio for upload) on one interface. The v4 removal that calls
+# this has already decided the slot is ours.
+remove_device_v6_slot() (
+    file="$1"; slot="$2"; iface="$3"; direction="$4"
+    [ -f "$file" ] || return 0
+    while IFS='|' read -r v6_addr _ v6_slot v6_iface _; do
+        [ -n "$v6_addr" ] || continue
+        [ "$v6_slot" = "$slot" ] || continue
+        [ "$v6_iface" = "$iface" ] || continue
+        if [ "$direction" = "up" ]; then
+            scgkeg_ingress_v6_del "$iface" "$slot" "$v6_addr" 2>/dev/null || true
+        else
+            scgkeg_egress_v6_del "$iface" "$slot" "$v6_addr" 2>/dev/null || true
+        fi
+    done < "$file"
+    drop_device_v6_records "$file" "$slot" "$iface" || true
+    return 0
 )
 
 apply_device_up() (
@@ -910,9 +1185,21 @@ apply_device_up() (
     "$SCGKEG_CHMOD" 0600 "$temp" 2>/dev/null || true
     "$SCGKEG_MV" -f "$temp" "$DEVICE_UP_FILE" 2>/dev/null || return 1
 
+    up_v6=$(apply_device_up_v6 "$iface" "$address" "$prio" "$kbps" 2>/dev/null || printf 'unknown')
     clear_error
-    scgkeg_log "device upload policy applied: ip=$address rate=${kbps}kps iface=$iface prio=$prio"
-    printf 'Applied upload limit: %skbit/s for %s on %s (police prio %s)\n' "$kbps" "$address" "$iface" "$prio"
+    scgkeg_log "device upload policy applied: ip=$address rate=${kbps}kps iface=$iface prio=$prio ipv6=$up_v6"
+    case "$up_v6" in
+        full) printf 'Applied upload limit: %skbit/s for %s on %s (police prio %s; IPv6 upload fully limited)\n' "$kbps" "$address" "$iface" "$prio" ;;
+        partial-ipv6)
+            printf 'Applied upload limit: %skbit/s for %s on %s (police prio %s; IPv6 upload PARTIAL — some global IPv6 addresses are not covered, see status)\n' "$kbps" "$address" "$iface" "$prio"
+            if scgkeg_strict_dual_stack; then
+                note_partial_ipv6 "IPv6 upload for $address is partially limited: some global IPv6 addresses have no police filter (see status)"
+            fi
+            ;;
+        unsupported) printf 'Applied upload limit: %skbit/s for %s on %s (police prio %s; IPv6 unsupported by this tc/kernel — IPv4 only)\n' "$kbps" "$address" "$iface" "$prio" ;;
+        unknown) printf 'Applied upload limit: %skbit/s for %s on %s (police prio %s; IPv6 capability unknown — IPv4 only)\n' "$kbps" "$address" "$iface" "$prio" ;;
+        *) printf 'Applied upload limit: %skbit/s for %s on %s (police prio %s)\n' "$kbps" "$address" "$iface" "$prio" ;;
+    esac
     return 0
 )
 
@@ -921,12 +1208,14 @@ remove_device_up() (
     scgkeg_valid_ipv4 "$address" || { write_error "per-device IPv4 address required: ${address:-<empty>}"; return 1; }
     [ -f "$DEVICE_UP_FILE" ] || return 0
     found=1
+    removed_prio=""; removed_iface=""
     temp="${DEVICE_UP_FILE}.new.$$"
     : > "$temp" || return 1
     while IFS='|' read -r dip dkbps dprio dif dts; do
         [ -n "$dip" ] || continue
         if [ "$dip" = "$address" ]; then
             found=0
+            removed_prio="$dprio"; removed_iface="$dif"
             if scgkeg_iface_exists "$dif"; then
                 scgkeg_ingress_del "$dif" "$dprio" 2>/dev/null || true
             fi
@@ -936,6 +1225,11 @@ remove_device_up() (
         fi
     done < "$DEVICE_UP_FILE"
     "$SCGKEG_MV" -f "$temp" "$DEVICE_UP_FILE" 2>/dev/null || return 1
+    if [ -n "$removed_prio" ] && [ -n "$removed_iface" ]; then
+        # The IPv6 siblings share the prio; remove them by address, then
+        # drop their records.
+        remove_device_v6_slot "$DEVICE_UP_V6_FILE" "$removed_prio" "$removed_iface" up || true
+    fi
     return "$found"
 )
 
@@ -1001,11 +1295,6 @@ apply_device() (
         write_error "failed to install device class $classid for $address: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
         return 1
     }
-    # IPv6 is deliberately not filtered here: the tc mock cannot cover a
-    # protocol ipv6 / match ip6 dst filter (it prints every filter as
-    # protocol ip), so an IPv6 filter would ship untested and could break
-    # the IPv4 path it shares. Detection and warning live in doctor.sh and
-    # in status(); full IPv6 shaping is still open (CHANGELOG).
     # Delete-then-add for the filter, like the upload side: a `filter
     # replace` without a handle appends a new u32 node (four identical
     # nodes at pref 101 were found on-device). The class itself is
@@ -1058,9 +1347,25 @@ apply_device() (
     "$SCGKEG_CHMOD" 0600 "$temp" 2>/dev/null || true
     "$SCGKEG_MV" -f "$temp" "$DEVICE_FILE" 2>/dev/null || return 1
 
+    # IPv6 siblings for the same device: one filter per known global IPv6
+    # address of its MAC, all pointing at the class above, so IPv4+IPv6
+    # download share one cap. Runs after the IPv4 limit is installed and
+    # verified, and never fails it.
+    dev_v6=$(apply_device_v6 "$iface" "$address" "$minor" "$classid" "$kbps" 2>/dev/null || printf 'unknown')
     clear_error
-    scgkeg_log "device QoS applied: ip=$address rate=${kbps}kps iface=$iface class=$classid"
-    printf 'Applied device limit: %skbit/s for %s on %s\n' "$kbps" "$address" "$iface"
+    scgkeg_log "device QoS applied: ip=$address rate=${kbps}kps iface=$iface class=$classid ipv6=$dev_v6"
+    case "$dev_v6" in
+        full) printf 'Applied device limit: %skbit/s for %s on %s (IPv6: fully limited)\n' "$kbps" "$address" "$iface" ;;
+        partial-ipv6)
+            printf 'Applied device limit: %skbit/s for %s on %s (IPv6: PARTIAL — some global IPv6 addresses are not covered, see status)\n' "$kbps" "$address" "$iface"
+            if scgkeg_strict_dual_stack; then
+                note_partial_ipv6 "IPv6 download for $address is partially limited: some global IPv6 addresses have no filter (see status)"
+            fi
+            ;;
+        unsupported) printf 'Applied device limit: %skbit/s for %s on %s (IPv6 unsupported by this tc/kernel — IPv4 only)\n' "$kbps" "$address" "$iface" ;;
+        unknown) printf 'Applied device limit: %skbit/s for %s on %s (IPv6 capability unknown — IPv4 only)\n' "$kbps" "$address" "$iface" ;;
+        *) printf 'Applied device limit: %skbit/s for %s on %s\n' "$kbps" "$address" "$iface" ;;
+    esac
     return 0
 )
 
@@ -1077,6 +1382,23 @@ reapply_devices() (
         scgkeg_tc filter del dev "$iface" parent "$SCGKEG_ROOT_HANDLE" prio "${dclass#1:}" u32 2>/dev/null || true
         scgkeg_tc filter add dev "$iface" parent "$SCGKEG_ROOT_HANDLE" protocol ip \
             prio "${dclass#1:}" u32 match ip dst "$dip"/32 flowid "$dclass" 2>/dev/null || true
+        # The IPv6 siblings point at the same class. Only when this
+        # device has a global IPv6 address at all — otherwise not even
+        # the capability probe runs, so a re-apply stays byte-identical
+        # to the pre-IPv6 behaviour for IPv4-only devices.
+        re_mac=$(bind_mac_for_ip "$dip" 2>/dev/null || true)
+        if [ -n "$re_mac" ]; then
+            re_addrs=$(scgkeg_ipv6_addrs_for_mac "$re_mac" 2>/dev/null || true)
+            if [ -n "$re_addrs" ] && scgkeg_tc_ipv6 "$iface"; then
+                re_installed=""
+                for re_addr in $re_addrs; do
+                    if install_device_v6_filter "$iface" "${dclass#1:}" "$re_addr" "$dclass" 2>/dev/null; then
+                        re_installed="$re_installed $re_addr"
+                    fi
+                done
+                write_device_v6_records "$DEVICE_V6_FILE" "$dclass" "$iface" "$re_mac" "$dkbps" "$(printf '%s' "$re_installed" | "$SCGKEG_SED" 's/^ //')" || true
+            fi
+        fi
         ensure_leaf_fq_codel "$iface" "$dclass"
     done < "$DEVICE_FILE"
     return 0
@@ -1087,12 +1409,14 @@ remove_device() (
     scgkeg_valid_ipv4 "$address" || { write_error "per-device IPv4 address required: ${address:-<empty>}"; return 1; }
     [ -f "$DEVICE_FILE" ] || return 0
     found=1
+    removed_class=""; removed_iface=""
     temp="${DEVICE_FILE}.new.$$"
     : > "$temp" || return 1
     while IFS='|' read -r dip dkbps dclass dif dts; do
         [ -n "$dip" ] || continue
         if [ "$dip" = "$address" ]; then
             found=0
+            removed_class="$dclass"; removed_iface="$dif"
             if scgkeg_iface_exists "$dif"; then
                 scgkeg_tc filter del dev "$dif" parent "$SCGKEG_ROOT_HANDLE" prio "${dclass#1:}" u32 2>/dev/null || true
                 scgkeg_tc class del dev "$dif" classid "$dclass" 2>/dev/null || true
@@ -1103,6 +1427,11 @@ remove_device() (
         fi
     done < "$DEVICE_FILE"
     "$SCGKEG_MV" -f "$temp" "$DEVICE_FILE" 2>/dev/null || return 1
+    if [ -n "$removed_class" ] && [ -n "$removed_iface" ]; then
+        # The IPv6 siblings point at the same class; remove them by
+        # address, then drop their records.
+        remove_device_v6_slot "$DEVICE_V6_FILE" "$removed_class" "$removed_iface" down || true
+    fi
     # The last device limit of a per-device-only tree: take the tree down too,
     # so nothing is left installed that no longer limits anything.
     if [ ! -s "$DEVICE_FILE" ] && \
@@ -1120,10 +1449,11 @@ cleanup() (
             if scgkeg_iface_exists "$dif"; then
                 scgkeg_tc filter del dev "$dif" parent "$SCGKEG_ROOT_HANDLE" prio "${dclass#1:}" u32 2>/dev/null || true
                 scgkeg_tc class del dev "$dif" classid "$dclass" 2>/dev/null || true
+                remove_device_v6_slot "$DEVICE_V6_FILE" "$dclass" "$dif" down || true
             fi
         done < "$DEVICE_FILE"
     fi
-    "$SCGKEG_RM" -f "$DEVICE_FILE" 2>/dev/null || true
+    "$SCGKEG_RM" -f "$DEVICE_FILE" "$DEVICE_V6_FILE" 2>/dev/null || true
     clear_global
     # Upload: Clear and Uninstall share remove_owned_upload_filters() as
     # the removal path. On a shared clsact hook the filters are removed
@@ -1138,11 +1468,11 @@ cleanup() (
             write_error "cleanup could not remove the module upload police filters from $up_iface; upload state kept"
             return 1
         fi
-        "$SCGKEG_RM" -f "$OWNER_UP_FILE" "$POLICY_UP_FILE" "$DEVICE_UP_FILE" 2>/dev/null || true
+        "$SCGKEG_RM" -f "$OWNER_UP_FILE" "$POLICY_UP_FILE" "$DEVICE_UP_FILE" "$DEVICE_UP_V6_FILE" 2>/dev/null || true
     else
         clear_global_up
     fi
-    "$SCGKEG_RM" -f "$DEVICE_FILE" "$ERROR_FILE" "$BIND_FILE" "$SCGKEG_DATA_DIR/timers.conf" "$EVENTS_FILE" 2>/dev/null || true
+    "$SCGKEG_RM" -f "$DEVICE_FILE" "$DEVICE_V6_FILE" "$DEVICE_UP_V6_FILE" "$ERROR_FILE" "$BIND_FILE" "$SCGKEG_DATA_DIR/timers.conf" "$EVENTS_FILE" 2>/dev/null || true
     return 0
 )
 
@@ -1286,6 +1616,173 @@ rebind_devices() (
         bind_write "$kind" "$mac" "$kbps" "$cur"
         scgkeg_log "device limit followed its device: mac=$mac ${applied} -> $cur (${kind}, ${kbps}kbit)"
     done
+    return 0
+)
+
+# Sync one device's IPv6 download filters with the snapshot: install the
+# filters for addresses present in the snapshot and missing from the
+# records, remove the filters for addresses that left the snapshot, and
+# rewrite the records to match what is actually installed. Runs the
+# capability probe only when the device has a global IPv6 address at all.
+reconcile_device_v6_down() (
+    iface="$1"; mac="$2"; classid="$3"; kbps="$4"
+    # No class, no filters: the class is the thing the filters point at,
+    # so a device whose class restore failed gets nothing installed for it
+    # until the class is back.
+    scgkeg_class_rate_ok "$iface" "$classid" "$kbps" 2>/dev/null || return 0
+    want=$(scgkeg_ipv6_addrs_for_mac "$mac" 2>/dev/null || true)
+    have=""
+    if [ -f "$DEVICE_V6_FILE" ]; then
+        have=$("$SCGKEG_AWK" -F'|' -v s="$classid" -v f="$iface" '$3 == s && $4 == f { print $1 }' "$DEVICE_V6_FILE" 2>/dev/null)
+    fi
+    [ -n "$want" ] || [ -n "$have" ] || return 0
+    scgkeg_tc_ipv6 "$iface" || return 0
+    minor=${classid#1:}
+    final=""
+    for r_addr in $want; do
+        if printf '%s\n' "$have" | "$SCGKEG_GREP" -qxF "$r_addr"; then
+            if scgkeg_filter_has_ip "$iface" "$SCGKEG_ROOT_HANDLE" "$r_addr" "$classid" ipv6 2>/dev/null; then
+                final="$final $r_addr"
+            elif install_device_v6_filter "$iface" "$minor" "$r_addr" "$classid" 2>/dev/null; then
+                final="$final $r_addr"
+                scgkeg_log "IPv6 download filter restored for $r_addr (mac=$mac, class $classid)"
+            else
+                scgkeg_log "WARNING: could not install IPv6 download filter for $r_addr (mac=$mac)"
+            fi
+        elif install_device_v6_filter "$iface" "$minor" "$r_addr" "$classid" 2>/dev/null; then
+            final="$final $r_addr"
+            scgkeg_log "IPv6 download filter installed for $r_addr (mac=$mac, class $classid)"
+        else
+            scgkeg_log "WARNING: could not install IPv6 download filter for $r_addr (mac=$mac)"
+        fi
+    done
+    for r_addr in $have; do
+        printf '%s\n' "$want" | "$SCGKEG_GREP" -qxF "$r_addr" && continue
+        scgkeg_egress_v6_del "$iface" "$minor" "$r_addr" 2>/dev/null || true
+        scgkeg_log "IPv6 download filter removed for $r_addr (mac=$mac, address left the snapshot)"
+    done
+    write_device_v6_records "$DEVICE_V6_FILE" "$classid" "$iface" "$mac" "$kbps" "$(printf '%s' "$final" | "$SCGKEG_SED" 's/^ //')" || true
+    return 0
+)
+
+# Sync one device's IPv6 upload police filters with the snapshot. Same
+# shape as the download side; the police nodes share the device's prio.
+reconcile_device_v6_up() (
+    iface="$1"; mac="$2"; prio="$3"; kbps="$4"
+    want=$(scgkeg_ipv6_addrs_for_mac "$mac" 2>/dev/null || true)
+    have=""
+    if [ -f "$DEVICE_UP_V6_FILE" ]; then
+        have=$("$SCGKEG_AWK" -F'|' -v s="$prio" -v f="$iface" '$3 == s && $4 == f { print $1 }' "$DEVICE_UP_V6_FILE" 2>/dev/null)
+    fi
+    [ -n "$want" ] || [ -n "$have" ] || return 0
+    scgkeg_tc_ipv6 "$iface" || return 0
+    burst=$(scgkeg_police_burst_bytes "$kbps")
+    final=""
+    for r_addr in $want; do
+        if printf '%s\n' "$have" | "$SCGKEG_GREP" -qxF "$r_addr"; then
+            if scgkeg_ingress_has_ip6 "$iface" "$prio" "$r_addr" 2>/dev/null; then
+                final="$final $r_addr"
+            elif install_device_up_filter6 "$iface" "$prio" "$r_addr" "$kbps" "$burst" 2>/dev/null && \
+                ingress_device_single "$iface" "$prio" "$r_addr" "$kbps" ipv6 2>/dev/null; then
+                final="$final $r_addr"
+                scgkeg_log "IPv6 upload filter restored for $r_addr (mac=$mac, prio $prio)"
+            else
+                scgkeg_log "WARNING: could not install IPv6 upload filter for $r_addr (mac=$mac)"
+            fi
+        elif install_device_up_filter6 "$iface" "$prio" "$r_addr" "$kbps" "$burst" 2>/dev/null && \
+            ingress_device_single "$iface" "$prio" "$r_addr" "$kbps" ipv6 2>/dev/null; then
+            final="$final $r_addr"
+            scgkeg_log "IPv6 upload filter installed for $r_addr (mac=$mac, prio $prio)"
+        else
+            scgkeg_ingress_v6_del "$iface" "$prio" "$r_addr" 2>/dev/null || true
+            scgkeg_log "WARNING: could not install IPv6 upload filter for $r_addr (mac=$mac)"
+        fi
+    done
+    for r_addr in $have; do
+        printf '%s\n' "$want" | "$SCGKEG_GREP" -qxF "$r_addr" && continue
+        scgkeg_ingress_v6_del "$iface" "$prio" "$r_addr" 2>/dev/null || true
+        scgkeg_log "IPv6 upload filter removed for $r_addr (mac=$mac, address left the snapshot)"
+    done
+    write_device_v6_records "$DEVICE_UP_V6_FILE" "$prio" "$iface" "$mac" "$kbps" "$(printf '%s' "$final" | "$SCGKEG_SED" 's/^ //')" || true
+    return 0
+)
+
+# Follow the IPv6 address SET of every limited device (D2/D3): a
+# privacy-rotating client gains a new temporary address and loses the old
+# one, and the module only learns about it from the neighbour snapshot.
+# The window between a rotation and the next supervisor tick is a brief
+# bypass of at most one tick plus neighbour-table detection lag, and it is
+# a documented property of the feature, not a bug to fix by shortening
+# the tick. Runs only when there is anything to follow — a global IPv6
+# address in the snapshot on a MAC that has a policy, or an existing v6
+# record file — so a reconcile on an IPv4-only setup costs no tc call at
+# all, not even the capability probe.
+reconcile_ipv6() (
+    iface="$1"
+    has_v6=0
+    if [ -f "$DEVICE_V6_FILE" ] || [ -f "$DEVICE_UP_V6_FILE" ]; then
+        has_v6=1
+    elif [ -f "$CLIENTS_FILE" ] && [ -f "$BIND_FILE" ]; then
+        has_v6=$("$SCGKEG_AWK" -F'|' -v bind="$BIND_FILE" '
+            BEGIN { while ((getline line < bind) > 0) { split(line, f, "|"); macs[tolower(f[2])] = 1 } close(bind) }
+            $5 == "ipv6" && $3 != "FAILED" && $3 != "INCOMPLETE" && tolower($1) ~ /^[23]/ && tolower($2) in macs { found = 1; print 1; exit }
+            END { if (!found) print 0 }' "$CLIENTS_FILE" 2>/dev/null)
+    fi
+    [ "${has_v6:-0}" = "1" ] || return 0
+    # Sweep orphans first: v6 records whose download class / upload prio
+    # no longer exists — a rebind to a new IPv4 address allocates a new
+    # class, so the old slot's v6 records would otherwise linger.
+    if [ -f "$DEVICE_V6_FILE" ]; then
+        tmp="$DEVICE_V6_FILE.sweep.$$"
+        : > "$tmp" || return 0
+        while IFS='|' read -r s_addr s_kbps s_slot s_iface s_mac s_ts; do
+            [ -n "$s_addr" ] || continue
+            if [ "$s_iface" = "$iface" ] && [ -f "$DEVICE_FILE" ] && \
+                ! "$SCGKEG_AWK" -F'|' -v slot="$s_slot" -v ifc="$s_iface" '$3 == slot && $4 == ifc { found = 1 } END { exit !found }' "$DEVICE_FILE" 2>/dev/null; then
+                scgkeg_egress_v6_del "$iface" "${s_slot#1:}" "$s_addr" 2>/dev/null || true
+                scgkeg_log "removed orphaned IPv6 download filter for $s_addr (class $s_slot no longer exists)"
+                continue
+            fi
+            printf '%s|%s|%s|%s|%s|%s\n' "$s_addr" "$s_kbps" "$s_slot" "$s_iface" "$s_mac" "$s_ts" >> "$tmp"
+        done < "$DEVICE_V6_FILE"
+        "$SCGKEG_MV" -f "$tmp" "$DEVICE_V6_FILE" 2>/dev/null || true
+        [ -s "$DEVICE_V6_FILE" ] || "$SCGKEG_RM" -f "$DEVICE_V6_FILE" 2>/dev/null
+    fi
+    if [ -f "$DEVICE_UP_V6_FILE" ]; then
+        tmp="$DEVICE_UP_V6_FILE.sweep.$$"
+        : > "$tmp" || return 0
+        while IFS='|' read -r s_addr s_kbps s_slot s_iface s_mac s_ts; do
+            [ -n "$s_addr" ] || continue
+            if [ "$s_iface" = "$iface" ] && [ -f "$DEVICE_UP_FILE" ] && \
+                ! "$SCGKEG_AWK" -F'|' -v slot="$s_slot" -v ifc="$s_iface" '$3 == slot && $4 == ifc { found = 1 } END { exit !found }' "$DEVICE_UP_FILE" 2>/dev/null; then
+                scgkeg_ingress_v6_del "$iface" "$s_slot" "$s_addr" 2>/dev/null || true
+                scgkeg_log "removed orphaned IPv6 upload filter for $s_addr (prio $s_slot no longer exists)"
+                continue
+            fi
+            printf '%s|%s|%s|%s|%s|%s\n' "$s_addr" "$s_kbps" "$s_slot" "$s_iface" "$s_mac" "$s_ts" >> "$tmp"
+        done < "$DEVICE_UP_V6_FILE"
+        "$SCGKEG_MV" -f "$tmp" "$DEVICE_UP_V6_FILE" 2>/dev/null || true
+        [ -s "$DEVICE_UP_V6_FILE" ] || "$SCGKEG_RM" -f "$DEVICE_UP_V6_FILE" 2>/dev/null
+    fi
+    [ -f "$BIND_FILE" ] || return 0
+    macs_file="$SCGKEG_RUN_DIR/reconcile-v6-macs.$$"
+    "$SCGKEG_AWK" -F'|' '!seen[tolower($2)]++ { print tolower($2) }' "$BIND_FILE" > "$macs_file" 2>/dev/null || return 0
+    while IFS= read -r f_mac; do
+        [ -n "$f_mac" ] || continue
+        f_down_ip=$("$SCGKEG_AWK" -F'|' -v m="$f_mac" 'tolower($2) == m && $1 == "down" { print $4; exit }' "$BIND_FILE" 2>/dev/null)
+        f_down_kbps=$("$SCGKEG_AWK" -F'|' -v m="$f_mac" 'tolower($2) == m && $1 == "down" { print $3; exit }' "$BIND_FILE" 2>/dev/null)
+        if [ -n "$f_down_ip" ] && [ "$f_down_ip" != "-" ] && [ -f "$DEVICE_FILE" ]; then
+            f_class=$("$SCGKEG_AWK" -F'|' -v ip="$f_down_ip" '$1 == ip { print $3; exit }' "$DEVICE_FILE" 2>/dev/null)
+            [ -n "$f_class" ] && reconcile_device_v6_down "$iface" "$f_mac" "$f_class" "$f_down_kbps" || true
+        fi
+        f_up_ip=$("$SCGKEG_AWK" -F'|' -v m="$f_mac" 'tolower($2) == m && $1 == "up" { print $4; exit }' "$BIND_FILE" 2>/dev/null)
+        f_up_kbps=$("$SCGKEG_AWK" -F'|' -v m="$f_mac" 'tolower($2) == m && $1 == "up" { print $3; exit }' "$BIND_FILE" 2>/dev/null)
+        if [ -n "$f_up_ip" ] && [ "$f_up_ip" != "-" ] && [ -f "$DEVICE_UP_FILE" ]; then
+            f_prio=$("$SCGKEG_AWK" -F'|' -v ip="$f_up_ip" '$1 == ip { print $3; exit }' "$DEVICE_UP_FILE" 2>/dev/null)
+            [ -n "$f_prio" ] && reconcile_device_v6_up "$iface" "$f_mac" "$f_prio" "$f_up_kbps" || true
+        fi
+    done < "$macs_file"
+    "$SCGKEG_RM" -f "$macs_file" 2>/dev/null || true
     return 0
 )
 
@@ -1451,6 +1948,11 @@ reconcile() (
         done < "$DEVICE_FILE"
     fi
 
+    # IPv6 address-set following: a rotating privacy address is picked up
+    # (and a stale one dropped) at most one supervisor tick after the
+    # neighbour table sees it.
+    reconcile_ipv6 "$active"
+
     # Upload (ingress) policy: independent of the download limit, because a
     # user may only want to cap what connected devices send.
     up_rate=$(scgkeg_get_config "$POLICY_UP_FILE" LIMIT_KPS 2>/dev/null || true)
@@ -1517,6 +2019,7 @@ status() (
         scgkeg_tc class show dev "$active" 2>/dev/null | "$SCGKEG_SED" -n '1,20p'
         printf 'Filters:\n'
         scgkeg_tc filter show dev "$active" parent "$SCGKEG_ROOT_HANDLE" 2>/dev/null | "$SCGKEG_SED" -n '1,20p'
+        edups=""
         if [ "$live_kind" = "htb" ]; then
             leaf_count=$(scgkeg_fq_codel_leaf_count "$active" 2>/dev/null || true)
             if [ "$(fq_codel_recorded 2>/dev/null || true)" = "0" ] || \
@@ -1528,16 +2031,18 @@ status() (
                 printf 'Leaf qdiscs: none installed yet\n'
             fi
         fi
-        edups=$(scgkeg_egress_duplicates "$active" 2>/dev/null || true)
         # shellcheck disable=SC2086
-        for line in $edups; do
-            prio=${line%%|*}; rest=${line#*|}
-            count=${rest%%|*}; rest=${rest#*|}
-            effective=${rest%%|*}; rest=${rest#*|}
-            recorded=${rest%%|*}; rest=${rest#*|}
-            ip=${rest%%|*}; rest=${rest#*|}
-            classid=${rest%%|*}
-            printf 'Device duplicates: WARNING — %s filter nodes at pref %s for %s (class %s, %s kbit/s)\n' "$count" "$prio" "$ip" "$classid" "${recorded:-unknown}"
+        for dup_proto in ip ipv6; do
+            edups=$(scgkeg_egress_duplicates "$active" "$dup_proto" 2>/dev/null || true)
+            for line in $edups; do
+                prio=${line%%|*}; rest=${line#*|}
+                count=${rest%%|*}; rest=${rest#*|}
+                effective=${rest%%|*}; rest=${rest#*|}
+                recorded=${rest%%|*}; rest=${rest#*|}
+                ip=${rest%%|*}; rest=${rest#*|}
+                classid=${rest%%|*}
+                printf 'Device duplicates: WARNING — %s filter nodes at pref %s for %s (class %s, %s kbit/s)\n' "$count" "$prio" "$ip" "$classid" "${recorded:-unknown}"
+            done
         done
     else
         printf 'Verified state: unavailable\n'
@@ -1553,19 +2058,21 @@ status() (
             # node while the status reports the newest rate: say so with
             # the count and the effective rate instead of showing the
             # listing and letting the reader guess.
-            dups=$(scgkeg_ingress_duplicates "$active" 2>/dev/null || true)
             # shellcheck disable=SC2086
-            for line in $dups; do
-                prio=${line%%|*}; rest=${line#*|}
-                count=${rest%%|*}; rest=${rest#*|}
-                effective=${rest%%|*}; rest=${rest#*|}
-                recorded=${rest%%|*}; rest=${rest#*|}
-                ip=${rest%%|*}
-                if [ -n "$ip" ]; then
-                    printf 'Upload duplicates: WARNING — %s police nodes at pref %s for %s; effective %s kbit/s (recorded %s kbit/s)\n' "$count" "$prio" "$ip" "${effective:-unknown}" "${recorded:-unknown}"
-                else
-                    printf 'Upload duplicates: WARNING — %s police nodes at pref %s; effective %s kbit/s (recorded %s kbit/s)\n' "$count" "$prio" "${effective:-unknown}" "${recorded:-unknown}"
-                fi
+            for dup_proto in ip ipv6; do
+                dups=$(scgkeg_ingress_duplicates "$active" "$dup_proto" 2>/dev/null || true)
+                for line in $dups; do
+                    prio=${line%%|*}; rest=${line#*|}
+                    count=${rest%%|*}; rest=${rest#*|}
+                    effective=${rest%%|*}; rest=${rest#*|}
+                    recorded=${rest%%|*}; rest=${rest#*|}
+                    ip=${rest%%|*}
+                    if [ -n "$ip" ]; then
+                        printf 'Upload duplicates: WARNING — %s police nodes at pref %s for %s; effective %s kbit/s (recorded %s kbit/s)\n' "$count" "$prio" "$ip" "${effective:-unknown}" "${recorded:-unknown}"
+                    else
+                        printf 'Upload duplicates: WARNING — %s police nodes at pref %s; effective %s kbit/s (recorded %s kbit/s)\n' "$count" "$prio" "${effective:-unknown}" "${recorded:-unknown}"
+                    fi
+                done
             done
         else
             printf 'Ingress qdisc: none\n'
@@ -1583,15 +2090,42 @@ status() (
         upload_count=0
     fi
     printf 'Device upload policies: %s\n' "${upload_count:-0}"
-    # IPv6 is not shaped: every limit matches IPv4 only. Say so when a
-    # client with a global IPv6 address is connected, instead of letting
-    # the limit look complete.
+    # IPv6 coverage, per device with a policy. A device is "fully limited"
+    # only when every protocol it uses is shaped; anything else is reported
+    # as partial, never as fully limited (Strict mode makes that the rule
+    # for the doctor too). Coverage is computed live from the snapshot and
+    # the kernel read-back, never from a stored claim.
+    if [ -n "$active" ] && scgkeg_iface_exists "$active" && [ -f "$BIND_FILE" ]; then
+        strict_note=""
+        scgkeg_strict_dual_stack && strict_note=" (Strict: not fully limited)"
+        for cov_mac in $("$SCGKEG_AWK" -F'|' '!seen[tolower($2)]++ { print tolower($2) }' "$BIND_FILE" 2>/dev/null); do
+            cov_ip=$("$SCGKEG_AWK" -F'|' -v m="$cov_mac" 'tolower($2) == m && $1 == "down" { print $4; exit } tolower($2) == m { print $4; exit }' "$BIND_FILE" 2>/dev/null)
+            cov_line=$(scgkeg_ipv6_coverage "$active" "$cov_mac" 2>/dev/null || printf 'unknown|')
+            cov_state=${cov_line%%|*}; cov_addrs=${cov_line#*|}
+            case "$cov_state" in
+                full) printf 'IPv6 coverage %s (%s): full — IPv4 and every known global IPv6 address shaped\n' "$cov_ip" "$cov_mac" ;;
+                partial-ipv6) printf 'IPv6 coverage %s (%s): PARTIAL — unshaped IPv6: %s%s\n' "$cov_ip" "$cov_mac" "$cov_addrs" "$strict_note" ;;
+                unsupported) printf 'IPv6 coverage %s (%s): unsupported — this tc/kernel rejects match ip6 filters (ipv6-unsupported); IPv4 limits still apply\n' "$cov_ip" "$cov_mac" ;;
+                unknown) printf 'IPv6 coverage %s (%s): unknown — IPv6 capability not probed\n' "$cov_ip" "$cov_mac" ;;
+            esac
+        done
+    fi
+    # Clients with no policy at all keep the global warning: their IPv6
+    # traffic is unshaped, and nothing may pretend otherwise.
     v6=$(scgkeg_ipv6_unshaped 2>/dev/null || true)
-    if [ -n "$v6" ]; then
-        printf 'IPv6: WARNING — %s client(s) with a global IPv6 address; IPv6 traffic is not shaped (IPv4 limits only)\n' "$(printf '%s\n' "$v6" | "$SCGKEG_WC" -l | tr -d ' ')"
-        printf '%s\n' "$v6" | "$SCGKEG_SED" -n 's/^/  unshaped IPv6: /p'
+    v6_nopolicy="$v6"
+    if [ -n "$v6" ] && [ -f "$BIND_FILE" ]; then
+        v6_nopolicy=$(printf '%s\n' "$v6" | "$SCGKEG_AWK" -F'|' -v bind="$BIND_FILE" '
+            BEGIN { while ((getline line < bind) > 0) { split(line, f, "|"); macs[tolower(f[2])] = 1 } close(bind) }
+            !(tolower($1) in macs) { print }' 2>/dev/null || true)
+    fi
+    if [ -n "$v6_nopolicy" ]; then
+        printf 'IPv6: WARNING — %s client(s) with a global IPv6 address; IPv6 traffic is not shaped (IPv4 limits only)\n' "$(printf '%s\n' "$v6_nopolicy" | "$SCGKEG_WC" -l | tr -d ' ')"
+        printf '%s\n' "$v6_nopolicy" | "$SCGKEG_SED" -n 's/^/  unshaped IPv6: /p'
+    elif [ -n "$v6" ]; then
+        printf 'IPv6: every known global IPv6 address belongs to a limited device (see coverage above)\n'
     else
-        printf 'IPv6: no client with a global IPv6 address seen (limits are IPv4-only)\n'
+        printf 'IPv6: no client with a global IPv6 address seen\n'
     fi
     # Roots on other interfaces that are neither kernel defaults nor ours are
     # listed and never touched: the phone may carry another tool's shaping.
