@@ -1,0 +1,4 @@
+# VINTF manifest signals (fixture-level only; no module code reads this
+# file yet — it exists so later chunks can write tests against it).
+android.hardware.tetheroffload@1.0::IOffload/default
+android.hardware.wifi@1.0::IWifi/default

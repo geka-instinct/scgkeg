@@ -5,6 +5,27 @@
 # Covers the egress side (htb root, classes, u32 filters) and the ingress side
 # (ingress qdisc plus police filters), which is what upload limits use.
 #
+# Modelled device variation (C-C2, audit §17) is driven by marker/seed files
+# under $TC_STATE, placed there by tests/fixtures/<name>/tcstate/:
+#   tc-version    `tc -V` output (default: tc utility, iproute2-ss171113)
+#   stats-order   `old` or `new`: the two shapes of `tc -s` output. `old` is
+#                 what iproute2-ss171113 on a 4.14 kernel prints (a `Sent`
+#                 line only); `new` adds the `rate ... backlog ...` line
+#                 newer iproute2 prints. The module's parser (proof.sh)
+#                 reads only the `Sent` line, so both shapes must parse.
+#   noise         a 4.14 kernel prints `!!!Deficit` noise between records
+#   busybox-tc    BusyBox tc: no htb classes, no u32 match; tbf/pfifo work
+#   qdisc.<dev>   the root qdisc the device boots with (mq, mqprio,
+#                 noqueue, pfifo_fast, fq_codel); mq/mqprio/noqueue roots
+#                 are exclusive and refuse an in-place replace, like the
+#                 kernel
+#   ingressfilters.<dev>  filters already on the ingress hook, e.g. netd's
+#                 BPF offload filters at prefs 2/3 (seeded, not installed
+#                 through the mock: the mock does not model `bpf` adds)
+# The mock models IPv6 filters (`protocol ipv6`, `match ip6 src|dst`) in
+# both directions, which the engine does not install yet (V2-F mock-first
+# rule): the filter is recorded and listed, so a future engine change is
+# tested against a mock that already knows the shape.
 # IPv6 (V2-F): the mock models `protocol ipv6` / `match ip6 dst|src` filters
 # per protocol. Filters are stored per (pref, protocol): a v4 and a v6 node
 # may share one pref (same slot, D4), and a pref-scoped `filter del` without
@@ -30,7 +51,8 @@ obj=$1
 action=$2
 if [ $# -ge 2 ]; then shift 2; else shift $#; fi
 
-dev=""; handle=""; classid=""; parent=""; rate=""; burst=""; prio=""; dst=""; src=""; kind=""; proto="ip"
+dev=""; handle=""; classid=""; parent=""; rate=""; burst=""; prio=""; dst=""; src=""; kind=""
+proto="ip"; ip6=0
 ingress=0
 case "$raw" in *' ingress'*) ingress=1 ;; esac
 case "$raw" in '-p '*|*' -p '*) pretty=1 ;; *) pretty=0 ;; esac
@@ -45,13 +67,35 @@ while [ $# -gt 0 ]; do
         rate) rate=$2; shift 2 ;;
         burst) burst=$2; shift 2 ;;
         prio|pref) prio=$2; shift 2 ;;
+        protocol) proto=$2; shift 2 ;;
         dst) dst=$2; shift 2 ;;
         src) src=$2; shift 2 ;;
-        protocol) proto=$2; shift 2 ;;
-        htb|tbf|fq_codel|netem|pfifo_fast|noqueue|ingress) kind=$1; shift ;;
+        ip6) ip6=1; shift ;;
+        htb|tbf|fq_codel|netem|pfifo_fast|noqueue|mq|mqprio|ingress) kind=$1; shift ;;
         *) shift ;;
     esac
 done
+
+# `tc -V`: the version string a fixture seeds, or the reference device's.
+# The seed file holds the RAW `tc -V` output ("tc utility, ..."), exactly
+# what real iproute2 prints — discovery records it verbatim in
+# tc_version_raw, so a bare snapshot token here would lose the prefix.
+case "$obj" in
+    -V|--version)
+        if [ -f "$state/tc-version" ]; then cat "$state/tc-version"; else printf 'tc utility, iproute2-ss171113\n'; fi
+        exit 0
+        ;;
+esac
+
+# BusyBox tc has no htb classes and no u32 match (common.sh documents the
+# same limit). The failure text is modelled, not measured against a real
+# BusyBox tc; what matters is that the call fails instead of silently
+# installing nothing.
+busybox_tc() { [ -f "$state/busybox-tc" ]; }
+busybox_fail() {
+    printf 'tc: unknown %s "%s" (BusyBox tc has no HTB/u32 support)\n' "$1" "$2" >&2
+    exit 1
+}
 
 normalise_rate() {
     # Real tc prints the rate in the largest unit that keeps the number
@@ -73,24 +117,31 @@ ingress_parent() {
 }
 
 case "$obj:$action" in
-    -V:)
-        # `tc -V` prints the iproute2 snapshot version (the reference
-        # device's tc reports iproute2-ss171113).
-        printf 'tc utility, iproute2-ss171113\n'
-        exit 0
-        ;;
     qdisc:show)
         if [ -z "$dev" ]; then printf 'qdisc noqueue 0: root\n'; exit 0; fi
         if [ -f "$state/qdisc.$dev" ]; then cat "$state/qdisc.$dev"; else printf 'qdisc fq_codel 0: root refcnt 2 limit 10240p\n'; fi
         # Some iproute2 builds print these between records on a 4.14 kernel.
         [ -f "$state/noise" ] && printf '!!!Deficit -4, rta_len=48\n'
         [ -f "$state/ingress.$dev" ] && cat "$state/ingress.$dev"
+        # `tc -s` prints the counters. Two shapes exist: the old one
+        # (iproute2-ss171113 era) prints only the `Sent` line; the new one
+        # adds the `rate ... backlog ...` line. The numbers are illustrative
+        # — what the fixtures vary is the shape, which the module's parser
+        # must tolerate in both orders.
+        if [ "$stats" = "1" ]; then
+            printf ' Sent 123456 bytes 789 pkt (dropped 3, overlimits 0 requeues 0)\n'
+            case "$(cat "$state/stats-order" 2>/dev/null)" in
+                old) : ;;
+                *) printf ' rate 0bit 0pps backlog 0b 0p requeues 0\n' ;;
+            esac
+        fi
         # Leaf qdiscs hang off classes; the root line above stays first, so
         # the root-kind parse (first line) never sees a leaf.
         [ -f "$state/leaves.$dev" ] && cat "$state/leaves.$dev"
         exit 0
         ;;
     qdisc:replace|qdisc:add)
+        if busybox_tc && [ "$kind" = "htb" ]; then busybox_fail qdisc htb; fi
         if [ "$ingress" = "1" ]; then
             case "$raw" in
                 *clsact*) printf 'qdisc clsact ffff: parent ffff:fff1\n' > "$state/ingress.$dev" ;;
@@ -153,6 +204,7 @@ case "$obj:$action" in
         exit 0
         ;;
     class:replace|class:add)
+        if busybox_tc; then busybox_fail qdisc htb; fi
         # Failure injection for the rollback tests (V2-N4): a file in
         # TC_STATE naming a rate makes class installs at that rate fail
         # (fail-rate, like a kernel rejection) or install at the wrong
@@ -213,6 +265,7 @@ case "$obj:$action" in
         exit 0
         ;;
     filter:replace|filter:add)
+        if busybox_tc; then busybox_fail filter u32; fi
         # The real u32 parser rejects an empty major in a flowid (": What is :1").
         case " $* " in *" flowid :"*) printf 'What is ":1"?\n' >&2; exit 1 ;; esac
         # Test-only failure injection: with fail-ipv6 present, a protocol
@@ -241,15 +294,23 @@ case "$obj:$action" in
             # its own protocol.
             : > "$file.new" 2>/dev/null || true
             [ -f "$file" ] && cat "$file" >> "$file.new" 2>/dev/null
-            if [ "$all_match" = "1" ]; then
-                match="u32 match u32 0x0 0x0"
-            elif [ "$proto" = "ipv6" ]; then
-                match="u32 match ip6 src ${src:-::/128}"
+            if [ "$ip6" = "1" ] || [ "$proto" = "ipv6" ]; then
+                fproto="ipv6"
+                if [ "$all_match" = "1" ]; then
+                    match="u32 match u32 0x0 0x0"
+                else
+                    match="u32 match ip6 src ${src:-::/128}"
+                fi
             else
-                match="u32 match ip src ${src:-0.0.0.0/32}"
+                fproto="ip"
+                if [ "$all_match" = "1" ]; then
+                    match="u32 match u32 0x0 0x0"
+                else
+                    match="u32 match ip src ${src:-0.0.0.0/32}"
+                fi
             fi
             printf 'filter parent ffff: protocol %s pref %s %s police rate %s burst %sb drop flowid :1\n' \
-                "$proto" "$prio" "$match" "$(normalise_rate "$rate")" "${burst:-0}" >> "$file.new"
+                "$fproto" "$prio" "$match" "$(normalise_rate "$rate")" "${burst:-0}" >> "$file.new"
             mv "$file.new" "$file"
             exit 0
         fi
@@ -269,14 +330,21 @@ case "$obj:$action" in
             exit 0
         fi
         # Real tc prints a u32 match as hex unless pretty mode (-p) is on.
-        addr=${dst%%/*}
-        if [ "$pretty" = "1" ]; then
-            match="match ip dst $addr/32"
+        # IPv6 matches are printed in address form (the mock prints them
+        # the way `tc -p` would; the engine does not install them yet).
+        if [ "$ip6" = "1" ] || [ "$proto" = "ipv6" ]; then
+            fproto="ipv6"
+            match="match ip6 dst ${dst}"
         else
-            hex=$(printf '%s' "$addr" | awk -F. '{ printf "%02x%02x%02x%02x", $1, $2, $3, $4 }')
-            match="match $hex/ffffffff"
+            fproto="ip"
+            addr=${dst%%/*}
+            if [ "$pretty" = "1" ]; then
+                match="match ip dst $addr/32"
+            else
+                match="match $(printf '%02x%02x%02x%02x' $(printf '%s' "$addr" | tr '.' ' '))/ffffffff"
+            fi
         fi
-        printf 'filter parent %s protocol ip pref %s u32 %s flowid 1:%s\n' "$parent" "$prio" "$match" "$prio" >> "$tmp"
+        printf 'filter parent %s protocol %s pref %s u32 %s flowid 1:%s\n' "$parent" "$fproto" "$prio" "$match" "$prio" >> "$tmp"
         mv "$tmp" "$state/filters.$dev"
         exit 0
         ;;

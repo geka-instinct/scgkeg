@@ -140,6 +140,35 @@ else
     fail "bundle is not plain text"
 fi
 
+# --- the same bundle, re-pointed at the reference device (C-C2) ---------
+# The assertions above run against the legacy single fictional device.
+# The same export, unchanged, must describe the reference device when the
+# fixture says so — this is the test that would have failed against the
+# old mock, which could only ever print "Pixel Test" / 5.10.0-test.
+load_fixture reference
+printf 'dev-1|10.210.29.5|aa:bb:cc:dd:ee:01|active|wlan2|512|none|2026-01-01 00:00:00\n' \
+    > "$STATE/data/devices.conf"
+printf 'LIMIT_KPS=512\nINTERFACE=wlan2\n' > "$STATE/data/global.conf"
+out=$(run_script diag_export.sh 2>&1)
+rc=$?
+assert_eq "$rc" "0" "reference fixture: diag_export exits 0"
+body=$(cat "$bundle" 2>/dev/null)
+assert_contains "$body" "ro.product.model=Redmi Note 12 Pro 4G" "reference fixture: bundle records the reference model"
+assert_contains "$body" "4.14.357-reforge" "reference fixture: bundle records the reference kernel"
+assert_contains "$body" "KernelSU v3.4.2" "reference fixture: bundle records the reference ksud"
+assert_not_contains "$body" "Pixel Test" "reference fixture: no trace of the fictional device"
+assert_contains "$body" "tc qdisc dev wlan2" "reference fixture: bundle dumps the wlan2 qdisc"
+assert_contains "$body" "qdisc mq 0: root" "reference fixture: bundle shows the mq root"
+assert_contains "$body" "!!!Deficit" "reference fixture: bundle keeps the 4.14 noise line"
+assert_contains "$body" "wlan_ipa_uc_offload_enable_disable" "reference fixture: bundle includes the IPA evidence line"
+assert_contains "$body" "softap started on wlan2" "reference fixture: logcat filter keeps the softap line"
+assert_not_contains "$body" "unrelated line" "reference fixture: logcat filter still drops unrelated lines"
+assert_contains "$body" "magisk version" "reference fixture: bundle has a magisk section"
+assert_contains "$body" "(exit 1)" "reference fixture: bundle shows the magisk command failing, not a version"
+assert_not_contains "$body" "28000" "reference fixture: no Magisk version is recorded"
+
+finish
+
 # Wiring: the action button and the WebUI both reach the export.
 grep -q 'diag_export.sh' "$PROJECT_ROOT/action.sh" \
     && pass "the Action button runs the export" \

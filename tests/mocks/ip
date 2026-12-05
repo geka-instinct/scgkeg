@@ -10,6 +10,10 @@ case "$*" in
     cat "$fixture/addrs" 2>/dev/null
     exit 0
     ;;
+  "-o -6 addr show")
+    cat "$fixture/addrs6" 2>/dev/null
+    exit 0
+    ;;
   "route show default")
     cat "$fixture/default" 2>/dev/null
     exit 0
@@ -30,6 +34,11 @@ case "$*" in
   neigh\ show\ dev\ *)
     iface=${4:-}
     cat "$fixture/neigh.$iface" 2>/dev/null
+    exit 0
+    ;;
+  "-s link show dev "*)
+    iface=${5:-}
+    cat "$fixture/linkstats.$iface" 2>/dev/null || exit 1
     exit 0
     ;;
   link\ show\ dev\ *)

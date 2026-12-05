@@ -386,7 +386,18 @@ while [ "$i" -lt 10 ]; do
     i=$((i + 1))
 done
 [ "$restored" = "1" ] && pass "a real waker restores the limit within ~2 s of expiry (no tick)" || fail "the real waker did not restore the limit in time"
-[ -f "$D/timers.conf" ] && fail "waker left the record behind" || pass "waker removed the record"
+# The waker restores first and drops the record a moment later (tick():
+# expire_one() then scgkeg_timer_drop), so on a slow runner the single
+# check can land between the two. Poll for the removal the same way the
+# restore is polled above; the record must still be gone.
+i=0
+removed=0
+while [ "$i" -lt 10 ]; do
+    [ -f "$D/timers.conf" ] || { removed=1; break; }
+        sleep 1
+            i=$((i + 1))
+            done
+            [ "$removed" = "1" ] && pass "waker removed the record" || fail "waker left the record behind"
 
 # --- efficiency (v1.3.3-mv1) ----------------------------------------------
 # scgkeg_epoch_ymd must use $SCGKEG_AWK, not a bare awk: with a broken awk

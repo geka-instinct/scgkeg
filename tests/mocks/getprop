@@ -1,5 +1,21 @@
 #!/bin/sh
 # Test double for Android's getprop.
+#
+# Fixture-driven: when $IP_FIXTURE/getprop exists it is a key=value list and
+# the mock answers from it (a key absent from the file answers empty, which
+# is how the android11 fixture models "no ro.soc.model on SDK 30"). Without
+# a fixture file the mock answers the legacy single fictional device
+# (Android 14 / SDK 34 "Pixel Test").
+fixture="${IP_FIXTURE:-}"
+if [ -n "$fixture" ] && [ -f "$fixture/getprop" ]; then
+    key="${1:-}"
+    [ -n "$key" ] || exit 0
+    # Exact key match; a value may contain '='.
+    while IFS='=' read -r k v; do
+        if [ "$k" = "$key" ]; then printf '%s\n' "$v"; exit 0; fi
+    done < "$fixture/getprop"
+    exit 0
+fi
 case "${1:-}" in
   ro.product.manufacturer) echo "TestCorp" ;;
   ro.product.model) echo "Pixel Test" ;;
