@@ -121,6 +121,58 @@ listing=$(run_script device_manager.sh list 2>/dev/null)
 assert_contains "$listing" "192.168.43.5" "list shows the device after refresh"
 rm -f "$STATE/data/timers.conf"
 
+# --- the cached interface and the client count ---------------------------
+# `active` is the one-`cat` read the WebUI uses on every refresh, instead of
+# a full detect. The status count is one row per MAC: the snapshot keeps the
+# IPv6 link-local row of a phone (the unshaped-IPv6 check reads it), but a
+# phone with both an IPv4 and an fe80 neighbour entry is one client.
+write_fixtures
+run_script hotspot.sh reconcile >/dev/null 2>&1
+assert_eq "$(run_script hotspot.sh active 2>/dev/null)" "wlan1" "active prints the cached hotspot interface"
+rm -f "$STATE/run/active_iface"
+if run_script hotspot.sh active >/dev/null 2>&1; then
+    fail "active fails with no cached interface"
+else
+    pass "active fails with no cached interface"
+fi
+run_script hotspot.sh reconcile >/dev/null 2>&1
+status=$(run_script hotspot.sh status 2>/dev/null)
+assert_contains "$status" "Clients: 2" "status counts one row per MAC, not one per neighbour entry"
+assert_not_contains "$status" "fe80" "the IPv6 link-local row is not a second client in status"
+
+# --- list is a pure read --------------------------------------------------
+# list used to refresh first, which ran a full hotspot reconcile on every
+# call — and the WebUI called list right after an apply that had already
+# refreshed. One device-tab Apply paid for three reconciles.
+printf 'mac:aa:bb:cc:dd:ee:01|192.168.43.5|aa:bb:cc:dd:ee:01|online|wlan1|200kps|-|1000\n' > "$devices"
+listing=$(run_script device_manager.sh list 2>/dev/null)
+assert_contains "$listing" "192.168.43.5" "list prints the recorded device"
+assert_eq "$(cat "$devices")" "mac:aa:bb:cc:dd:ee:01|192.168.43.5|aa:bb:cc:dd:ee:01|online|wlan1|200kps|-|1000" "list does not rebuild the records"
+
+# --- device identity: vendor, DHCP name, confidence ----------------------
+# 00:13:77 is a Samsung OUI (real MAC, table hit); aa:bb:cc:dd:ee:01 is
+# locally administered (second hex digit a), so its OUI says nothing and
+# the name is only a likely model; 00:11:22 is a real MAC outside the
+# table with no name, so it stays unknown.
+cat > "$FIXTURE/dnsmasq.leases" <<'EOF'
+1700000000 00:13:77:aa:bb:01 192.168.43.5 Galaxy-S23 *
+1700000000 aa:bb:cc:dd:ee:01 192.168.43.6 Redmi-Note-12 *
+EOF
+export SCGKEG_DHCP_LEASES="$FIXTURE/dnsmasq.leases"
+printf '%s\n' \
+    'mac:00:13:77:aa:bb:01|192.168.43.5|00:13:77:aa:bb:01|REACHABLE|wlan1|-|-|1000' \
+    'mac:aa:bb:cc:dd:ee:01|192.168.43.6|aa:bb:cc:dd:ee:01|REACHABLE|wlan1|-|-|1000' \
+    'mac:00:11:22:33:44:55|192.168.43.7|00:11:22:33:44:55|REACHABLE|wlan1|-|-|1000' > "$devices"
+listing=$(run_script device_manager.sh list 2>/dev/null)
+assert_contains "$listing" "ID|IP|MAC|STATE|INTERFACE|POLICY|QUOTA|LAST_SEEN|TIMER|VENDOR|NAME|BADGE" "list header names the identity fields"
+assert_contains "$listing" "|Samsung|Galaxy S23|confirmed" "real MAC with an OUI hit shows the vendor as confirmed"
+assert_contains "$listing" "|Random MAC|Redmi Note 12|likely" "randomized MAC is labelled, never guessed; the DHCP name is a likely model"
+assert_contains "$listing" "|Unknown||unknown" "a real MAC outside the table with no name is unknown"
+unset SCGKEG_DHCP_LEASES
+write_fixtures
+run_script hotspot.sh reconcile >/dev/null 2>&1
+run_script device_manager.sh refresh >/dev/null 2>&1
+
 
 
 # --- the access point is chosen by evidence, not by name order --------
@@ -265,6 +317,7 @@ printf '2001:db8::5 dev wlan1 lladdr aa:bb:cc:dd:ee:05 REACHABLE\n' >> "$FIXTURE
 run_script hotspot.sh reconcile >/dev/null 2>&1
 snapshot=$(cat "$STATE/data/clients.snapshot")
 assert_contains "$snapshot" "2001:db8::5|aa:bb:cc:dd:ee:05|REACHABLE|wlan1|ipv6" "a global IPv6 neighbour is recorded with its family"
+assert_contains "$(run_script hotspot.sh status 2>/dev/null)" "Clients: 3" "a global IPv6 neighbour counts as its own client"
 
 # --- upstream route lookups are cached per process -----------------------
 # Wrap the ip mock with a counter: one detect used to run `ip route ...`

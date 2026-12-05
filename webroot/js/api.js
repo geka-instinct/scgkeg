@@ -94,16 +94,27 @@ async function resolveModuleDir() {
   throw new Error("SCGKEG module files were not found on this device.");
 }
 
+// The allowlist is checked here and again by webui_job.sh on the device;
+// the server-side check is the authoritative one.
+const ALLOWED_SCRIPTS = new Set(["hotspot.sh", "qos_engine.sh", "device_manager.sh", "timers.sh", "proof.sh", "offload.sh", "analytics.sh", "database.sh", "doctor.sh", "diag_export.sh", "webui_job.sh", "quotas.sh"]);
+
 async function run(scriptName, args = []) {
   const dir = await resolveModuleDir();
-  const allowed = new Set(["hotspot.sh", "qos_engine.sh", "device_manager.sh", "timers.sh", "proof.sh", "offload.sh", "analytics.sh", "database.sh", "doctor.sh", "diag_export.sh", "quotas.sh"]);
-  if (!allowed.has(scriptName)) throw new Error("Unsupported backend script.");
+  if (!ALLOWED_SCRIPTS.has(scriptName)) throw new Error("Unsupported backend script.");
   const command = ["/system/bin/sh", shellQuote(`${dir}/scripts/${scriptName}`), ...args.map(shellQuote)].join(" ");
   const result = await execRaw(command);
   if (result.errno !== 0) {
     throw new Error((result.stderr || result.stdout || `Backend command failed (${result.errno}).`).trim());
   }
   return result.stdout;
+}
+
+export function parseJobStatus(text) {
+  const lines = String(text || "").split(/\r?\n/);
+  const head = (lines[0] || "").split("|");
+  const status = head[0] || "unknown";
+  const code = Number(head[1] || "0") || 0;
+  return { status, code, output: lines.slice(1).join("\n").trim() };
 }
 
 export function assertRate(rate) {
@@ -167,8 +178,34 @@ export const api = {
   async capabilities() {
     return parseKeyValues(await run("qos_engine.sh", ["capabilities"]));
   },
+  // The supervisor reconciles the interface every cycle and caches it in
+  // run/active_iface. Reading that file is one `cat`; a full detect re-runs
+  // the whole evidence scan (several `iw` and `ip route table all` calls)
+  // and does not belong on every refresh. Detect is the cold-start fallback.
   async interfaceName() {
+    try {
+      const cached = (await run("hotspot.sh", ["active"])).trim();
+      if (cached) return cached;
+    } catch (_) { /* fall through to a full detect */ }
     try { return (await run("hotspot.sh", ["detect"])).trim(); } catch (_) { return ""; }
+  },
+  // Start a backend command in the background and return its job id
+  // immediately; the command's own output is read later with jobStatus().
+  // The start call itself is one mkdir plus a spawn, so the page never
+  // freezes on it. The target script is allowlisted here and again by
+  // webui_job.sh on the device.
+  async startJob(scriptName, args = []) {
+    if (!ALLOWED_SCRIPTS.has(scriptName) || scriptName === "webui_job.sh") {
+      throw new Error("Unsupported backend script.");
+    }
+    const id = `j${Date.now().toString(36)}${Math.floor(Math.random() * 0xffffff).toString(36)}`;
+    return (await run("webui_job.sh", ["start", id, scriptName, ...args])).trim();
+  },
+  async jobStatus(id) {
+    return run("webui_job.sh", ["status", id]);
+  },
+  async forgetJob(id) {
+    try { await run("webui_job.sh", ["forget", id]); } catch (_) { /* already gone */ }
   },
   async hotspotStatus() {
     return run("hotspot.sh", ["status"]);
