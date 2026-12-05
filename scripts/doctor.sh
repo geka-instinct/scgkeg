@@ -161,10 +161,10 @@ check_tools() {
 
 check_tc() {
     if ! scgkeg_tc_resolve; then
-        bad tc "no tc binary: no bin/tc, no /system/bin/tc, no busybox tc applet"
+        bad tc "no tc binary: no /system/bin/tc, no bundled bin/tc, no busybox tc applet"
         return
     fi
-    ok tc "command=$SCGKEG_TC_CMD kind=$SCGKEG_TC_KIND"
+    ok tc "command=$SCGKEG_TC_CMD kind=$SCGKEG_TC_KIND source=$SCGKEG_TC_SOURCE"
     if ! scgkeg_tc qdisc show >/dev/null 2>&1; then
         bad tc-run "$SCGKEG_TC_CMD cannot read qdisc state (SELinux or broken binary?)"
         return
@@ -177,6 +177,27 @@ check_tc() {
     # Ingress policing is verified by check_ingress() below, which installs
     # a real probe filter on the hotspot interface: tc kind alone proves
     # nothing about the hook (see the probe).
+}
+
+check_bundled_tc() {
+    # The bundled binary is a fallback, not the default: the engine
+    # prefers /system/bin/tc when it is iproute2. This check only reports
+    # the slot's state (see bin/README.md); it never installs, downloads,
+    # or executes the bundled binary, and an absent binary is not a
+    # failure while the system tc works.
+    bundled_status=$(scgkeg_bundled_tc_status)
+    case "$bundled_status" in
+        absent)
+            ok bundled-tc "absent: no binary shipped in $ROOTDIR/bin (deferred); engine uses ${SCGKEG_TC_CMD:-no tc resolved}" ;;
+        verified*)
+            ok bundled-tc "present and verified: sha256 ${bundled_status#verified } matches $ROOTDIR/bin/tc.sha256" ;;
+        mismatch*)
+            bad bundled-tc "sha256 mismatch: $ROOTDIR/bin/tc does not match bin/tc.sha256 — the bundled binary is not trusted" ;;
+        unverified)
+            warn bundled-tc "present but no bin/tc.sha256 checksum on record: unverified binary" ;;
+        unchecked)
+            warn bundled-tc "present with a checksum record but no sha256sum tool here: cannot verify" ;;
+    esac
 }
 
 check_ingress() {
@@ -417,6 +438,7 @@ check_file_modes
 check_state_modes
 check_tools
 check_tc
+check_bundled_tc
 check_interface
 check_ingress
 check_filter_duplicates

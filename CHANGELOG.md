@@ -4,6 +4,42 @@
 
 ### Added
 
+- **Bundled `tc` slot with checksum harness and doctor reporting (V2-J).**
+  The module can now fall back to a bundled iproute2 `tc` in `bin/tc` on
+  phones whose ROM ships no usable one, and the whole slot is wired even
+  though no binary ships yet (see below). `scgkeg_tc_resolve()` now
+  prefers `/system/bin/tc` when present — a system binary kept current by
+  the ROM must win over a bundled copy that can go stale — with the
+  bundled binary as the fallback, then KernelSU BusyBox `tc`, then `PATH
+  tc` (previously the bundled binary was tried before the system one).
+  The resolved source is recorded as `SCGKEG_TC_SOURCE` (`env | system |
+  bundled | busybox | path`), printed by `qos_engine.sh capabilities`
+  as `tc_source=` alongside the new `tc_bundled=` line, and printed by
+  the doctor in the `tc` line. A bundled binary is only trusted with a
+  checksum record: `scgkeg_bundled_tc_status()` reports `verified` /
+  `mismatch` / `unverified` / `unchecked` / `absent` against
+  `bin/tc.sha256`, the doctor reports it as `bundled-tc`, and `build.sh`
+  refuses to package a `bin/tc` whose checksum record is missing or does
+  not match (and makes a packaged `bin/tc` executable — the generic
+  packaging rule leaves non-`.sh` files at 0644). When the bundled
+  binary runs, the engine sets `TC_LIB_DIR` to the module's `bin/` so
+  the binary finds its qdisc/filter plugin `.so` files.
+- **No verified bundled binary ships yet — the binary is deferred.**
+  A fully static `tc` cannot work: `tc` loads its qdiscs as plugins
+  (`q_htb.so`, `f_u32.so`, …) with `dlopen`, so a static binary starts
+  but cannot display or change any qdisc (verified against the iproute2
+  6.9.0 source: `get_tc_lib()` honours `TC_LIB_DIR`, `tc/tc_util.c`).
+  The build environment was assessed on 2026-12-04: iproute2 6.9.0
+  source is fetchable (tarball SHA-256 recorded in `bin/README.md`), a
+  musl cross toolchain is reachable, but there is no Android NDK, no
+  aarch64 cross compiler and no `qemu-aarch64` here (no apt candidate),
+  so a built binary could not be smoke-tested — and the snapshot-push
+  transport used to publish branches rejects binary contents, so a
+  binary could not be pushed through this channel at all. Shipping one
+  needs a cross toolchain (NDK or musl), a qemu smoke test, and a
+  binary-capable push. `bin/README.md` records the full assessment, the
+  slot contract and the manual-install path. On-device verification is
+  pending (device testing is paused).
 - **fq_codel leaf qdiscs under every HTB class (V2-D).** The module shaped
   with HTB but attached no AQM leaf, so queues could grow unbounded under
   load (the v1.3.3-mv1 diagnostic showed ~182 KB HTB backlog / ~1.6 s
