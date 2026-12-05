@@ -2618,7 +2618,7 @@ record_limit_lost() (
         '$2 == s && $3 == r && $4 == d && $5 == "lost" { found = 1 } END { exit !found }' "$EVENTS_FILE" 2>/dev/null; then
         return 0
     fi
-    stamp=$("$SCGKEG_DATE" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || true)
+    stamp=$("$SCGKEG_DATE" -u '+%Y-%m-%d %H:%M:%S' 2>/dev/null || true)
     [ -n "$stamp" ] || stamp="unknown"
     printf '%s|%s|%s|%s|lost\n' "$stamp" "$scope" "$reason" "$detail" >> "$EVENTS_FILE" 2>/dev/null || return 0
     "$SCGKEG_CHMOD" 0600 "$EVENTS_FILE" 2>/dev/null || true
