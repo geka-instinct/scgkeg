@@ -22,6 +22,10 @@
 #   ingressfilters.<dev>  filters already on the ingress hook, e.g. netd's
 #                 BPF offload filters at prefs 2/3 (seeded, not installed
 #                 through the mock: the mock does not model `bpf` adds)
+#   qdiscstats.<dev>  `tc -s qdisc show` Sent bytes for the device
+#                 (a missing file means no counters were recorded, so
+#                 no Sent line is printed; the probe reads that as
+#                 "upstream unavailable")
 # The mock models IPv6 filters (`protocol ipv6`, `match ip6 src|dst`) in
 # both directions, which the engine does not install yet (V2-F mock-first
 # rule): the filter is recorded and listed, so a future engine change is
@@ -129,7 +133,16 @@ case "$obj:$action" in
         # — what the fixtures vary is the shape, which the module's parser
         # must tolerate in both orders.
         if [ "$stats" = "1" ]; then
-            printf ' Sent 123456 bytes 789 pkt (dropped 3, overlimits 0 requeues 0)\n'
+        # The Sent line comes from the qdiscstats fixture only: a missing
+        # fixture means no counters were recorded (the probe's upstream
+        # sample treats that as unavailable), not a 123456-byte counter.
+        # The value still defaults to 123456 when the file holds garbage,
+        # so the old/new-order shape tests keep their illustrative number.
+        if [ -f "$state/qdiscstats.$dev" ]; then
+            qb=$(cat "$state/qdiscstats.$dev" 2>/dev/null)
+            case "$qb" in ''|*[!0-9]*) qb=123456;; esac
+            printf ' Sent %s bytes 789 pkt (dropped 3, overlimits 0 requeues 0)\n' "$qb"
+        fi
             case "$(cat "$state/stats-order" 2>/dev/null)" in
                 old) : ;;
                 *) printf ' rate 0bit 0pps backlog 0b 0p requeues 0\n' ;;
@@ -363,6 +376,14 @@ case "$obj:$action" in
                       bytes=$(awk -v p="$pref" '{ gsub("[|]", " "); if ($1 == p) print $2 }' "$state/ingressstats.$dev" 2>/dev/null)
                       pkts=$(awk -v p="$pref" '{ gsub("[|]", " "); if ($1 == p) print (NF >= 4 ? $3 : 10) }' "$state/ingressstats.$dev" 2>/dev/null)
                     drops=$(awk -v p="$pref" '{ gsub("[|]", " "); if ($1 == p) print (NF >= 4 ? $4 : $3) }' "$state/ingressstats.$dev" 2>/dev/null)
+                    # Fallback: probe counters in ingressfilterstats.$dev ("pref bytes dropped").
+                    if [ -z "$bytes" ]; then
+                    srow=$(awk -v p="$pref" '$1 == p { print $2, $3; exit }' "$state/ingressfilterstats.$dev" 2>/dev/null)
+                    bytes=${srow%% *}; drops=${srow#* }
+                    case "$bytes" in ''|*[!0-9]*) bytes=;; esac
+                    case "$drops" in ''|*[!0-9]*) drops=0;; esac
+                    [ -n "$bytes" ] && pkts=$((bytes / 1500))
+                    fi
                     printf 'filter protocol ip pref %s u32 chain 0\n' "$pref"
                     printf 'filter protocol ip pref %s u32 chain 0 fh 800::800 order 2048 key ht 800 bkt 0 terminal flowid ??? not_in_hw\n' "$pref"
                     if [ -n "$src" ]; then

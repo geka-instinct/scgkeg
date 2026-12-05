@@ -32,6 +32,18 @@ fi
 . "$COMMON" || exit 1
 scgkeg_init_state >/dev/null 2>&1 || true
 
+# Subcommand: the upload capability probe sleeps for a window (default
+# 30 s), so it never runs as part of the full doctor pass; it is on
+# demand only. The exit code follows the probe verdict (0 enforced,
+# 1 bypassed/partial, 2 inconclusive or nothing to probe).
+case "${1:-}" in
+    probe-upload)
+        shift
+        scgkeg_run "$ROOTDIR/scripts/datapath_probe.sh" probe "$@"
+        exit $?
+        ;;
+esac
+
 FAILS=0
 WARNS=0
 iface=""
@@ -47,7 +59,7 @@ check_root() {
 
 check_files() {
     missing=""
-    for script in common.sh hotspot.sh qos_engine.sh device_manager.sh timers.sh proof.sh offload.sh analytics.sh database.sh doctor.sh discovery.sh connectivity.sh quotas.sh webui_job.sh; do
+    for script in common.sh hotspot.sh qos_engine.sh device_manager.sh timers.sh proof.sh offload.sh analytics.sh database.sh doctor.sh discovery.sh connectivity.sh quotas.sh webui_job.sh datapath_probe.sh; do
             [ -f "$ROOTDIR/scripts/$script" ] || missing="$missing $script"
     done
     if [ -z "$missing" ]; then ok scripts "all worker scripts present in $ROOTDIR/scripts"; else bad scripts "missing:$missing"; fi
@@ -76,7 +88,7 @@ check_file_modes() {
         scripts/device_manager.sh scripts/timers.sh scripts/proof.sh \
         scripts/offload.sh scripts/analytics.sh scripts/database.sh \
         scripts/doctor.sh scripts/diag_export.sh scripts/webui_job.sh \
-        scripts/quotas.sh scripts/connectivity.sh scripts/discovery.sh \
+        scripts/quotas.sh scripts/connectivity.sh scripts/discovery.sh scripts/datapath_probe.sh \
         tests/mocks/ip tests/mocks/tc tests/mocks/iw tests/mocks/id \
         tests/mocks/getprop tests/mocks/uname tests/mocks/logcat \
         tests/mocks/dmesg tests/mocks/ksud tests/mocks/ping tests/mocks/settings \
@@ -578,6 +590,22 @@ check_offload() {
     fi
 }
 
+check_probe() {
+    if [ ! -f "$SCGKEG_DATA_DIR/offload.probe" ]; then
+        ok upload-probe "no probe result yet — run: doctor.sh probe-upload (or: sh scripts/datapath_probe.sh probe)"
+        return
+    fi
+    verdict=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" verdict 2>/dev/null)
+    fraction=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" fraction_percent 2>/dev/null)
+    pref=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" pref 2>/dev/null)
+    case "$verdict" in
+        enforced) ok upload-probe "enforced — the police sees ${fraction:-?}% of the upload (pref ${pref:-?})" ;;
+        bypassed|partial) warn upload-probe "$verdict — the police sees only ${fraction:-?}% of the upload (pref ${pref:-?}); the upload limit is NOT enforced" ;;
+        inconclusive) ok upload-probe "inconclusive — not enough traffic to judge; run a client speed test, then re-probe" ;;
+        *) warn upload-probe "unrecognised probe verdict: ${verdict:-<empty>}" ;;
+    esac
+}
+
 check_env() {
     # The recorded environment (C-C1): measure once when there is no
     # record yet, then report the recorded facts — never bare uname or
@@ -671,6 +699,7 @@ check_fq_codel
 check_policy
 check_quotas
 check_offload
+check_probe
 check_ipv6
 check_state
 check_connectivity

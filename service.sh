@@ -128,6 +128,7 @@ ANALYTICS="$SCRIPTDIR/analytics.sh"
 TIMERS="$SCRIPTDIR/timers.sh"
 QUOTAS="$SCRIPTDIR/quotas.sh"
 OFFLOAD="$SCRIPTDIR/offload.sh"
+PROBE="$SCRIPTDIR/datapath_probe.sh"
 
 log "service supervisor started; module=$ROOTDIR boot_wait=${boot_wait}s interval=${INTERVAL}s"
 
@@ -166,6 +167,14 @@ while [ ! -e "$STOP_FILE" ]; do
             if [ -f "$ANALYTICS" ]; then
                 run_sh "$ANALYTICS" sample >> "$LOG_FILE" 2>&1 || true
             fi
+            if [ -f "$PROBE" ]; then
+                # The upload capability probe (U1): runs once after a
+                # limit is applied and client traffic has flowed, in the
+                # background so the supervisor loop never waits for its
+                # 30 s window. It only records a verdict; it never
+                # blocks or changes an apply.
+                run_sh "$PROBE" auto >> "$LOG_FILE" 2>&1 &
+                fi
             # Quotas run last: they evaluate the fresh counters the sample
             # just folded, after timers and the QoS reconcile have settled.
             if [ -f "$QUOTAS" ]; then
