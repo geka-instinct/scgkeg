@@ -1,0 +1,68 @@
+#!/bin/sh
+# WebUI bridge normalisation tests (C-C9): the KernelSU / APatch-MMRL /
+# bare-string return shapes, the runtime probe, the "still running"
+# timeout state, the setsid detached start and the resolved state root.
+# The behaviour is exercised by tests/webui_bridge_test.mjs under node;
+# this file only wires it into the shell suite (CI has node) and keeps a
+# few structural assertions that need no runtime at all.
+set -u
+. "$(dirname "$0")/lib.sh"
+
+grep -q 'normalizeExecResult' "$PROJECT_ROOT/webroot/js/api.js" \
+    && pass "api.js defines normalizeExecResult" \
+    || fail "api.js has no normalizeExecResult"
+grep -q 'probeBridge' "$PROJECT_ROOT/webroot/js/api.js" \
+    && pass "api.js defines the runtime bridge probe" \
+    || fail "api.js has no bridge probe"
+grep -q 'setsid' "$PROJECT_ROOT/webroot/js/api.js" \
+    && pass "api.js starts detached commands with setsid" \
+    || fail "api.js has no setsid detached start"
+grep -q 'timeZone: "UTC"' "$PROJECT_ROOT/webroot/js/ui.js" \
+    && pass "the WebUI stamps refresh times in UTC" \
+    || fail "ui.js does not stamp refresh times in UTC"
+grep -q 'id="bridgeInfo"' "$PROJECT_ROOT/webroot/index.html" \
+    && pass "index.html shows the detected root manager / bridge" \
+    || fail "index.html has no bridge info element"
+grep -q 'bridgeInfo' "$PROJECT_ROOT/webroot/js/ui.js" \
+    && pass "ui.js displays the detected bridge" \
+    || fail "ui.js never displays the bridge info"
+if grep -q '/data/adb/ksu/scgkeg/log/service.log' "$PROJECT_ROOT/webroot/js/api.js"; then
+    fail "api.js still hardcodes the KSU log path"
+else
+    pass "api.js resolves the log path from the detected state root"
+fi
+grep -q 'callback-wrong-order' "$PROJECT_ROOT/webroot/js/api.js" \
+    && pass "api.js refuses a wrong-order callback bridge" \
+    || fail "api.js does not detect a wrong-order callback bridge"
+grep -q 'unknownBridge' "$PROJECT_ROOT/webroot/js/api.js" \
+    && pass "api.js treats a missing exit marker as an unknown bridge" \
+    || fail "api.js does not verify the exit marker"
+
+if command -v node >/dev/null 2>&1; then
+    # node --check only parses (it does not resolve imports), so copy the
+    # .js files to .mjs first: the tree has no "type": "module".
+    js_tmp="$TMP/jscheck"
+    mkdir -p "$js_tmp"
+    for js in api ui; do
+        cp "$PROJECT_ROOT/webroot/js/$js.js" "$js_tmp/$js.mjs"
+        if node --check "$js_tmp/$js.mjs" 2>/dev/null; then
+            pass "webroot/js/$js.js parses as a module"
+        else
+            fail "webroot/js/$js.js has a syntax error"
+        fi
+    done
+    node_out=$(node "$PROJECT_ROOT/tests/webui_bridge_test.mjs" "$PROJECT_ROOT" 2>&1)
+    node_rc=$?
+    printf '%s\n' "$node_out"
+    if [ "$node_rc" -ne 0 ]; then
+        fail "node bridge harness failed (exit $node_rc)"
+    elif printf '%s\n' "$node_out" | grep -q '^FAIL:'; then
+        fail "node bridge harness reported failures"
+    else
+        pass "node bridge harness passes (all return shapes, probe, timeout, setsid, state root)"
+    fi
+else
+    pass "node is not available, JS bridge tests skipped"
+fi
+
+finish

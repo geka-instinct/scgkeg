@@ -20,6 +20,12 @@ function notice(message, kind = "") {
   box.hidden = !message;
 }
 
+function noticeError(error) {
+  // A timeout is a "still running" state, not a failure: neutral styling
+  // so the user does not read it as "the command failed".
+  notice(error.message, error && error.timedOut ? "" : "error");
+}
+
 function setText(id, value) {
   const element = $(id);
   if (element) element.textContent = value === undefined || value === null || value === "" ? "—" : String(value);
@@ -133,12 +139,14 @@ function scheduleDelayedRefresh(delayMs, refreshFn) {
 }
 
 // Every refresh stamps the time the displayed data was fetched, so "is this
-// current?" has an answer on screen instead of a guess.
+// current?" has an answer on screen instead of a guess. The stamp is UTC:
+// the module stores absolute UTC epochs, and the WebView locale/timezone
+// can differ from the system timezone.
 function stampUpdated(ok = true) {
   const element = $("lastUpdated");
   if (!element) return;
-  const time = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
-  element.textContent = ok ? `Updated ${time}` : `Refresh failed at ${time}`;
+  const time = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", timeZone: "UTC" });
+  element.textContent = ok ? `Updated ${time} UTC` : `Refresh failed at ${time} UTC`;
 }
 
 function warnings() {
@@ -209,7 +217,7 @@ async function refreshDashboard() {
       dot.className = "dot bad";
       state.replaceChildren(dot, document.createTextNode("Bridge error"));
     }
-    notice(error.message, "error");
+    noticeError(error);
   }
 }
 
@@ -282,7 +290,7 @@ function deviceRow(row) {
       }
       await refreshDevices({ fresh: false });
     } catch (error) {
-      notice(error.message, "error");
+      noticeError(error);
     } finally {
       busy(apply, false);
     }
@@ -295,7 +303,7 @@ function deviceRow(row) {
       notice(`Limit removed from ${ip}.`, "ok");
       await refreshDevices({ fresh: false });
     } catch (error) {
-      notice(error.message, "error");
+      noticeError(error);
     } finally {
       busy(remove, false);
     }
@@ -309,7 +317,7 @@ function deviceRow(row) {
       notice(await runJob("Soft-blocking device", "timers.sh", args), "ok");
       await refreshDevices({ fresh: false });
     } catch (error) {
-      notice(error.message, "error");
+      noticeError(error);
     } finally {
       busy(block, false);
     }
@@ -408,7 +416,7 @@ async function refreshAnalytics() {
     }
     stampUpdated();
   } catch (error) {
-    notice(error.message, "error");
+    noticeError(error);
   }
 }
 
@@ -421,7 +429,7 @@ async function refreshAdmin() {
     setText("capsOut", caps);
     stampUpdated();
   } catch (error) {
-    notice(error.message, "error");
+    noticeError(error);
   }
 }
 
@@ -465,7 +473,7 @@ function bind() {
       }
       await refreshDashboard();
     } catch (error) {
-      notice(error.message, "error");
+      noticeError(error);
     } finally {
       busy(button, false);
     }
@@ -479,7 +487,7 @@ function bind() {
       notice("Global limit cleared.", "ok");
       await refreshDashboard();
     } catch (error) {
-      notice(error.message, "error");
+      noticeError(error);
     } finally {
       busy(button, false);
     }
@@ -499,7 +507,7 @@ function bind() {
       notice(await runJob("Applying upload limit", "qos_engine.sh", ["apply-global-up", rate]), "ok");
       await refreshDashboard();
     } catch (error) {
-      notice(error.message, "error");
+      noticeError(error);
     } finally {
       busy(button, false);
     }
@@ -513,7 +521,7 @@ function bind() {
       notice("Upload limit cleared.", "ok");
       await refreshDashboard();
     } catch (error) {
-      notice(error.message, "error");
+      noticeError(error);
     } finally {
       busy(button, false);
     }
@@ -528,7 +536,7 @@ function bind() {
       notice("All device limits cleared.", "ok");
       await refreshDevices({ fresh: false });
     } catch (error) {
-      notice(error.message, "error");
+      noticeError(error);
     } finally {
       busy(button, false);
     }
@@ -542,7 +550,7 @@ function bind() {
       notice("Sample recorded.", "ok");
       await refreshAnalytics();
     } catch (error) {
-      notice(error.message, "error");
+      noticeError(error);
     } finally {
       busy(button, false);
     }
@@ -572,7 +580,7 @@ function bind() {
       else stampUpdated();
     } catch (error) {
       stampUpdated(false);
-      notice(error.message, "error");
+      noticeError(error);
     } finally {
       busy(button, false);
     }
@@ -618,7 +626,7 @@ function bind() {
       await api.setSetting("interval", value);
       notice(`Service interval saved: ${value}s (applies on the next service start).`, "ok");
     } catch (error) {
-      notice(error.message, "error");
+      noticeError(error);
     }
   });
   $("saveForeign")?.addEventListener("click", async () => {
@@ -627,17 +635,27 @@ function bind() {
       await api.setSetting("allow_replace_foreign", value);
       notice("Setting saved.", "ok");
     } catch (error) {
-      notice(error.message, "error");
+      noticeError(error);
     }
   });
 }
 
 async function init() {
   bind();
+  // Report which root manager / bridge shape was found, not just "WebUI
+  // unavailable": on APatch/MMRL the page used to fail without saying why.
+  try {
+    const info = await api.bridgeInfo();
+    setText("bridgeInfo", info.ok ? `${info.manager} · ${info.callForm} bridge (${info.returnShape})` : info.detail);
+    if (!info.ok) notice(info.detail, "error");
+  } catch (error) {
+    setText("bridgeInfo", error.message);
+    noticeError(error);
+  }
   try {
     capabilities = await api.capabilities();
   } catch (error) {
-    notice(error.message, "error");
+    noticeError(error);
   }
   await refreshDashboard();
   try {

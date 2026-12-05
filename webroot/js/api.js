@@ -2,11 +2,22 @@
  * Author: GEKA (@GEKA_EP)
  * Channel: https://t.me/SCGKEG
  *
- * Talks to the module scripts through the KernelSU WebUI bridge. Two bridge
- * shapes exist in the wild: a callback form (exec(cmd, options, cb)) and a
- * synchronous form (exec(cmd) -> stdout). Both are supported; the shape is
- * detected once with a cheap probe, and the synchronous path wraps the command
- * so exit status and stderr still come back.
+ * Talks to the module scripts through the root manager's WebUI bridge.
+ * The bridge is not one API: KernelSU returns {errno, stdout, stderr},
+ * APatch/MMRL return {out, err, code}, and older ReSukiSU/APatch builds
+ * return a bare stdout string. Every exec result is passed through
+ * normalizeExecResult() before any parsing, and the bridge shape is
+ * detected once per session by probeBridge() (return shape, call form,
+ * argument order / errno convention, exit marker). A bridge whose shape
+ * cannot be verified is reported as unknown and refused — a wrong-order
+ * bridge that silently misreports failures is worse than one that fails
+ * loudly.
+ *
+ * Two bridge behaviours shape everything else here: sync exec() blocks
+ * the page's JavaScript while it runs, and exec() runs in a temporary
+ * root shell that is destroyed when the command returns — so a daemon
+ * started from the WebUI must use setsid (see startDetached()) and
+ * persist its output to a file under the state root.
  */
 
 const MODULE_ID = "scgkeg";
@@ -15,8 +26,39 @@ const MODULE_CANDIDATES = [
   `/data/adb/modules_update/${MODULE_ID}`
 ];
 
+// State roots per root manager, in the order the shell side prefers them.
+// The shell-side default is the KernelSU root; C-C1 owns resolving it on
+// the shell side, and the JS side mirrors the same candidates here so the
+// log tail (and any future file read) follows the detected manager instead
+// of the hardcoded KernelSU path.
+const STATE_ROOT_CANDIDATES = [
+  "/data/adb/ksu/scgkeg",     // KernelSU (also the shell-side default)
+  "/data/adb/ap/scgkeg",      // APatch
+  "/data/adb/magisk/scgkeg"   // Magisk
+];
+
+const MANAGER_DIRS = [
+  { dir: "/data/adb/ksu", name: "ksu", label: "KernelSU" },
+  { dir: "/data/adb/ap", name: "ap", label: "APatch" },
+  { dir: "/data/adb/magisk", name: "magisk", label: "Magisk" }
+];
+
+// Per-command timeouts (audit 14.4): a status read must answer quickly,
+// while doctor, proof and a diagnostic export legitimately take longer.
+// A timeout is a "still running" state, never an error that implies the
+// command failed — see run().
+const TIMEOUT_STATUS_MS = 60000;
+const TIMEOUT_DOCTOR_MS = 120000;
+const TIMEOUT_DIAG_MS = 180000;
+
 let moduleDir = null;
-let bridgeMode = null;
+let bridgeInfo = null;
+let managerLabel = null;
+let stateRoot = null;
+// The raw return shape the last callback delivered ("kernelsu-object" for
+// the (errno, stdout, stderr) triple, else the sync-style shape). Read by
+// probeBridge() right after its own probe call, while it is still fresh.
+let callbackRawShape = "unknown";
 
 function bridge() {
   const ksu = globalThis.ksu;
@@ -24,20 +66,97 @@ function bridge() {
   return ksu;
 }
 
+/* Normalise a bridge exec result to the KernelSU shape
+ * {stdout, stderr, errno} (plus timedOut when set by the caller).
+ *   string           -> {stdout: <string>, stderr: "", errno: 0}
+ *   {out, err, code} -> {stdout: out, stderr: err, errno: code}
+ *   {stdout, stderr, errno} -> unchanged (values coerced, defaults filled)
+ * Anything else (null, a number, an object with neither stdout nor out)
+ * is an error, never a silent success: errno 1 with the reason in stderr.
+ */
+export function normalizeExecResult(result) {
+  if (result === null || result === undefined) {
+    return { stdout: "", stderr: "The WebUI bridge returned no result.", errno: 1 };
+  }
+  if (typeof result === "string" || typeof result === "number" || typeof result === "boolean") {
+    // Bare-string bridge (older ReSukiSU / APatch): stdout only, no exit
+    // code travels with it. The sync path still gets the exit code from
+    // its __SCGKEG_EXIT__ marker, so this errno 0 is only the "the bridge
+    // itself did not report a failure" convention, not a command verdict.
+    return { stdout: String(result), stderr: "", errno: 0 };
+  }
+  if (typeof result === "object") {
+    if (result.timedOut) {
+      return { stdout: "", stderr: "", errno: 1, timedOut: true };
+    }
+    const asText = value => (typeof value === "string" || typeof value === "number") ? String(value) : null;
+    if (result.stdout !== undefined) {
+      const stdout = asText(result.stdout);
+      const stderr = result.stderr == null ? "" : asText(result.stderr);
+      if (stdout === null || stderr === null) {
+        return { stdout: "", stderr: "The WebUI bridge returned an unrecognised result shape.", errno: 1 };
+      }
+      return { stdout, stderr, errno: result.errno == null ? 0 : (Number(result.errno) || 0) };
+    }
+    if (result.out !== undefined) {
+      const stdout = asText(result.out);
+      const stderr = result.err == null ? "" : asText(result.err);
+      if (stdout === null || stderr === null) {
+        return { stdout: "", stderr: "The WebUI bridge returned an unrecognised result shape.", errno: 1 };
+      }
+      return { stdout, stderr, errno: result.code == null ? 0 : (Number(result.code) || 0) };
+    }
+  }
+  return { stdout: "", stderr: "The WebUI bridge returned an unrecognised result shape.", errno: 1 };
+}
+
+// The raw return shape of one sync exec call, for the probe report only:
+// "string" (bare stdout), "kernelsu-object" ({stdout,...}),
+// "apatch-object" ({out,...}) or "unknown".
+function rawReturnShape(result) {
+  if (typeof result === "string") return "string";
+  if (result && typeof result === "object") {
+    if (typeof result.stdout === "string" || typeof result.stdout === "number") return "kernelsu-object";
+    if (typeof result.out === "string" || typeof result.out === "number") return "apatch-object";
+  }
+  return "unknown";
+}
+
 function callbackExec(command, timeoutMs) {
   const ksu = bridge();
   return new Promise(resolve => {
     const name = `__scgkeg_cb_${Date.now()}_${Math.floor(Math.random() * 1e6)}`;
     let settled = false;
+    let timer = null;
     const finish = result => {
       if (settled) return;
       settled = true;
+      if (timer !== null) clearTimeout(timer);
       try { delete globalThis[name]; } catch (_) { /* ignore */ }
       resolve(result);
     };
-    globalThis[name] = (errno, stdout, stderr) =>
-      finish({ errno: Number(errno) || 0, stdout: stdout || "", stderr: stderr || "" });
-    setTimeout(() => finish(null), timeoutMs);
+    // KernelSU calls back as (errno, stdout, stderr). Some bridges call
+    // back with a single result object instead — normalise that too.
+    // stdout/stderr are coerced to strings: a wrong-order bridge passes
+    // the exit code where stdout belongs, and that must not crash the
+    // probe (it must be detected as a wrong-order bridge instead).
+    // The raw shape the callback delivered is recorded for the probe:
+    // the (errno, stdout, stderr) triple is the KernelSU object
+    // convention, a single object is shaped like the sync return.
+    globalThis[name] = (first, stdout, stderr) => {
+      if (first && typeof first === "object") {
+        callbackRawShape = rawReturnShape(first);
+        finish(normalizeExecResult(first));
+        return;
+      }
+      callbackRawShape = "kernelsu-object";
+      finish({
+        errno: Number(first) || 0,
+        stdout: stdout == null ? "" : String(stdout),
+        stderr: stderr == null ? "" : String(stderr)
+      });
+    };
+    timer = setTimeout(() => finish({ errno: 1, stdout: "", stderr: "", timedOut: true }), timeoutMs);
     try {
       ksu.exec(command, JSON.stringify({}), name);
     } catch (error) {
@@ -46,35 +165,162 @@ function callbackExec(command, timeoutMs) {
   });
 }
 
-function syncExec(command) {
+// Exported for the node test harness (tests/webui_bridge_test.mjs).
+export function syncExec(command) {
   const ksu = bridge();
   const marker = "__SCGKEG_EXIT__";
   let raw;
   try {
-    raw = String(ksu.exec(`{ ${command} ; } 2>&1; echo "${marker}$?"`) ?? "");
+    raw = ksu.exec(`{ ${command} ; } 2>&1; echo "${marker}$?"`);
   } catch (error) {
     return { errno: 127, stdout: "", stderr: String(error) };
   }
-  const match = raw.match(new RegExp(`${marker}(\\d+)\\s*$`));
-  const errno = match ? Number(match[1]) : 0;
-  const stdout = match ? raw.slice(0, match.index) : raw;
-  return { errno, stdout, stderr: errno === 0 ? "" : stdout };
-}
-
-async function detectMode() {
-  if (bridgeMode) return bridgeMode;
-  if (!bridge()) throw new Error("KernelSU WebUI bridge is unavailable. Open this page from KernelSU Manager.");
-  const probe = await callbackExec("echo scgkeg", 1500);
-  bridgeMode = probe && probe.stdout.includes("scgkeg") ? "callback" : "sync";
-  return bridgeMode;
-}
-
-async function execRaw(command) {
-  const mode = await detectMode();
-  if (mode === "callback") {
-    const result = await callbackExec(command, 60000);
-    return result || { errno: 1, stdout: "", stderr: "The WebUI bridge did not answer in time." };
+  // Normalise BEFORE parsing: on an APatch/MMRL bridge the raw result is
+  // an object, and String() of it would be "[object Object]" — the marker
+  // regex would then fail and errno would wrongly default to 0.
+  const result = normalizeExecResult(raw);
+  const match = result.stdout.match(new RegExp(`${marker}(\\d+)\\s*$`));
+  if (!match) {
+    // A missing marker means "unknown bridge", never success: errno must
+    // not default to 0 on a failed parse — a failed command would look
+    // successful and a truncating bridge would look healthy.
+    return { errno: 1, stdout: result.stdout, stderr: "The WebUI bridge returned output without an exit marker (unknown bridge shape).", unknownBridge: true };
   }
+  const errno = Number(match[1]);
+  const stdout = result.stdout.slice(0, match.index);
+  return { errno, stdout, stderr: errno === 0 ? result.stderr : (result.stderr || stdout) };
+}
+
+// The probe command exits 3 inside a subshell, so the exit code travels
+// with the result while the wrapping shell survives to print the sync
+// exit marker. (A bare `echo scgkeg; exit 3` would kill the shell before
+// the marker echo runs, and the sync probe would always report "unknown".)
+const PROBE_COMMAND = "(echo scgkeg; exit 3)";
+
+/* Runtime bridge probe, cached for the session. Detects, in order:
+ *   1. the raw sync return shape (string vs object, which keys),
+ *   2. the callback form AND its argument order / errno convention —
+ *      the probe must come back as errno 3 with "scgkeg" in stdout. A
+ *      bridge that answers with the right text but the wrong errno is a
+ *      wrong-order bridge: untrusted, not "working" (audit 14.2),
+ *   3. the sync form and its exit marker, verified on the probe call
+ *      too — a missing marker means "unknown bridge", not success
+ *      (audit 14.3).
+ * The result is {ok, manager, callForm, returnShape, detail}. When the
+ * bridge cannot be verified, ok is false and execRaw() refuses to run
+ * commands rather than risk misreporting failures. The shell/CLI keeps
+ * working in that case (gate G16).
+ */
+export async function probeBridge() {
+  if (bridgeInfo) return bridgeInfo;
+  const ksu = bridge();
+  if (!ksu) {
+    bridgeInfo = {
+      ok: false, manager: "none", callForm: "none", returnShape: "none",
+      detail: "No WebUI bridge found (window.ksu is missing). Open this page from the manager's WebUI button; the shell/CLI still works."
+    };
+    return bridgeInfo;
+  }
+  let returnShape = "unknown";
+  try {
+    const raw = ksu.exec("echo scgkeg");
+    returnShape = rawReturnShape(raw);
+    if (returnShape !== "unknown" && !normalizeExecResult(raw).stdout.includes("scgkeg")) returnShape = "unknown";
+  } catch (_) { /* the sync form is unavailable; the callback probe decides */ }
+  let callForm = "unknown";
+  const cb = await callbackExec(PROBE_COMMAND, 1500);
+  if (cb && !cb.timedOut && cb.stdout.includes("scgkeg") && cb.errno === 3) {
+    callForm = "callback";
+    // The callback's own raw shape is the authoritative one for the
+    // report: on KernelSU the sync call returns a bare string, while the
+    // callback delivers the {errno, stdout, stderr} object.
+    if (callbackRawShape !== "unknown") returnShape = callbackRawShape;
+  } else if (cb && !cb.timedOut && cb.stdout.includes("scgkeg")) {
+    callForm = "callback-wrong-order";
+  }
+  let syncVerified = false;
+  const sync = syncExec(PROBE_COMMAND);
+  if (!sync.unknownBridge && sync.stdout.includes("scgkeg") && sync.errno === 3) {
+    syncVerified = true;
+    if (callForm === "unknown") callForm = "sync";
+  }
+  if (callForm === "callback" || (callForm === "sync" && syncVerified)) {
+    bridgeInfo = { ok: true, manager: "unknown", callForm, returnShape, detail: "" };
+  } else {
+    bridgeInfo = {
+      ok: false, manager: "unknown", callForm, returnShape,
+      detail: `Unknown WebUI bridge (call form: ${callForm}, return shape: ${returnShape}). The bridge answered but its exit-code convention could not be verified, so the WebUI refuses to run commands rather than risk misreporting failures. The shell/CLI still works.`
+    };
+  }
+  return bridgeInfo;
+}
+
+// Test / re-probe hook: forget the cached probe, manager, state root and
+// module dir so the next call re-detects the bridge from scratch.
+export function resetBridgeState() {
+  bridgeInfo = null;
+  managerLabel = null;
+  stateRoot = null;
+  moduleDir = null;
+  callbackRawShape = "unknown";
+}
+
+export function getBridgeInfo() {
+  return bridgeInfo;
+}
+
+/* Which root manager is this device running under? The manager's own
+ * directory is the evidence; the bridge return shape is only the fallback
+ * when no directory answers. KernelSU-Next / SukiSU share /data/adb/ksu
+ * and the KernelSU object shape, so they report as "KernelSU" — they
+ * cannot be told apart by path or bridge shape.
+ */
+async function detectManager() {
+  if (managerLabel) return managerLabel;
+  const info = await probeBridge();
+  let dirs = "";
+  try {
+    const probe = MANAGER_DIRS.map(m => `test -d ${m.dir} && echo ${m.name}`).join("; ");
+    const result = await execRaw(probe);
+    dirs = result.stdout || "";
+  } catch (_) { /* no directory evidence; fall back to the bridge shape */ }
+  const has = name => dirs.split(/\r?\n/).map(line => line.trim()).includes(name);
+  if (has("ap") && (info.returnShape === "apatch-object" || info.returnShape === "string")) managerLabel = "APatch";
+  else if (has("ksu")) managerLabel = "KernelSU";
+  else if (has("ap")) managerLabel = "APatch";
+  else if (has("magisk")) managerLabel = "Magisk";
+  else if (info.returnShape === "apatch-object") managerLabel = "APatch / MMRL (inferred from bridge shape)";
+  else if (info.returnShape === "string") managerLabel = "ReSukiSU / older APatch (inferred from bridge shape)";
+  else if (info.returnShape === "kernelsu-object") managerLabel = "KernelSU-compatible";
+  else managerLabel = "unknown";
+  return managerLabel;
+}
+
+/* Resolve the module's state root the same way the shell side does: try
+ * each manager's candidate and take the first whose service log exists.
+ * When no log exists yet (fresh install, supervisor not started), fall
+ * back to the detected manager's conventional root — the KernelSU root
+ * for the reference device, which is the path the old code hardcoded.
+ */
+export async function resolveStateRoot() {
+  if (stateRoot) return stateRoot;
+  const manager = await detectManager();
+  const preferred = manager === "APatch" ? "/data/adb/ap/scgkeg" : manager === "Magisk" ? "/data/adb/magisk/scgkeg" : "/data/adb/ksu/scgkeg";
+  const ordered = [...STATE_ROOT_CANDIDATES].sort((a, b) => (a === preferred ? -1 : b === preferred ? 1 : 0));
+  for (const root of ordered) {
+    try {
+      const result = await execRaw(`test -f ${shellQuote(`${root}/log/service.log`)} && echo ok`);
+      if (result.stdout.trim() === "ok") { stateRoot = root; return stateRoot; }
+    } catch (_) { /* try the next candidate */ }
+  }
+  stateRoot = preferred;
+  return stateRoot;
+}
+
+export async function execRaw(command, timeoutMs = TIMEOUT_STATUS_MS) {
+  const info = await probeBridge();
+  if (!info.ok) throw new Error(info.detail);
+  if (info.callForm === "callback") return callbackExec(command, timeoutMs);
   return syncExec(command);
 }
 
@@ -86,6 +332,11 @@ async function resolveModuleDir() {
   if (moduleDir) return moduleDir;
   for (const candidate of MODULE_CANDIDATES) {
     const result = await execRaw(`test -f ${shellQuote(`${candidate}/module.prop`)} && echo ok`);
+    if (result.timedOut) {
+      const error = new Error("The WebUI bridge did not answer in time.");
+      error.timedOut = true;
+      throw error;
+    }
     if (result.stdout.trim() === "ok") {
       moduleDir = candidate;
       return moduleDir;
@@ -98,11 +349,16 @@ async function resolveModuleDir() {
 // the server-side check is the authoritative one.
 const ALLOWED_SCRIPTS = new Set(["hotspot.sh", "qos_engine.sh", "device_manager.sh", "timers.sh", "proof.sh", "offload.sh", "analytics.sh", "database.sh", "doctor.sh", "diag_export.sh", "webui_job.sh", "quotas.sh"]);
 
-async function run(scriptName, args = []) {
+export async function run(scriptName, args = [], timeoutMs = TIMEOUT_STATUS_MS) {
   const dir = await resolveModuleDir();
   if (!ALLOWED_SCRIPTS.has(scriptName)) throw new Error("Unsupported backend script.");
   const command = ["/system/bin/sh", shellQuote(`${dir}/scripts/${scriptName}`), ...args.map(shellQuote)].join(" ");
-  const result = await execRaw(command);
+  const result = await execRaw(command, timeoutMs);
+  if (result.timedOut) {
+    const error = new Error(`The command is still running on the device (no answer within ${Math.round(timeoutMs / 1000)}s). It may still complete — check the status again instead of re-applying.`);
+    error.timedOut = true;
+    throw error;
+  }
   if (result.errno !== 0) {
     throw new Error((result.stderr || result.stdout || `Backend command failed (${result.errno}).`).trim());
   }
@@ -110,11 +366,39 @@ async function run(scriptName, args = []) {
 }
 
 export function parseJobStatus(text) {
-  const lines = String(text || "").split(/\r?\n/);
-  const head = (lines[0] || "").split("|");
-  const status = head[0] || "unknown";
-  const code = Number(head[1] || "0") || 0;
-  return { status, code, output: lines.slice(1).join("\n").trim() };
+    const lines = String(text || "").split(/\r?\n/);
+    const head = (lines[0] || "").split("|");
+    const status = head[0] || "unknown";
+    const code = Number(head[1] || "0") || 0;
+    return {status, code, output: lines.slice(1).join("\n").trim()};
+}
+
+/* Start an allowlisted backend script detached from the bridge's
+ * temporary root shell: exec() runs in a shell that is destroyed when the
+ * command returns, so a naive `cmd &` dies with it. setsid() puts the
+ * child in a new session (nohup alone does not detach it from the dying
+ * shell) and its output goes to a file under the state root for the WebUI
+ * to read back. Returns {id, log}. This is the primitive the async job
+ * runner (PR #4's webui_job.sh) will use at rebase time; no button calls
+ * it yet.
+ */
+export async function startDetached(scriptName, args = []) {
+  if (!ALLOWED_SCRIPTS.has(scriptName)) throw new Error("Unsupported backend script.");
+  const dir = await resolveModuleDir();
+  const root = await resolveStateRoot();
+  const id = `w${Date.now().toString(36)}${Math.floor(Math.random() * 0xffffff).toString(36)}`;
+  const log = `${root}/log/webui-${id}.log`;
+  const command = `setsid /system/bin/sh ${shellQuote(`${dir}/scripts/${scriptName}`)} ${args.map(shellQuote).join(" ")} >${shellQuote(log)} 2>&1 < /dev/null & echo ${id}`;
+  const result = await execRaw(command);
+  if (result.timedOut) {
+    const error = new Error("The detached start did not answer in time.");
+    error.timedOut = true;
+    throw error;
+  }
+  if (result.errno !== 0) {
+    throw new Error((result.stderr || result.stdout || `Detached start failed (${result.errno}).`).trim());
+  }
+  return { id, log };
 }
 
 export function assertRate(rate) {
@@ -237,7 +521,10 @@ export const api = {
   async proof(seconds = 10) {
     const n = Number(seconds);
     if (!Number.isInteger(n) || n < 3 || n > 50) throw new Error("Seconds must be between 3 and 50.");
-    return run("proof.sh", [String(n)]);
+    // The measurement itself takes `n` seconds, so the bridge timeout is
+    // the measurement plus a margin — a fixed 60 s would cut a 50 s proof
+    // short on a slow bridge.
+    return run("proof.sh", [String(n)], (n + 30) * 1000);
   },
   async offloadStatus() {
     return run("offload.sh", ["status"]);
@@ -317,15 +604,35 @@ export const api = {
   async logs(lines = 200) {
     const count = Number(lines);
     if (!Number.isInteger(count) || count < 1 || count > 1000) throw new Error("Invalid log line count.");
-    const result = await execRaw(`tail -n ${count} ${shellQuote("/data/adb/ksu/scgkeg/log/service.log")} 2>/dev/null || true`);
+    // The log lives under the resolved state root, not a hardcoded
+    // KernelSU path: on APatch/Magisk the old path silently showed
+    // nothing.
+    const root = await resolveStateRoot();
+    const result = await execRaw(`tail -n ${count} ${shellQuote(`${root}/log/service.log`)} 2>/dev/null || true`);
     return result.stdout;
   },
   async exportDiagnostics() {
-    return run("diag_export.sh", []);
+    return run("diag_export.sh", [], TIMEOUT_DIAG_MS);
   },
   async doctor() {
-    const result = await execRaw(`/system/bin/sh ${shellQuote(`${await resolveModuleDir()}/scripts/doctor.sh`)} 2>&1 || true`);
+    const result = await execRaw(`/system/bin/sh ${shellQuote(`${await resolveModuleDir()}/scripts/doctor.sh`)} 2>&1 || true`, TIMEOUT_DOCTOR_MS);
+    if (result.timedOut) {
+      const error = new Error("Doctor is still running on the device (no answer within 120s). It may still complete — check again instead of re-running.");
+      error.timedOut = true;
+      throw error;
+    }
     return result.stdout;
+  },
+  // The detected bridge/manager for the status display: which manager was
+  // found and which bridge shape it speaks. Unknown manager ⇒ the WebUI
+  // refuses its own features; the shell/CLI keeps working.
+  async bridgeInfo() {
+    const info = await probeBridge();
+    if (!info.ok) return info;
+    return { ...info, manager: await detectManager() };
+  },
+  async startDetached(scriptName, args = []) {
+    return startDetached(scriptName, args);
   },
   async backup() {
     return run("database.sh", ["backup"]);

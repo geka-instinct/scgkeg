@@ -1,0 +1,303 @@
+// Node harness for the WebUI bridge normalisation (C-C9).
+// Run by tests/test_webui_bridge.sh; never runs on the device.
+// Usage: node webui_bridge_test.mjs <project-root>
+//
+// api.js is an ES module by content but a .js file in a tree without
+// "type": "module", so it is copied to a .mjs file before importing.
+// Each fixture installs a fake globalThis.ksu that emulates one manager's
+// exec() return shape; a tiny shell emulator answers exactly the command
+// shapes the WebUI issues.
+import { copyFileSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+
+const projectRoot = process.argv[2];
+if (!projectRoot) {
+  console.error("usage: node webui_bridge_test.mjs <project-root>");
+  process.exit(2);
+}
+
+const work = mkdtempSync(join(tmpdir(), "scgkeg-webui-bridge-"));
+const apiPath = join(work, "api-under-test.mjs");
+copyFileSync(join(projectRoot, "webroot/js/api.js"), apiPath);
+const apiModule = await import(pathToFileURL(apiPath).href);
+const api = apiModule.default;
+const { normalizeExecResult, probeBridge, resetBridgeState, resolveStateRoot,
+  startDetached, execRaw, run, syncExec } = apiModule;
+
+let passed = 0;
+let failed = 0;
+function check(condition, label, extra = "") {
+  if (condition) { passed++; console.log(`PASS: ${label}`); }
+  else { failed++; console.log(`FAIL: ${label}${extra ? ` (${extra})` : ""}`); }
+}
+function eq(actual, expected, label) {
+  check(actual === expected, label, `expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
+}
+function contains(haystack, needle, label) {
+  check(String(haystack).includes(needle), label, `expected to contain ${JSON.stringify(needle)}, got ${JSON.stringify(haystack)}`);
+}
+
+// Minimal shell emulator for the commands api.js issues. It understands
+// exactly those command shapes — nothing more. `seen` records every raw
+// command string handed to exec(), for assertions about what the WebUI
+// asked for (e.g. which log path it tailed).
+function makeShell({ files = new Set(), dirs = new Set(), caps = "tc_available=1\ntc_htb=1\n" } = {}) {
+  const seen = [];
+  function runCmd(rawCmd) {
+    seen.push(rawCmd);
+    const cmd = rawCmd.replace(/'/g, "");
+    let m = cmd.match(/^setsid \/system\/bin\/sh .* & echo (\S+)\s*$/);
+    if (m) return { stdout: `${m[1]}\n`, code: 0 };
+    m = cmd.match(/^\{ (.*) ; \} 2>&1; echo "__SCGKEG_EXIT__\$\?"\s*$/);
+    if (m) {
+      const inner = runCmd(m[1]);
+      return { stdout: `${inner.stdout}__SCGKEG_EXIT__${inner.code}\n`, code: inner.code };
+    }
+    if (cmd === "(echo scgkeg; exit 3)") return { stdout: "scgkeg\n", code: 3 };
+    if (cmd === "echo scgkeg") return { stdout: "scgkeg\n", code: 0 };
+    if (cmd.startsWith("test ")) {
+      const out = [];
+      for (const part of cmd.split("; ")) {
+        const tm = part.match(/^test -(f|d) (\S+) && echo (\S+)$/);
+        if (!tm) return { stdout: "", code: 1 };
+        if ((tm[1] === "f" ? files : dirs).has(tm[2])) out.push(tm[3]);
+      }
+      return { stdout: out.length ? `${out.join("\n")}\n` : "", code: out.length ? 0 : 1 };
+    }
+    m = cmd.match(/^tail -n (\d+) (\S+) 2>\/dev\/null \|\| true$/);
+    if (m) return { stdout: files.has(m[2]) ? "log line 1\nlog line 2\n" : "", code: 0 };
+    m = cmd.match(/^\/system\/bin\/sh (\S+)\/scripts\/(\S+?)(?: |$)(.*)$/);
+    if (m) {
+      if (m[2] === "qos_engine.sh" && /capabilities/.test(cmd)) return { stdout: caps, code: 0 };
+      if (m[2] === "doctor.sh") return { stdout: "doctor: ok\n", code: 0 };
+      return { stdout: "ok\n", code: 0 };
+    }
+    return { stdout: "", code: 127 };
+  }
+  return { seen, runCmd };
+}
+
+// KernelSU: sync exec returns a bare stdout string; callback exec calls
+// back as (errno, stdout, stderr).
+function kernelSUBridge(shell) {
+  return {
+    exec(cmd, _options, cbName) {
+      if (cbName !== undefined) {
+        const r = shell.runCmd(cmd);
+        const cb = globalThis[cbName];
+        if (typeof cb === "function") cb(r.code, r.stdout, "");
+        return undefined;
+      }
+      return shell.runCmd(cmd).stdout;
+    }
+  };
+}
+
+// APatch/MMRL: sync exec returns {out, err, code}; this build never
+// answers the callback form, so the probe must fall back to sync.
+function apatchBridge(shell) {
+  return {
+    exec(cmd, _options, cbName) {
+      if (cbName !== undefined) return undefined;
+      const r = shell.runCmd(cmd);
+      return { out: r.stdout, err: "", code: r.code };
+    }
+  };
+}
+
+// Older ReSukiSU / APatch: sync exec returns a bare stdout string and
+// there is no callback form at all.
+function bareStringBridge(shell) {
+  return {
+    exec(cmd, _options, cbName) {
+      if (cbName !== undefined) return undefined;
+      return shell.runCmd(cmd).stdout;
+    }
+  };
+}
+
+// Wrong-order bridge: the callback fires as (stdout, errno, stderr)
+// instead of (errno, stdout, stderr). With a working sync form the probe
+// must pick sync; with a truncating sync form it must fail loudly.
+function wrongOrderBridge(shell, { truncateSync = false } = {}) {
+  return {
+    exec(cmd, _options, cbName) {
+      if (cbName !== undefined) {
+        const r = shell.runCmd(cmd);
+        const cb = globalThis[cbName];
+        if (typeof cb === "function") cb(r.stdout, r.code, "");
+        return undefined;
+      }
+      const r = shell.runCmd(cmd);
+      if (truncateSync) return r.stdout.replace(/__SCGKEG_EXIT__\d+\s*$/, "");
+      return r.stdout;
+    }
+  };
+}
+
+// Answers the probe, then never answers another callback call: the
+// timeout path. (The sync form still works, but the probe caches the
+// callback form, so later calls go through the callback and time out.)
+function flakyBridge(shell) {
+  let calls = 0;
+  return {
+    exec(cmd, _options, cbName) {
+      if (cbName !== undefined) {
+        calls++;
+        if (cmd === "(echo scgkeg; exit 3)" && calls === 1) {
+          const cb = globalThis[cbName];
+          if (typeof cb === "function") cb(3, "scgkeg\n", "");
+        }
+        return undefined;
+      }
+      return shell.runCmd(cmd).stdout;
+    }
+  };
+}
+
+const KSU_FILES = new Set(["/data/adb/modules/scgkeg/module.prop", "/data/adb/ksu/scgkeg/log/service.log"]);
+const KSU_DIRS = new Set(["/data/adb/ksu"]);
+const APATCH_FILES = new Set(["/data/adb/modules/scgkeg/module.prop", "/data/adb/ap/scgkeg/log/service.log"]);
+const APATCH_DIRS = new Set(["/data/adb/ap"]);
+
+try {
+  // --- 1. normalizeExecResult: one shape per manager -------------------
+  let r = normalizeExecResult({ errno: 0, stdout: "ok\n", stderr: "" });
+  eq(r.stdout, "ok\n", "normalize: KernelSU object passes through (stdout)");
+  eq(r.errno, 0, "normalize: KernelSU object passes through (errno)");
+  r = normalizeExecResult({ out: "ok\n", err: "warn\n", code: 3 });
+  eq(r.stdout, "ok\n", "normalize: APatch/MMRL object maps out -> stdout");
+  eq(r.stderr, "warn\n", "normalize: APatch/MMRL object maps err -> stderr");
+  eq(r.errno, 3, "normalize: APatch/MMRL object maps code -> errno");
+  r = normalizeExecResult({ out: "ok\n", err: "", code: "0" });
+  eq(r.errno, 0, "normalize: string code coerces to a number");
+  r = normalizeExecResult("scgkeg\n");
+  eq(r.stdout, "scgkeg\n", "normalize: bare string becomes stdout");
+  eq(r.errno, 0, "normalize: bare string carries errno 0");
+  r = normalizeExecResult(42);
+  eq(r.stdout, "42", "normalize: a number result becomes stdout text");
+  r = normalizeExecResult(null);
+  eq(r.errno, 1, "normalize: null is an error, not a silent success");
+  contains(r.stderr, "no result", "normalize: null explains itself");
+  r = normalizeExecResult({});
+  eq(r.errno, 1, "normalize: an object with neither stdout nor out is an error");
+  r = normalizeExecResult({ stdout: "x\n" });
+  eq(r.errno, 0, "normalize: KernelSU object without errno defaults to 0");
+  eq(r.stderr, "", "normalize: KernelSU object without stderr defaults to empty");
+  r = normalizeExecResult({ errno: 1, stdout: "", stderr: "", timedOut: true });
+  eq(r.timedOut, true, "normalize: the timedOut flag survives normalisation");
+
+  // --- 2. KernelSU end to end ------------------------------------------
+  resetBridgeState();
+  const ksuShell = makeShell({ files: KSU_FILES, dirs: KSU_DIRS });
+  globalThis.ksu = kernelSUBridge(ksuShell);
+  let info = await probeBridge();
+  eq(info.ok, true, "KernelSU probe: bridge verified");
+  eq(info.callForm, "callback", "KernelSU probe: callback form selected");
+  eq(info.returnShape, "kernelsu-object", "KernelSU probe: return shape is the KernelSU object");
+  check(await probeBridge() === info, "KernelSU probe: result is cached for the session");
+  info = await api.bridgeInfo();
+  eq(info.manager, "KernelSU", "KernelSU probe: manager reported as KernelSU");
+  eq(await resolveStateRoot(), "/data/adb/ksu/scgkeg", "KernelSU: state root is the KSU default");
+  const caps = await api.capabilities();
+  eq(caps.tc_available, "1", "KernelSU: Apply flow works end to end (capabilities parsed)");
+  const logs = await api.logs();
+  contains(logs, "log line 1", "KernelSU: log tail returns the service log");
+  check(ksuShell.seen.some(c => c.includes("/data/adb/ksu/scgkeg/log/service.log")),
+    "KernelSU: log tail reads the resolved state root");
+  const job = await startDetached("doctor.sh", []);
+  check(job.id.startsWith("w"), "startDetached: returns a job id", job.id);
+  eq(job.log, "/data/adb/ksu/scgkeg/log/webui-" + job.id + ".log", "startDetached: log path is under the state root");
+  const detachedCmd = ksuShell.seen.find(c => c.startsWith("setsid "));
+  check(detachedCmd !== undefined, "startDetached: the start goes through setsid");
+  contains(detachedCmd, "2>&1", "startDetached: stderr goes to the log file");
+  contains(detachedCmd, "< /dev/null", "startDetached: stdin is closed");
+  contains(detachedCmd, " & echo ", "startDetached: the command backgrounds and echoes its id");
+
+  // --- 3. APatch/MMRL object shape --------------------------------------
+  resetBridgeState();
+  const apShell = makeShell({ files: APATCH_FILES, dirs: APATCH_DIRS });
+  globalThis.ksu = apatchBridge(apShell);
+  info = await probeBridge();
+  eq(info.ok, true, "APatch probe: bridge verified");
+  eq(info.callForm, "sync", "APatch probe: falls back to sync when the callback never answers");
+  eq(info.returnShape, "apatch-object", "APatch probe: return shape is the {out,err,code} object");
+  info = await api.bridgeInfo();
+  eq(info.manager, "APatch", "APatch probe: manager reported as APatch");
+  eq(await resolveStateRoot(), "/data/adb/ap/scgkeg", "APatch: state root follows the manager, not the KSU default");
+  const apCaps = await api.capabilities();
+  eq(apCaps.tc_available, "1", "APatch: Apply flow works end to end through the object shape");
+  await api.logs();
+  check(apShell.seen.some(c => c.includes("/data/adb/ap/scgkeg/log/service.log")),
+    "APatch: log tail reads the APatch state root");
+  check(!apShell.seen.some(c => c.includes("/data/adb/ksu/scgkeg/log/service.log")),
+    "APatch: log tail never touches the hardcoded KSU path");
+
+  // --- 4. Bare-string bridge (older ReSukiSU / APatch) ------------------
+  resetBridgeState();
+  const bareShell = makeShell({ files: new Set(["/data/adb/modules/scgkeg/module.prop"]) });
+  globalThis.ksu = bareStringBridge(bareShell);
+  info = await probeBridge();
+  eq(info.ok, true, "bare-string probe: bridge verified");
+  eq(info.callForm, "sync", "bare-string probe: sync form selected");
+  eq(info.returnShape, "string", "bare-string probe: return shape is a plain string");
+  info = await api.bridgeInfo();
+  contains(info.manager, "ReSukiSU", "bare-string probe: manager inferred from the bridge shape");
+  eq(await resolveStateRoot(), "/data/adb/ksu/scgkeg", "bare-string: state root falls back to the KSU default when no log exists");
+  const bareCaps = await api.capabilities();
+  eq(bareCaps.tc_available, "1", "bare-string: Apply flow works end to end through the bare string");
+
+  // --- 5. Wrong-order callback + working sync ---------------------------
+  resetBridgeState();
+  globalThis.ksu = wrongOrderBridge(makeShell({ files: KSU_FILES, dirs: KSU_DIRS }));
+  info = await probeBridge();
+  eq(info.ok, true, "wrong-order callback + working sync: bridge still verified");
+  eq(info.callForm, "sync", "wrong-order callback: the untrusted callback form is NOT selected");
+
+  // --- 6. Wrong-order callback + truncated sync: fail loudly ------------
+  resetBridgeState();
+  globalThis.ksu = wrongOrderBridge(makeShell({ files: KSU_FILES, dirs: KSU_DIRS }), { truncateSync: true });
+  info = await probeBridge();
+  eq(info.ok, false, "wrong-order + truncated sync: bridge is refused");
+  contains(info.detail, "Unknown WebUI bridge", "wrong-order + truncated sync: the refusal names the bridge");
+  let threw = null;
+  try { await execRaw("echo hi"); } catch (e) { threw = e; }
+  check(threw !== null && /Unknown WebUI bridge/.test(threw.message),
+    "wrong-order + truncated sync: execRaw throws instead of misreporting");
+  const truncated = syncExec("(echo scgkeg; exit 3)");
+  eq(truncated.errno, 1, "truncated sync output: errno is 1, never a default 0");
+  eq(truncated.unknownBridge, true, "truncated sync output: flagged as an unknown bridge");
+
+  // --- 7. Timeout: "still running", not "failed" ------------------------
+  // Warm the caches with a working bridge, then swap in the flaky one
+  // without resetting: the probe and module dir stay cached, so the next
+  // call goes through the callback form and times out.
+  resetBridgeState();
+  globalThis.ksu = kernelSUBridge(makeShell({ files: KSU_FILES, dirs: KSU_DIRS }));
+  await api.capabilities();
+  globalThis.ksu = flakyBridge(makeShell({ files: KSU_FILES, dirs: KSU_DIRS }));
+  const timedOut = await execRaw("echo hi", 50);
+  eq(timedOut.timedOut, true, "timeout: execRaw reports timedOut");
+  threw = null;
+  try { await run("qos_engine.sh", ["capabilities"], 50); } catch (e) { threw = e; }
+  check(threw !== null && threw.timedOut === true, "timeout: run() throws a timedOut error");
+  contains(threw ? threw.message : "", "still running", "timeout: the error says still running, not failed");
+
+  // --- 8. No bridge at all ------------------------------------------------
+  resetBridgeState();
+  delete globalThis.ksu;
+  info = await probeBridge();
+  eq(info.ok, false, "no bridge: probe reports not-ok");
+  eq(info.manager, "none", "no bridge: manager is none");
+  threw = null;
+  try { await execRaw("echo hi"); } catch (e) { threw = e; }
+  check(threw !== null && /window\.ksu is missing/.test(threw.message),
+    "no bridge: execRaw throws a clear message");
+} finally {
+  rmSync(work, { recursive: true, force: true });
+}
+
+console.log(`\n${passed} passed, ${failed} failed`);
+process.exitCode = failed === 0 ? 0 : 1;
