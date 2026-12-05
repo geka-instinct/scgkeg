@@ -41,6 +41,10 @@ SCGKEG_LOG_KEEP_LINES="${SCGKEG_LOG_KEEP_LINES:-400}"
 
 KSU_BUSYBOX="${KSU_BUSYBOX:-/data/adb/ksu/bin/busybox}"
 
+# The ROM's tc. Overridable for tests; on the reference device this is
+# iproute2-ss171113. See scgkeg_tc_resolve() for the selection order.
+SCGKEG_SYSTEM_TC="${SCGKEG_SYSTEM_TC:-/system/bin/tc}"
+
 # Root handle used by SCGKEG on the hotspot interface. Everything this module
 # installs lives under this handle, which is what makes ownership verifiable.
 SCGKEG_ROOT_HANDLE="${SCGKEG_ROOT_HANDLE:-1:}"
@@ -64,6 +68,10 @@ SCGKEG_UNLIMITED_KBPS="${SCGKEG_UNLIMITED_KBPS:-100000}"
 # quantum is supplied the kernel uses it verbatim and skips that warning
 # check, so leaf classes stay quiet at any rate.
 SCGKEG_HTB_QUANTUM_BYTES="${SCGKEG_HTB_QUANTUM_BYTES:-1500}"
+# How long a recorded "fq_codel is not supported" stays trusted before the
+# engine probes again (a kernel module loaded later, or a new boot, can
+# gain fq_codel support). A positive record never ages out.
+SCGKEG_FQ_CODEL_REPROBE_SECONDS="${SCGKEG_FQ_CODEL_REPROBE_SECONDS:-86400}"
 SCGKEG_DEVICE_MINOR_BASE="${SCGKEG_DEVICE_MINOR_BASE:-100}"
 SCGKEG_DEVICE_MINOR_MAX="${SCGKEG_DEVICE_MINOR_MAX:-999}"
 
@@ -86,6 +94,13 @@ SCGKEG_INGRESS_GLOBAL_PRIO="${SCGKEG_INGRESS_GLOBAL_PRIO:-999}"
 # Priority the doctor probe uses. Outside the module's own slots (10-99,
 # 999) and netd's tether-offload programs (2, 3) on the shared clsact hook.
 SCGKEG_INGRESS_PROBE_PRIO="${SCGKEG_INGRESS_PROBE_PRIO:-500}"
+# Priority the IPv6 capability probe uses. Same reasoning as the ingress
+# probe slot: outside the module's own slots, and a probe filter left
+# behind by a crash matches only the documentation address below, so it
+# can never shape real traffic.
+SCGKEG_IPV6_PROBE_PRIO="${SCGKEG_IPV6_PROBE_PRIO:-501}"
+# Documentation address (TEST-NET-3, RFC 3849) the IPv6 probe matches.
+SCGKEG_IPV6_PROBE_ADDR="${SCGKEG_IPV6_PROBE_ADDR:-2001:db8::1}"
 
 # A single empty discovery cycle is normal right after boot: the access point
 # starts a few seconds later. The last good interface is kept this many cycles.
@@ -94,6 +109,11 @@ SCGKEG_AP_GRACE_CYCLES="${SCGKEG_AP_GRACE_CYCLES:-3}"
 # Root qdiscs that belong to the kernel/Android by default. Replacing one of
 # these is normal and safe; replacing anything else is treated as foreign.
 SCGKEG_DEFAULT_QDISCS="noqueue pfifo_fast fq_codel fq pfifo mq mqprio"
+
+# Extra directories probed for system tools (audit 7.5): some ROMs keep
+# tools in /system/xbin or /vendor/bin instead of /system/bin. Overridable
+# so the fallback is testable without those directories existing.
+SCGKEG_TOOL_EXTRA_DIRS="${SCGKEG_TOOL_EXTRA_DIRS:-/system/xbin /vendor/bin}"
 
 find_cmd() {
     common_cmd="$1"
@@ -108,6 +128,15 @@ find_cmd() {
         printf '%s\n' "$common_fallback"
         return 0
     fi
+    # Not at the usual place: some ROMs keep tools in /system/xbin or
+    # /vendor/bin (audit 7.5). Probe those before falling back to BusyBox.
+    # shellcheck disable=SC2086 # the directory list is space-separated
+    for common_dir in $SCGKEG_TOOL_EXTRA_DIRS; do
+        if [ -x "$common_dir/$common_cmd" ]; then
+            printf '%s\n' "$common_dir/$common_cmd"
+            return 0
+        fi
+    done
     # Not on PATH and not at the usual place: KernelSU always ships a BusyBox,
     # so use its applet through a tiny wrapper that is a real executable path.
     common_bb="${KSU_BUSYBOX:-/data/adb/ksu/bin/busybox}"
@@ -161,6 +190,118 @@ SCGKEG_KILL="${SCGKEG_KILL:-$(find_cmd kill /system/bin/kill)}"
 # shellcheck disable=SC2209 # kill is the fallback command name
 scgkeg_cmd_usable "$SCGKEG_KILL" || SCGKEG_KILL=kill
 SCGKEG_IW="${SCGKEG_IW:-$(find_cmd iw /system/bin/iw)}"
+# The tools that used to be called bare (audit §13): tr in 12+ places,
+# head, ls/cp in database.sh, uname/getprop in doctor.sh. Resolved the
+# same way as the other tools, so a device that lacks one degrades instead
+# of misbehaving silently (a missing tr used to empty log-size and counter
+# parsing without a word).
+SCGKEG_TR="${SCGKEG_TR:-$(find_cmd tr /system/bin/tr)}"
+SCGKEG_HEAD="${SCGKEG_HEAD:-$(find_cmd head /system/bin/head)}"
+SCGKEG_LS="${SCGKEG_LS:-$(find_cmd ls /system/bin/ls)}"
+SCGKEG_CP="${SCGKEG_CP:-$(find_cmd cp /system/bin/cp)}"
+SCGKEG_UNAME="${SCGKEG_UNAME:-$(find_cmd uname /system/bin/uname)}"
+SCGKEG_GETPROP="${SCGKEG_GETPROP:-$(find_cmd getprop /system/bin/getprop)}"
+SCGKEG_DMESG="${SCGKEG_DMESG:-$(find_cmd dmesg /system/bin/dmesg)}"
+SCGKEG_LOGCAT="${SCGKEG_LOGCAT:-$(find_cmd logcat /system/bin/logcat)}"
+SCGKEG_SETTINGS="${SCGKEG_SETTINGS:-$(find_cmd settings /system/bin/settings)}"
+
+# Every external command the module depends on, as one inventory (audit
+# §18). Doctor checks this list instead of a hardcoded subset, so a device
+# missing a tool the module actually calls cannot pass doctor unnoticed.
+# `tc` is not here: it has its own resolver and its own doctor check
+# (check_tc). `ip` and `iw` are not here either: doctor checks `ip`
+# separately as required and `iw` as optional. `sh` is the interpreter
+# itself, and `getenforce` is informational only.
+# shellcheck disable=SC2034 # read by doctor.sh
+SCGKEG_DEP_INVENTORY="date awk sed grep cut cat mkdir mv rm sleep id tail wc chmod cmp kill tr head ls cp uname getprop dmesg logcat settings"
+
+# Map an inventory name to the resolved command for it. A `case` mapping,
+# not eval: eval with a constructed variable name behaves differently
+# across shells (ash vs mksh vs bash, audit 13.9).
+scgkeg_dep_cmd() {
+    case "${1:-}" in
+        date) printf '%s\n' "$SCGKEG_DATE" ;;
+        awk) printf '%s\n' "$SCGKEG_AWK" ;;
+        sed) printf '%s\n' "$SCGKEG_SED" ;;
+        grep) printf '%s\n' "$SCGKEG_GREP" ;;
+        cut) printf '%s\n' "$SCGKEG_CUT" ;;
+        cat) printf '%s\n' "$SCGKEG_CAT" ;;
+        mkdir) printf '%s\n' "$SCGKEG_MKDIR" ;;
+        mv) printf '%s\n' "$SCGKEG_MV" ;;
+        rm) printf '%s\n' "$SCGKEG_RM" ;;
+        sleep) printf '%s\n' "$SCGKEG_SLEEP" ;;
+        id) printf '%s\n' "$SCGKEG_ID" ;;
+        tail) printf '%s\n' "$SCGKEG_TAIL" ;;
+        wc) printf '%s\n' "$SCGKEG_WC" ;;
+        chmod) printf '%s\n' "$SCGKEG_CHMOD" ;;
+        cmp) printf '%s\n' "$SCGKEG_CMP" ;;
+        kill) printf '%s\n' "$SCGKEG_KILL" ;;
+        tr) printf '%s\n' "$SCGKEG_TR" ;;
+        head) printf '%s\n' "$SCGKEG_HEAD" ;;
+        ls) printf '%s\n' "$SCGKEG_LS" ;;
+        cp) printf '%s\n' "$SCGKEG_CP" ;;
+        uname) printf '%s\n' "$SCGKEG_UNAME" ;;
+        getprop) printf '%s\n' "$SCGKEG_GETPROP" ;;
+        dmesg) printf '%s\n' "$SCGKEG_DMESG" ;;
+        logcat) printf '%s\n' "$SCGKEG_LOGCAT" ;;
+        settings) printf '%s\n' "$SCGKEG_SETTINGS" ;;
+        *) return 1 ;;
+    esac
+}
+SCGKEG_SORT="${SCGKEG_SORT:-$(find_cmd sort /system/bin/sort)}"
+# Used only to verify the bundled tc against bin/tc.sha256; a missing tool
+# means the checksum cannot be checked here, never a silent pass.
+SCGKEG_SHA256SUM="${SCGKEG_SHA256SUM:-$(find_cmd sha256sum /system/bin/sha256sum)}"
+SCGKEG_STAT="${SCGKEG_STAT:-$(find_cmd stat /system/bin/stat)}"
+SCGKEG_LS="${SCGKEG_LS:-$(find_cmd ls /system/bin/ls)}"
+
+# scgkeg_file_mode FILE — print the octal mode of FILE (e.g. 755), or print
+# nothing and return 1 when the mode cannot be read. stat -c %a first (GNU
+# and BusyBox both support it); `ls -ld` permission-string parsing as the
+# fallback for a system without stat. Used by the doctor file-mode checks
+# (V2-I); the boot repair in post-fs-data.sh chmods unconditionally instead,
+# so it does not need this helper.
+scgkeg_file_mode() {
+    mode_file=${1:-}
+    [ -n "$mode_file" ] && [ -e "$mode_file" ] || return 1
+    if scgkeg_cmd_usable "$SCGKEG_STAT"; then
+        mode_out=$("$SCGKEG_STAT" -c %a "$mode_file" 2>/dev/null || true)
+        case "$mode_out" in
+            ''|*[!0-7]*) ;;
+            *) printf '%s\n' "$mode_out"; return 0 ;;
+        esac
+    fi
+    if scgkeg_cmd_usable "$SCGKEG_LS"; then
+        mode_perm=$("$SCGKEG_LS" -ld "$mode_file" 2>/dev/null | "$SCGKEG_AWK" '{ print $1 }' 2>/dev/null || true)
+        case "$mode_perm" in
+            ??????????)
+                # Drop the file-type character; fold setuid/setgid/sticky
+                # into the plain exec bit they stand for, then convert each
+                # rwx triplet to its octal digit.
+                mode_perm=$(printf '%s' "$mode_perm" | "$SCGKEG_SED" 's/s/x/g; s/S/-/g; s/t/x/g; s/T/-/g' 2>/dev/null || true)
+                mode_octal=$(printf '%s' "$mode_perm" | "$SCGKEG_AWK" '{
+                    s = substr($0, 2)
+                    out = ""
+                    for (g = 0; g < 3; g++) {
+                        v = 0
+                        if (substr(s, g*3+1, 1) == "r") v += 4
+                        if (substr(s, g*3+2, 1) == "w") v += 2
+                        if (substr(s, g*3+3, 1) == "x") v += 1
+                        out = out v
+                    }
+                    print out
+                }' 2>/dev/null || true)
+                case "$mode_octal" in
+                    ???) printf '%s\n' "$mode_octal"; return 0 ;;
+                esac
+                ;;
+        esac
+    fi
+    return 1
+}
+# Detacher for the timer waker (timers.sh): `nohup` if present, else the bare
+# name, in which case the spawn falls back to a plain background launch.
+SCGKEG_NOHUP="${SCGKEG_NOHUP:-$(find_cmd nohup nohup)}"
 
 scgkeg_init_state() {
     "$SCGKEG_MKDIR" -p "$SCGKEG_CONFIG_DIR" "$SCGKEG_DATA_DIR" \
@@ -176,7 +317,7 @@ scgkeg_init_state() {
 # every cycle would otherwise fill /data over weeks.
 scgkeg_rotate_log() {
     [ -f "$SCGKEG_LOG_FILE" ] || return 0
-    size=$("$SCGKEG_WC" -c < "$SCGKEG_LOG_FILE" 2>/dev/null | tr -d ' ')
+    size=$("$SCGKEG_WC" -c < "$SCGKEG_LOG_FILE" 2>/dev/null | "$SCGKEG_TR" -d ' ')
     case "$size" in ''|*[!0-9]*) return 0 ;; esac
     [ "$size" -gt "$SCGKEG_LOG_MAX_BYTES" ] || return 0
     "$SCGKEG_TAIL" -n "$SCGKEG_LOG_KEEP_LINES" "$SCGKEG_LOG_FILE" > "$SCGKEG_LOG_FILE.cut" 2>/dev/null || return 0
@@ -185,8 +326,12 @@ scgkeg_rotate_log() {
 }
 
 scgkeg_log() {
+    # Time base (C-C12): all timestamps are UTC, all day boundaries are UTC
+    # (see docs/ARCHITECTURE.md "Time base"). `date -u` is supported by
+    # toybox, GNU and BusyBox date. Local time used to be logged here while
+    # scgkeg_epoch_ymd() and analytics today() disagreed near midnight.
     scgkeg_init_state >/dev/null 2>&1 || true
-    printf '[%s] %s\n' "$("$SCGKEG_DATE" '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" "$*" \
+    printf '[%s] %s\n' "$("$SCGKEG_DATE" -u '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" "$*" \
         >> "$SCGKEG_LOG_FILE" 2>/dev/null || true
     scgkeg_rotate_log
 }
@@ -316,30 +461,54 @@ scgkeg_iface_exists() {
 }
 
 # Resolve the traffic-control binary once per process.
-#   SCGKEG_TC_CMD  command string (may contain a space, e.g. busybox tc)
-#   SCGKEG_TC_KIND iproute2 | busybox
-#   SCGKEG_TC_HTB  1 when htb classes and u32 filters are supported
+#   SCGKEG_TC_CMD    command string (may contain a space, e.g. busybox tc)
+#   SCGKEG_TC_KIND   iproute2 | busybox
+#   SCGKEG_TC_HTB    1 when htb classes and u32 filters are supported
+#   SCGKEG_TC_SOURCE env | system | bundled | busybox | path
+#
+# Selection order: an explicit SCGKEG_TC override first (tests and manual
+# debugging), then the ROM's /system/bin/tc when it exists — on the reference
+# device that is iproute2, and a system binary that is kept current by the
+# ROM must win over a bundled copy that can go stale. The bundled
+# $SCGKEG_ROOT/bin/tc is a FALLBACK for phones whose ROM ships no usable
+# iproute2 tc, not a replacement for the system one. KernelSU BusyBox tc
+# and PATH tc follow, in that order.
 #
 # BusyBox's tc applet only implements a subset (pfifo/tbf/sfq and friends); it
 # has no htb class support and no u32 match, so per-device shaping requires a
 # real iproute2 tc. A static tc can be dropped into the module's bin/ folder.
+# See bin/README.md: no verified bundled binary ships yet, and a fully
+# static tc cannot load qdisc plugins at all — the bundled form is a dynamic
+# build with its q_*.so / f_*.so plugins next to it.
 scgkeg_tc_resolve() {
     [ -n "${SCGKEG_TC_RESOLVED:-}" ] && return 0
     SCGKEG_TC_RESOLVED=1
     SCGKEG_TC_CMD=""
     SCGKEG_TC_KIND=""
     SCGKEG_TC_HTB=0
+    # shellcheck disable=SC2034 # read by qos_engine.sh capabilities and doctor.sh
+    SCGKEG_TC_SOURCE=""
 
     if [ -n "${SCGKEG_TC:-}" ] && [ -x "${SCGKEG_TC}" ]; then
         SCGKEG_TC_CMD="$SCGKEG_TC"
-    elif [ -x "$SCGKEG_ROOT/bin/tc" ]; then
-        SCGKEG_TC_CMD="$SCGKEG_ROOT/bin/tc"
-    elif [ -x /system/bin/tc ]; then
-        SCGKEG_TC_CMD=/system/bin/tc
+        SCGKEG_TC_SOURCE="env"
+    elif [ -x "$SCGKEG_SYSTEM_TC" ]; then
+        SCGKEG_TC_CMD="$SCGKEG_SYSTEM_TC"
+        SCGKEG_TC_SOURCE="system"
+    elif [ -x "$SCGKEG_ROOT/bin/tc" ] && "$SCGKEG_ROOT/bin/tc" -V >/dev/null 2>&1; then
+    # A bundled tc is only "resolved" when it actually runs: a
+    # wrong-architecture binary would otherwise be picked up here and
+    # then fail every call with "cannot execute binary file" (audit
+    # 7.11). On failure fall through to the next candidate.
+    SCGKEG_TC_CMD="$SCGKEG_ROOT/bin/tc"
+    SCGKEG_TC_SOURCE="bundled"
     elif [ -x "$KSU_BUSYBOX" ] && "$KSU_BUSYBOX" --list 2>/dev/null | "$SCGKEG_GREP" -qx tc; then
         SCGKEG_TC_CMD="$KSU_BUSYBOX tc"
+        SCGKEG_TC_SOURCE="busybox"
     elif command -v tc >/dev/null 2>&1; then
         SCGKEG_TC_CMD=$(command -v tc)
+        # shellcheck disable=SC2034 # read by qos_engine.sh capabilities and doctor.sh
+        SCGKEG_TC_SOURCE="path"
     fi
 
     [ -n "$SCGKEG_TC_CMD" ] || return 1
@@ -355,9 +524,67 @@ scgkeg_tc_resolve() {
     return 0
 }
 
+# Hex SHA-256 of a file, or failure when the file is missing, the tool is
+# unusable, or the output is not a 64-digit hex digest. Never prints a
+# partial or unvalidated value.
+scgkeg_sha256_file() {
+    [ -f "${1:-}" ] || return 1
+    scgkeg_cmd_usable "$SCGKEG_SHA256SUM" || return 1
+    sha_out=$("$SCGKEG_SHA256SUM" "$1" 2>/dev/null) || return 1
+    sha_hash=${sha_out%% *}
+    case "$sha_hash" in *[!0-9a-f]*) return 1 ;; esac
+    [ "${#sha_hash}" -eq 64 ] || return 1
+    printf '%s\n' "$sha_hash"
+}
+
+# The checksum a bundled tc must match, from bin/tc.sha256 (first field,
+# validated as 64 lowercase hex digits). Fails when the record is missing
+# or malformed: a missing or malformed record means "no usable record",
+# never "verified".
+scgkeg_bundled_tc_sha() {
+    bundled_record="$SCGKEG_ROOT/bin/tc.sha256"
+    [ -f "$bundled_record" ] || return 1
+    IFS=' ' read -r bundled_hash _bundled_rest < "$bundled_record" 2>/dev/null || true
+    case "$bundled_hash" in *[!0-9a-f]*) return 1 ;; esac
+    [ "${#bundled_hash}" -eq 64 ] || return 1
+    printf '%s\n' "$bundled_hash"
+}
+
+# Status of the bundled tc slot, as one word plus optional fields:
+#   absent                        no bin/tc
+#   verified <sha256>             bin/tc matches bin/tc.sha256
+#   mismatch <actual> <expected>  bin/tc does not match the record
+#   unverified                    bin/tc present, no usable checksum record
+#   unchecked                     bin/tc + record present, no sha256sum tool
+# The doctor and the test suite read this; the resolver does not consult
+# it, so a checksum failure is reported, not silently worked around.
+scgkeg_bundled_tc_status() {
+    bundled_bin="$SCGKEG_ROOT/bin/tc"
+    [ -x "$bundled_bin" ] || { printf 'absent\n'; return 0; }
+    bundled_expected=$(scgkeg_bundled_tc_sha) || { printf 'unverified\n'; return 0; }
+    bundled_actual=$(scgkeg_sha256_file "$bundled_bin") || { printf 'unchecked\n'; return 0; }
+    if [ "$bundled_actual" = "$bundled_expected" ]; then
+        printf 'verified %s\n' "$bundled_actual"
+    else
+        printf 'mismatch %s %s\n' "$bundled_actual" "$bundled_expected"
+    fi
+    return 0
+}
+
 # Intentionally unquoted: the command may be "busybox tc".
 scgkeg_tc() {
     scgkeg_tc_resolve || return 127
+    # The bundled tc is a dynamic build whose qdisc/filter plugins are
+    # .so files shipped next to it (bin/q_htb.so, bin/f_u32.so, ...).
+    # iproute2 looks for them in its compiled-in LIBDIR unless TC_LIB_DIR
+    # points elsewhere (tc/tc_util.c: get_tc_lib), and /usr/lib/tc does
+    # not exist on Android — without this the bundled tc starts but
+    # cannot display or change any qdisc. An explicitly set TC_LIB_DIR
+    # is respected: the caller may point the plugins elsewhere.
+    if [ "$SCGKEG_TC_CMD" = "$SCGKEG_ROOT/bin/tc" ] && [ -z "${TC_LIB_DIR:-}" ]; then
+        TC_LIB_DIR="$SCGKEG_ROOT/bin"
+        export TC_LIB_DIR
+    fi
     $SCGKEG_TC_CMD "$@"
 }
 
@@ -402,14 +629,52 @@ scgkeg_set_ingress_parent() {
 # qdisc keeps the old `parent ffff: prio N u32` form. Deleting a filter that
 # is already gone is the caller's problem: the kernel answers EINVAL and the
 # caller decides whether that is an error (removal path) or expected (cleanup).
+# The optional third argument names the protocol (default `ip`): a device
+# with two IPv6 addresses has two police nodes at one prio, and the IPv6
+# catch-all shares prio 999 with the IPv4 one, so an IPv6 delete must name
+# its protocol or it deletes (or misses) the wrong node.
 scgkeg_ingress_del() (
     iface="$1"
     prio="$2"
+    proto="${3:-ip}"
     if ingress_shared "$iface" 2>/dev/null; then
-        scgkeg_tc filter del dev "$iface" ingress pref "$prio"
+        if [ "$proto" = "ipv6" ]; then
+            scgkeg_tc filter del dev "$iface" ingress protocol ipv6 pref "$prio"
+        else
+            scgkeg_tc filter del dev "$iface" ingress pref "$prio"
+        fi
     else
-        scgkeg_tc filter del dev "$iface" parent "$SCGKEG_INGRESS_HANDLE" prio "$prio" u32
+        if [ "$proto" = "ipv6" ]; then
+            scgkeg_tc filter del dev "$iface" parent "$SCGKEG_INGRESS_HANDLE" protocol ipv6 prio "$prio" u32
+        else
+            scgkeg_tc filter del dev "$iface" parent "$SCGKEG_INGRESS_HANDLE" prio "$prio" u32
+        fi
     fi
+)
+
+# Delete one IPv6 filter by address. The delete names the protocol and the
+# match, never just the pref: a device with two IPv6 addresses has two nodes
+# at one pref, and a pref-scoped delete would remove the sibling too.
+# Whether the real kernel's pref-scoped del removes both protocols is
+# unestablished (feasibility Q3), so no engine path relies on it.
+scgkeg_egress_v6_del() (
+    iface="$1"
+    prio="$2"
+    address="$3"
+    scgkeg_valid_iface "$iface" || return 1
+    scgkeg_valid_uint "$prio" || return 1
+    scgkeg_tc filter del dev "$iface" parent "$SCGKEG_ROOT_HANDLE" protocol ipv6 prio "$prio" u32 match ip6 dst "$address"/128 2>/dev/null || true
+)
+
+scgkeg_ingress_v6_del() (
+    iface="$1"
+    prio="$2"
+    address="$3"
+    scgkeg_valid_iface "$iface" || return 1
+    scgkeg_valid_uint "$prio" || return 1
+    scgkeg_set_ingress_parent "$iface"
+    # shellcheck disable=SC2086
+    scgkeg_tc filter del dev "$iface" $SCGKEG_INGRESS_PARENT protocol ipv6 pref "$prio" u32 match ip6 src "$address"/128 2>/dev/null || true
 )
 
 # First word after "qdisc" on the root line, e.g. fq_codel / htb / noqueue.
@@ -487,6 +752,42 @@ scgkeg_police_burst_bytes() {
     printf '%s\n' "$burst"
 }
 
+# The MAC address currently using IP, from the engine's binding file first
+# (a device with a limit is bound there) and the neighbour snapshot second
+# (REACHABLE beats STALE, like bind_ip_for_mac in qos_engine.sh). The quota
+# and timer subsystems need it to translate an IP-keyed limit into the
+# MAC-keyed quota record. Prints the lowercase MAC, or nothing.
+scgkeg_mac_for_ip() {
+    mac_ip="${1:-}"
+    scgkeg_valid_ipv4 "$mac_ip" || return 1
+    if [ -f "$SCGKEG_DATA_DIR/device.bind" ]; then
+        mac=$("$SCGKEG_AWK" -F'|' -v ip="$mac_ip" '$4 == ip { print tolower($2); exit }' "$SCGKEG_DATA_DIR/device.bind" 2>/dev/null)
+        [ -n "$mac" ] && { printf '%s\n' "$mac"; return 0; }
+    fi
+    [ -f "$SCGKEG_DATA_DIR/clients.snapshot" ] || return 1
+    "$SCGKEG_AWK" -F'|' -v ip="$mac_ip" '
+        $1 == ip && ($5 == "" || $5 == "ipv4") && $3 != "FAILED" && $3 != "INCOMPLETE" && tolower($2) ~ /^[0-9a-f][0-9a-f](:[0-9a-f][0-9a-f])+$/ {
+            r = ($3 == "REACHABLE") ? 4 : ($3 == "DELAY") ? 3 : ($3 == "PROBE") ? 2 : 1
+            if (r > best) { best = r; mac = tolower($2) }
+        }
+        END { if (mac != "") print mac; else exit 1 }' "$SCGKEG_DATA_DIR/clients.snapshot" 2>/dev/null
+}
+
+# A MAC address is six hex pairs separated by colons. No interval regex:
+# some old awks and greps do not support {n}, so the shape is a case
+# pattern (exactly 17 characters, colons at fixed positions) plus a
+# character-class check.
+scgkeg_valid_mac() {
+    case "${1:-}" in
+        ??:??:??:??:??:??) : ;;
+        *) return 1 ;;
+    esac
+    case "$1" in
+        :*|*::*|*:|*[!0-9a-fA-F:]*) return 1 ;;
+    esac
+    return 0
+}
+
 # --- Timers ----------------------------------------------------------------
 # Records live in data/timers.conf as scope|key|expires_epoch|action|previous.
 # The expiry is an absolute epoch, so a reboot or a restart never restarts or
@@ -502,7 +803,7 @@ scgkeg_duration_seconds() {
         ''|*[!0-9smhdSMHD]*) return 1 ;;
     esac
     number=$(printf '%s' "$text" | "$SCGKEG_SED" 's/[^0-9].*$//')
-    unit=$(printf '%s' "$text" | "$SCGKEG_SED" 's/^[0-9]*//' | tr 'SMHD' 'smhd')
+    unit=$(printf '%s' "$text" | "$SCGKEG_SED" 's/^[0-9]*//' | "$SCGKEG_TR" 'SMHD' 'smhd')
     scgkeg_valid_uint "$number" || return 1
     case "$unit" in
         s) mult=1 ;;
@@ -593,7 +894,7 @@ scgkeg_ipv4_hex() {
         ''|*[!0-9.]*) return 1 ;;
     esac
     # shellcheck disable=SC2046 # intentional split of the dotted address
-    set -- $(printf '%s' "$address" | tr '.' ' ')
+    set -- $(printf '%s' "$address" | "$SCGKEG_TR" '.' ' ')
     [ $# -eq 4 ] || return 1
     for octet in "$@"; do
         scgkeg_valid_uint "$octet" || return 1
@@ -605,7 +906,7 @@ scgkeg_ipv4_hex() {
 # "256Kbit" / "1Mbit" / "512Kibit" / "300Kbps" / "256" -> kbit/s. tc picks the
 # unit it prints, so verification compares numbers and never the text.
 scgkeg_rate_text_kbit() {
-    text=$(printf '%s' "${1:-}" | tr 'A-Z' 'a-z')
+    text=$(printf '%s' "${1:-}" | "$SCGKEG_TR" 'A-Z' 'a-z')
     [ -n "$text" ] || return 1
     unit=""
     case "$text" in
@@ -637,19 +938,299 @@ scgkeg_rate_text_matches() {
     [ "$diff" -le 1 ] 2>/dev/null
 }
 
-# Global (non-link-local) IPv6 neighbours from the client snapshot, one
-# "mac|address" per line. Link-local fe80::/10 and ::1 cannot carry internet
-# traffic, so they are not listed. Per-device and global limits match IPv4
-# only, so traffic from these addresses is unshaped: the doctor and the
-# engine status warn about them instead of letting a limit look complete.
-# Full IPv6 shaping is intentionally not implemented here — the tc test
-# double prints every filter as protocol ip and cannot cover a
-# protocol ipv6 / match ip6 dst filter, so an IPv6 filter would ship
-# untested and could break the IPv4 path it shares. See ARCHITECTURE.md.
+# --- IPv6 ------------------------------------------------------------------
+# An IPv6 address has many textual forms (case, leading zeros, `::`
+# placement). Every record, filter and comparison in this module uses one
+# canonical form — the fully expanded lowercase address
+# (2001:db8::5 -> 2001:0db8:0000:0000:0000:0000:0000:0005) — so the same
+# address written two ways is never recorded as two addresses (which
+# would install duplicate filters and leave stale ones behind).
+# Prints the expanded form; exits 1 for a malformed address.
+scgkeg_ipv6_expand() {
+    [ -n "${1:-}" ] || return 1
+    case "$1" in *%*) return 1 ;; esac
+    printf '%s\n' "$1" | "$SCGKEG_AWK" '
+        function pad(g,   h) {
+            gsub(/^0+/, "", g)
+            if (g == "") g = "0"
+            if (length(g) > 4) exit 1
+            h = "0000" g
+            return substr(h, length(h) - 3)
+        }
+        {
+            addr = tolower($0)
+            if (addr ~ /[^0-9a-f:]/) exit 1
+            n = split(addr, parts, "::")
+            if (n > 2) exit 1
+            if (n == 2) {
+                lg = (parts[1] == "" ? 0 : split(parts[1], left, ":"))
+                rg = (parts[2] == "" ? 0 : split(parts[2], right, ":"))
+                missing = 8 - lg - rg
+                if (missing < 1) exit 1
+                for (i = 1; i <= lg; i++) if (left[i] == "" || length(left[i]) > 4) exit 1
+                for (i = 1; i <= rg; i++) if (right[i] == "" || length(right[i]) > 4) exit 1
+                out = ""
+                for (i = 1; i <= lg; i++) out = out pad(left[i]) ":"
+                for (i = 1; i <= missing; i++) out = out "0000:"
+                for (i = 1; i <= rg; i++) out = out pad(right[i]) (i < rg ? ":" : "")
+                print out
+            } else {
+                if (split(addr, g, ":") != 8) exit 1
+                out = ""
+                for (i = 1; i <= 8; i++) {
+                    if (g[i] == "" || length(g[i]) > 4) exit 1
+                    out = out pad(g[i]) (i < 8 ? ":" : "")
+                }
+                print out
+            }
+        }'
+}
+
+scgkeg_valid_ipv6() {
+    scgkeg_ipv6_expand "${1:-}" >/dev/null 2>&1
+}
+
+# Canonical form of an IPv6 address (lowercase, fully expanded). Zone ids
+# (%wlan2) are rejected: a scoped address is not a filter match.
+scgkeg_normalise_ipv6() {
+    scgkeg_ipv6_expand "${1:-}" 2>/dev/null
+}
+
+# True for global unicast only (2000::/3): the first hex digit of the
+# expanded form is 2 or 3. Link-local (fe80::/10), unique-local (fc00::/7),
+# loopback (::1) and multicast (ff00::/8) all fail. One predicate, used by
+# detection, shaping and doctor alike — the three must never disagree about
+# which addresses count.
+scgkeg_ipv6_global() {
+    expanded=$(scgkeg_ipv6_expand "${1:-}" 2>/dev/null) || return 1
+    case "$expanded" in
+        2*|3*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Global (routable) IPv6 neighbours from the client snapshot, one
+# "mac|address" per line. Link-local fe80::/10, unique-local fc00::/7 and
+# ::1 cannot carry internet traffic, so they are not listed. The addresses
+# listed here are the ones a limit must cover for the device to be fully
+# limited; see scgkeg_ipv6_coverage() for the per-device verdict.
 scgkeg_ipv6_unshaped() {
     [ -f "$SCGKEG_DATA_DIR/clients.snapshot" ] || return 0
-    "$SCGKEG_AWK" -F'|' '$5 == "ipv6" && $3 != "FAILED" && $3 != "INCOMPLETE" && tolower($1) !~ /^fe[89ab][0-9a-f]:/ && tolower($1) != "::1" { print tolower($2) "|" $1 }' \
+    "$SCGKEG_AWK" -F'|' '$5 == "ipv6" && $3 != "FAILED" && $3 != "INCOMPLETE" && tolower($1) ~ /^[23]/ { print tolower($2) "|" $1 }' \
         "$SCGKEG_DATA_DIR/clients.snapshot" 2>/dev/null || true
+}
+
+# Global IPv6 addresses of one MAC from the client snapshot, one normalised
+# address per line, deduplicated. The snapshot is the source of truth for
+# "which v6 addresses does this MAC have right now": a privacy-rotating
+# client gains and loses addresses here, and the engine's follow pass
+# installs and removes filters to match it.
+scgkeg_ipv6_addrs_for_mac() {
+    mac=$(printf '%s' "${1:-}" | "$SCGKEG_TR" 'A-Z' 'a-z')
+    [ -n "$mac" ] || return 0
+    [ -f "$SCGKEG_DATA_DIR/clients.snapshot" ] || return 0
+    "$SCGKEG_AWK" -F'|' -v mac="$mac" '$5 == "ipv6" && tolower($2) == mac && $3 != "FAILED" && $3 != "INCOMPLETE" && tolower($1) ~ /^[23]/ { print tolower($1) }' \
+        "$SCGKEG_DATA_DIR/clients.snapshot" 2>/dev/null | \
+        while IFS= read -r raw_addr; do
+            scgkeg_ipv6_expand "$raw_addr" 2>/dev/null || true
+        done | "$SCGKEG_AWK" '!seen[$0]++'
+}
+
+# Strict Dual-Stack Enforcement (settings.conf: strict_dual_stack=1,
+# default off): a device is reported as fully limited only when every
+# protocol it uses is shaped. When on, the doctor promotes an uncovered
+# IPv6 address on a limited device from a warning to a failure, and an
+# apply that leaves a device partially limited says so instead of
+# printing a bare success. Strict governs reporting, never the install:
+# a partially limited device is still better than an unlimited one, so
+# the IPv4 limit is installed either way.
+scgkeg_strict_dual_stack() {
+    [ "$(scgkeg_get_config "$SCGKEG_CONFIG_DIR/settings.conf" strict_dual_stack 2>/dev/null)" = "1" ]
+}
+
+# Whether this tc/kernel accepts `match ip6` u32 filters: probed live,
+# never assumed. The old module installed `protocol ipv6` filters without
+# ever verifying one, so its code proves nothing about this kernel or tc.
+#   returns 0  the probe filter installed, showed up and was removed again
+#   returns 1  the probe ran and tc/the kernel rejected the ip6 filter
+#   returns 2  the probe could not run (no htb root to probe egress on and
+#              no ingress hook to probe on; BusyBox tc is a 1, not a 2)
+# SCGKEG_TC_IPV6_OVERRIDE=0/1 forces the answer without probing (tests, and
+# a device whose answer is already known). Otherwise the result is cached
+# in SCGKEG_TC_IPV6 for the life of the process, and a rejection leaves its
+# exact tc stderr in SCGKEG_TC_IPV6_ERROR so "rejected" is distinguishable
+# from "no interface" and "no permission" — the same honesty rule the
+# offload guard follows. The probe matches only the documentation address
+# 2001:db8::1, which can never carry real traffic.
+scgkeg_tc_ipv6() {
+    probe_iface="${1:-}"
+    if [ -n "${SCGKEG_TC_IPV6_OVERRIDE:-}" ]; then
+        if [ "$SCGKEG_TC_IPV6_OVERRIDE" = "1" ]; then return 0; else return 1; fi
+    fi
+    case "${SCGKEG_TC_IPV6:-}" in
+        1) return 0 ;;
+        0) return 1 ;;
+        unknown) return 2 ;;
+    esac
+    scgkeg_valid_iface "$probe_iface" || { SCGKEG_TC_IPV6=unknown; export SCGKEG_TC_IPV6; return 2; }
+    scgkeg_tc_resolve 2>/dev/null || { SCGKEG_TC_IPV6=unknown; export SCGKEG_TC_IPV6; return 2; }
+    if [ "$SCGKEG_TC_HTB" != "1" ]; then
+        SCGKEG_TC_IPV6=0; SCGKEG_TC_IPV6_ERROR="BusyBox tc has no u32 match at all"
+        export SCGKEG_TC_IPV6 SCGKEG_TC_IPV6_ERROR
+        return 1
+    fi
+    probe_addr=$(scgkeg_ipv6_expand "$SCGKEG_IPV6_PROBE_ADDR" 2>/dev/null) || { SCGKEG_TC_IPV6=unknown; export SCGKEG_TC_IPV6; return 2; }
+    # Egress probe when an htb root exists: a police action, not a flowid,
+    # so the probe never depends on a class existing.
+    if [ "$(scgkeg_root_qdisc_kind "$probe_iface" 2>/dev/null || true)" = "htb" ]; then
+        listing=$(scgkeg_tc filter show dev "$probe_iface" parent "$SCGKEG_ROOT_HANDLE" 2>/dev/null | scgkeg_strip_noise)
+        if printf '%s\n' "$listing" | "$SCGKEG_GREP" -Eq "protocol ipv6.*(pref|prio)[[:space:]]+$SCGKEG_IPV6_PROBE_PRIO([[:space:]]|$)"; then
+            SCGKEG_TC_IPV6=0; SCGKEG_TC_IPV6_ERROR="probe slot pref $SCGKEG_IPV6_PROBE_PRIO is already in use on $probe_iface"
+            export SCGKEG_TC_IPV6 SCGKEG_TC_IPV6_ERROR
+            return 1
+        fi
+        probe_err=$(scgkeg_tc filter add dev "$probe_iface" parent "$SCGKEG_ROOT_HANDLE" protocol ipv6 prio "$SCGKEG_IPV6_PROBE_PRIO" u32 match ip6 dst "$probe_addr/128" police rate 1kbit burst 3000 drop 2>&1) || {
+            SCGKEG_TC_IPV6=0; SCGKEG_TC_IPV6_ERROR="$probe_err"
+            export SCGKEG_TC_IPV6 SCGKEG_TC_IPV6_ERROR
+            return 1
+        }
+        listing=$(scgkeg_tc filter show dev "$probe_iface" parent "$SCGKEG_ROOT_HANDLE" 2>/dev/null | scgkeg_strip_noise)
+        scgkeg_tc filter del dev "$probe_iface" parent "$SCGKEG_ROOT_HANDLE" prio "$SCGKEG_IPV6_PROBE_PRIO" protocol ipv6 u32 2>/dev/null || true
+        if ! printf '%s\n' "$listing" | "$SCGKEG_GREP" -Eq "protocol ipv6.*(pref|prio)[[:space:]]+$SCGKEG_IPV6_PROBE_PRIO([[:space:]]|$)"; then
+            SCGKEG_TC_IPV6=0; SCGKEG_TC_IPV6_ERROR="probe filter installed on $probe_iface but does not show in the filter list"
+            export SCGKEG_TC_IPV6 SCGKEG_TC_IPV6_ERROR
+            return 1
+        fi
+        SCGKEG_TC_IPV6=1; SCGKEG_TC_IPV6_ERROR=""
+        export SCGKEG_TC_IPV6 SCGKEG_TC_IPV6_ERROR
+        return 0
+    fi
+    # Ingress probe when a hook exists (no htb root needed).
+    if ingress_present "$probe_iface" 2>/dev/null; then
+        scgkeg_set_ingress_parent "$probe_iface"
+        # shellcheck disable=SC2086
+        listing=$(scgkeg_tc filter show dev "$probe_iface" $SCGKEG_INGRESS_PARENT 2>/dev/null | scgkeg_strip_noise)
+        if printf '%s\n' "$listing" | "$SCGKEG_GREP" -Eq "protocol ipv6.*(pref|prio)[[:space:]]+$SCGKEG_IPV6_PROBE_PRIO([[:space:]]|$)"; then
+            SCGKEG_TC_IPV6=0; SCGKEG_TC_IPV6_ERROR="probe slot pref $SCGKEG_IPV6_PROBE_PRIO is already in use on $probe_iface"
+            export SCGKEG_TC_IPV6 SCGKEG_TC_IPV6_ERROR
+            return 1
+        fi
+        # shellcheck disable=SC2086
+        probe_err=$(scgkeg_tc filter add dev "$probe_iface" $SCGKEG_INGRESS_PARENT protocol ipv6 prio "$SCGKEG_IPV6_PROBE_PRIO" u32 match ip6 src "$probe_addr/128" police rate 1kbit burst 3000 drop 2>&1) || {
+            SCGKEG_TC_IPV6=0; SCGKEG_TC_IPV6_ERROR="$probe_err"
+            export SCGKEG_TC_IPV6 SCGKEG_TC_IPV6_ERROR
+            return 1
+        }
+        # shellcheck disable=SC2086
+        listing=$(scgkeg_tc filter show dev "$probe_iface" $SCGKEG_INGRESS_PARENT 2>/dev/null | scgkeg_strip_noise)
+        scgkeg_ingress_del "$probe_iface" "$SCGKEG_IPV6_PROBE_PRIO" ipv6 2>/dev/null || true
+        if ! printf '%s\n' "$listing" | "$SCGKEG_GREP" -Eq "protocol ipv6.*(pref|prio)[[:space:]]+$SCGKEG_IPV6_PROBE_PRIO([[:space:]]|$)"; then
+            SCGKEG_TC_IPV6=0; SCGKEG_TC_IPV6_ERROR="probe filter installed on $probe_iface but does not show in the filter list"
+            export SCGKEG_TC_IPV6 SCGKEG_TC_IPV6_ERROR
+            return 1
+        fi
+        SCGKEG_TC_IPV6=1; SCGKEG_TC_IPV6_ERROR=""
+        export SCGKEG_TC_IPV6 SCGKEG_TC_IPV6_ERROR
+        return 0
+    fi
+    SCGKEG_TC_IPV6=unknown; export SCGKEG_TC_IPV6
+    return 2
+}
+
+# True when the ingress listing for IFACE holds a `protocol ipv6` police
+# node at PRIO matching ADDRESS (a `match ip6 src` line).
+scgkeg_ingress_has_ip6() {
+    has_iface="$1"
+    has_prio="$2"
+    has_addr="$3"
+    scgkeg_valid_iface "$has_iface" || return 1
+    scgkeg_valid_uint "$has_prio" || return 1
+    scgkeg_ingress_listing "$has_iface" 2>/dev/null | "$SCGKEG_AWK" -v want="$has_prio" -v addr="$has_addr" '
+        /^filter / { cur = ""; pr = ""; for (i = 1; i <= NF; i++) { if ($i == "pref" || $i == "prio") cur = $(i + 1); if ($i == "protocol") pr = $(i + 1) } }
+        /police/ && cur == want && pr == "ipv6" && index($0, "src " addr) { found = 1 }
+        END { exit found ? 0 : 1 }'
+}
+
+# Coverage of one MAC's IPv6 addresses. Prints one line:
+#   state|uncovered-addresses (space separated, empty when none)
+#   full         every known global IPv6 address of the MAC is covered by
+#                a verified filter in every direction the MAC has a policy
+#                for (download filter, upload police where one exists)
+#   partial-ipv6 at least one known global IPv6 address is uncovered
+#   unsupported  the capability probe failed (ipv6-unsupported, distinct
+#                from unshaped: the kernel/tc cannot do it at all)
+#   none         the MAC has no policy, or no known global IPv6 address
+#   unknown      the probe could not run, so coverage cannot be judged
+# Coverage is computed live from the snapshot and the kernel read-back,
+# never from a stored claim: a stored "full" would go stale the moment an
+# address rotates.
+scgkeg_ipv6_coverage() {
+    cov_iface="$1"
+    cov_mac=$(printf '%s' "${2:-}" | "$SCGKEG_TR" 'A-Z' 'a-z')
+    [ -n "$cov_mac" ] || { printf 'none|\n'; return 0; }
+    addrs=$(scgkeg_ipv6_addrs_for_mac "$cov_mac" 2>/dev/null || true)
+    [ -n "$addrs" ] || { printf 'none|\n'; return 0; }
+    # A policy is what makes an uncovered address the module's problem.
+    has_down=0; has_up=0
+    if [ -f "$SCGKEG_DATA_DIR/device.bind" ]; then
+        cov_flags=$("$SCGKEG_AWK" -F'|' -v m="$cov_mac" 'tolower($2) == m && $1 == "down" { d = 1 } tolower($2) == m && $1 == "up" { u = 1 } END { print (d ? 1 : 0) "|" (u ? 1 : 0) }' \
+            "$SCGKEG_DATA_DIR/device.bind" 2>/dev/null)
+        has_down=${cov_flags%%|*}; has_up=${cov_flags#*|}
+        if [ "$has_down" != "1" ] && [ "$has_up" != "1" ]; then
+            printf 'none|\n'; return 0
+        fi
+    else
+        printf 'none|\n'; return 0
+    fi
+    if scgkeg_tc_ipv6 "$cov_iface"; then
+        : # supported: check every address below
+    else
+        cov_rc=$?
+        if [ "$cov_rc" = "1" ]; then
+            printf 'unsupported|%s\n' "$(printf '%s\n' "$addrs" | "$SCGKEG_TR" '\n' ' ' | "$SCGKEG_SED" 's/ $//')"
+            return 0
+        fi
+        printf 'unknown|%s\n' "$(printf '%s\n' "$addrs" | "$SCGKEG_TR" '\n' ' ' | "$SCGKEG_SED" 's/ $//')"
+        return 0
+    fi
+    # The class (download) / prio (upload) the MAC's IPv4 policy uses.
+    down_class=""; up_prio=""
+    if [ "$has_down" = "1" ] && [ -f "$SCGKEG_DATA_DIR/device.bind" ]; then
+        bound_ip=$("$SCGKEG_AWK" -F'|' -v m="$cov_mac" 'tolower($2) == m && $1 == "down" { print $4; exit }' "$SCGKEG_DATA_DIR/device.bind" 2>/dev/null)
+        [ -n "$bound_ip" ] && [ "$bound_ip" != "-" ] && [ -f "$SCGKEG_DATA_DIR/qos.devices" ] && \
+            down_class=$("$SCGKEG_AWK" -F'|' -v ip="$bound_ip" '$1 == ip { print $3; exit }' "$SCGKEG_DATA_DIR/qos.devices" 2>/dev/null)
+    fi
+    if [ "$has_up" = "1" ] && [ -f "$SCGKEG_DATA_DIR/device.bind" ]; then
+        bound_ip=$("$SCGKEG_AWK" -F'|' -v m="$cov_mac" 'tolower($2) == m && $1 == "up" { print $4; exit }' "$SCGKEG_DATA_DIR/device.bind" 2>/dev/null)
+        [ -n "$bound_ip" ] && [ "$bound_ip" != "-" ] && [ -f "$SCGKEG_DATA_DIR/qos.devices.up" ] && \
+            up_prio=$("$SCGKEG_AWK" -F'|' -v ip="$bound_ip" '$1 == ip { print $3; exit }' "$SCGKEG_DATA_DIR/qos.devices.up" 2>/dev/null)
+    fi
+    uncovered=""
+    for cov_addr in $addrs; do
+        covered=1
+        if [ "$has_down" = "1" ]; then
+            if [ -n "$down_class" ]; then
+                scgkeg_filter_has_ip "$cov_iface" "$SCGKEG_ROOT_HANDLE" "$cov_addr" "$down_class" ipv6 2>/dev/null || covered=0
+            else
+                covered=0
+            fi
+        fi
+        if [ "$has_up" = "1" ]; then
+            if [ -n "$up_prio" ]; then
+                scgkeg_ingress_has_ip6 "$cov_iface" "$up_prio" "$cov_addr" 2>/dev/null || covered=0
+            else
+                covered=0
+            fi
+        fi
+        [ "$covered" = "1" ] || uncovered="$uncovered $cov_addr"
+    done
+    uncovered=$(printf '%s' "$uncovered" | "$SCGKEG_SED" 's/^ //')
+    if [ -n "$uncovered" ]; then
+        printf 'partial-ipv6|%s\n' "$uncovered"
+    else
+        printf 'full|\n'
+    fi
+    return 0
 }
 
 # r2q sets the HTB quantum (rate / r2q bytes). Aiming the quantum at one MTU
@@ -718,17 +1299,26 @@ scgkeg_qdisc_rate_ok() {
 }
 
 # A filter for ADDRESS exists under PARENT, in hex or dotted form. With a
-# CLASSID the matching filter must also point at that class.
+# CLASSID the matching filter must also point at that class. The optional
+# fifth argument names the protocol (default `ip`): an IPv6 filter matches
+# `address/128` in its pretty form — the real ss171113 print form for an
+# ip6 match is unestablished (feasibility Q2), so there is no hex form for
+# IPv6 here, and the mock prints the pretty form.
 scgkeg_filter_has_ip() {
     filter_iface="$1"
     filter_parent="$2"
     filter_address="$3"
     filter_class="${4:-}"
+    filter_proto="${5:-ip}"
     scgkeg_valid_iface "$filter_iface" || return 1
     listing=$(scgkeg_tc filter show dev "$filter_iface" parent "$filter_parent" 2>/dev/null | scgkeg_strip_noise)
     [ -n "$listing" ] || return 1
     found=0
-    if printf '%s\n' "$listing" | "$SCGKEG_GREP" -qF "$filter_address/32"; then
+    if [ "$filter_proto" = "ipv6" ]; then
+        if printf '%s\n' "$listing" | "$SCGKEG_GREP" -F "$filter_address/128" | "$SCGKEG_GREP" -q "protocol ipv6"; then
+            found=1
+        fi
+    elif printf '%s\n' "$listing" | "$SCGKEG_GREP" -qF "$filter_address/32"; then
         found=1
     else
         hex=$(scgkeg_ipv4_hex "$filter_address" 2>/dev/null) || return 1
@@ -761,44 +1351,87 @@ scgkeg_ingress_listing() {
     scgkeg_tc filter show dev "$1" $SCGKEG_INGRESS_PARENT 2>/dev/null | scgkeg_strip_noise
 }
 
-# Number of police actions at one pref on the ingress hook of IFACE.
+# Number of police actions at one pref on the ingress hook of IFACE, for
+# one protocol (third argument, default `ip`). A v4 and a v6 node may share
+# one pref, so a protocol-blind count would break the `= 1` single-node
+# assertions the moment a v6 sibling is installed.
 scgkeg_ingress_police_count() {
     count_iface="$1"
     count_prio="$2"
+    count_proto="${3:-ip}"
     scgkeg_valid_iface "$count_iface" || return 1
     scgkeg_valid_uint "$count_prio" || return 1
-    scgkeg_ingress_listing "$count_iface" 2>/dev/null | "$SCGKEG_AWK" -v want="$count_prio" '
-        /^filter / { cur = ""; for (i = 1; i <= NF; i++) if ($i == "pref" || $i == "prio") cur = $(i + 1) }
-        /police/ && /rate/ && cur == want { n++ }
+    scgkeg_ingress_listing "$count_iface" 2>/dev/null | "$SCGKEG_AWK" -v want="$count_prio" -v proto="$count_proto" '
+        /^filter / { cur = ""; pr = ""; for (i = 1; i <= NF; i++) { if ($i == "pref" || $i == "prio") cur = $(i + 1); if ($i == "protocol") pr = $(i + 1) } }
+        /police/ && /rate/ && cur == want && pr == proto { n++ }
         END { print n + 0 }'
 }
 
 # kbit/s of the first (effective) police node at one pref on the ingress
-# hook of IFACE; nothing when the pref holds no police node.
+# hook of IFACE, for one protocol (third argument, default `ip`); nothing
+# when the pref holds no police node of that protocol.
 scgkeg_ingress_first_rate_kbit() {
     rate_iface="$1"
     rate_prio="$2"
+    rate_proto="${3:-ip}"
     scgkeg_valid_iface "$rate_iface" || return 1
     scgkeg_valid_uint "$rate_prio" || return 1
-    text=$(scgkeg_ingress_listing "$rate_iface" 2>/dev/null | "$SCGKEG_AWK" -v want="$rate_prio" '
-        /^filter / { cur = ""; for (i = 1; i <= NF; i++) if ($i == "pref" || $i == "prio") cur = $(i + 1) }
-        /police/ && /rate/ && cur == want {
+    text=$(scgkeg_ingress_listing "$rate_iface" 2>/dev/null | "$SCGKEG_AWK" -v want="$rate_prio" -v proto="$rate_proto" '
+        /^filter / { cur = ""; pr = ""; for (i = 1; i <= NF; i++) { if ($i == "pref" || $i == "prio") cur = $(i + 1); if ($i == "protocol") pr = $(i + 1) } }
+        /police/ && /rate/ && cur == want && pr == proto {
             for (i = 1; i < NF; i++) if ($i == "rate") { print $(i + 1); exit }
         }')
     [ -n "$text" ] || return 1
     scgkeg_rate_text_kbit "$text"
 }
 
-# Number of filter nodes at one pref on the egress root of IFACE. A node
-# line carries a flowid; the chain header and the hash-table header do not.
+# Number of police nodes at one pref on the ingress hook of IFACE that
+# match ADDRESS under PROTOCOL. A device with two IPv6 addresses has two
+# police nodes at one prio by design, so the per-pref count cannot be 1
+# there — the per-address count is the single-node assertion for IPv6.
+# ADDRESS is the full match text, e.g. `2001:0db8:...:0005/128`.
+scgkeg_ingress_police_count_for_ip() {
+    count_iface="$1"
+    count_prio="$2"
+    count_address="$3"
+    count_proto="${4:-ipv6}"
+    scgkeg_valid_iface "$count_iface" || return 1
+    scgkeg_valid_uint "$count_prio" || return 1
+    scgkeg_ingress_listing "$count_iface" 2>/dev/null | "$SCGKEG_AWK" -v want="$count_prio" -v proto="$count_proto" -v addr="$count_address" '
+        /^filter / { cur = ""; pr = ""; for (i = 1; i <= NF; i++) { if ($i == "pref" || $i == "prio") cur = $(i + 1); if ($i == "protocol") pr = $(i + 1) } }
+        /police/ && /rate/ && cur == want && pr == proto && index($0, "src " addr) { n++ }
+        END { print n + 0 }'
+}
+
+# Number of filter nodes at one pref on the egress root of IFACE, for one
+# protocol (third argument, default `ip`). A node line carries a flowid;
+# the chain header and the hash-table header do not.
 scgkeg_egress_filter_count() {
     ecount_iface="$1"
     ecount_prio="$2"
+    ecount_proto="${3:-ip}"
     scgkeg_valid_iface "$ecount_iface" || return 1
     scgkeg_valid_uint "$ecount_prio" || return 1
     scgkeg_tc filter show dev "$ecount_iface" parent "$SCGKEG_ROOT_HANDLE" 2>/dev/null | scgkeg_strip_noise | \
-        "$SCGKEG_AWK" -v want="$ecount_prio" '
-            /flowid/ && $0 ~ "(pref|prio)[[:space:]]+" want "([[:space:]]|$)" { n++ }
+        "$SCGKEG_AWK" -v want="$ecount_prio" -v proto="$ecount_proto" '
+            /flowid/ && $0 ~ "protocol " proto " " && $0 ~ "(pref|prio)[[:space:]]+" want "([[:space:]]|$)" { n++ }
+            END { print n + 0 }'
+}
+
+# Number of filter nodes at one pref on the egress root of IFACE that match
+# ADDRESS under PROTOCOL — the single-node assertion for an IPv6 address,
+# since a device with two IPv6 addresses has two nodes at one pref.
+# ADDRESS is the full match text, e.g. `2001:0db8:...:0005/128`.
+scgkeg_egress_filter_count_for_ip() {
+    ecount_iface="$1"
+    ecount_prio="$2"
+    ecount_address="$3"
+    ecount_proto="${4:-ipv6}"
+    scgkeg_valid_iface "$ecount_iface" || return 1
+    scgkeg_valid_uint "$ecount_prio" || return 1
+    scgkeg_tc filter show dev "$ecount_iface" parent "$SCGKEG_ROOT_HANDLE" 2>/dev/null | scgkeg_strip_noise | \
+        "$SCGKEG_AWK" -v want="$ecount_prio" -v proto="$ecount_proto" -v addr="$ecount_address" '
+            /flowid/ && $0 ~ "protocol " proto " " && $0 ~ "(pref|prio)[[:space:]]+" want "([[:space:]]|$)" && index($0, addr) { n++ }
             END { print n + 0 }'
 }
 
@@ -810,45 +1443,279 @@ scgkeg_egress_filter_count() {
 # one node. Callers turn the lines into their own warning format.
 scgkeg_ingress_duplicates() {
     dup_iface="$1"
+    dup_proto="${2:-ip}"
     scgkeg_valid_iface "$dup_iface" || return 1
     ingress_present "$dup_iface" 2>/dev/null || return 0
     if [ -f "$SCGKEG_DATA_DIR/global.up.conf" ]; then
         recorded=$(scgkeg_get_config "$SCGKEG_DATA_DIR/global.up.conf" LIMIT_KPS 2>/dev/null || true)
-        count=$(scgkeg_ingress_police_count "$dup_iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" 2>/dev/null || true)
+        count=$(scgkeg_ingress_police_count "$dup_iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" "$dup_proto" 2>/dev/null || true)
         if [ "${count:-0}" -gt 1 ]; then
-            effective=$(scgkeg_ingress_first_rate_kbit "$dup_iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" 2>/dev/null || true)
+            effective=$(scgkeg_ingress_first_rate_kbit "$dup_iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" "$dup_proto" 2>/dev/null || true)
             printf '%s|%s|%s|%s||\n' "$SCGKEG_INGRESS_GLOBAL_PRIO" "$count" "${effective:-}" "${recorded:-}"
         fi
     fi
-    if [ -f "$SCGKEG_DATA_DIR/qos.devices.up" ]; then
+    # The IPv6 siblings live in qos.devices.up.v6 (same prio, same rate);
+    # the IPv4 records live in qos.devices.up.
+    dup_file="$SCGKEG_DATA_DIR/qos.devices.up"
+    [ "$dup_proto" = "ipv6" ] && dup_file="$SCGKEG_DATA_DIR/qos.devices.up.v6"
+    if [ -f "$dup_file" ]; then
         while IFS='|' read -r dip dkbps dprio dif _dts; do
             [ -n "$dip" ] || continue
             [ "$dif" = "$dup_iface" ] || continue
             scgkeg_valid_uint "$dprio" || continue
-            count=$(scgkeg_ingress_police_count "$dup_iface" "$dprio" 2>/dev/null || true)
+            if [ "$dup_proto" = "ipv6" ]; then
+                # Two IPv6 addresses of one device share one prio by
+                # design, so the duplicate check is per address here.
+                count=$(scgkeg_ingress_police_count_for_ip "$dup_iface" "$dprio" "$dip/128" ipv6 2>/dev/null || true)
+            else
+                count=$(scgkeg_ingress_police_count "$dup_iface" "$dprio" "$dup_proto" 2>/dev/null || true)
+            fi
             if [ "${count:-0}" -gt 1 ]; then
-                effective=$(scgkeg_ingress_first_rate_kbit "$dup_iface" "$dprio" 2>/dev/null || true)
+                effective=$(scgkeg_ingress_first_rate_kbit "$dup_iface" "$dprio" "$dup_proto" 2>/dev/null || true)
                 printf '%s|%s|%s|%s|%s|\n' "$dprio" "$count" "${effective:-}" "${dkbps:-}" "$dip"
             fi
-        done < "$SCGKEG_DATA_DIR/qos.devices.up"
+        done < "$dup_file"
     fi
     return 0
 }
 
 scgkeg_egress_duplicates() {
     dup_iface="$1"
+    dup_proto="${2:-ip}"
     scgkeg_valid_iface "$dup_iface" || return 1
-    [ -f "$SCGKEG_DATA_DIR/qos.devices" ] || return 0
+    dup_file="$SCGKEG_DATA_DIR/qos.devices"
+    [ "$dup_proto" = "ipv6" ] && dup_file="$SCGKEG_DATA_DIR/qos.devices.v6"
+    [ -f "$dup_file" ] || return 0
     while IFS='|' read -r dip dkbps dclass dif _dts; do
         [ -n "$dip" ] || continue
         [ "$dif" = "$dup_iface" ] || continue
         minor=${dclass#*:}
         scgkeg_valid_uint "$minor" || continue
-        count=$(scgkeg_egress_filter_count "$dup_iface" "$minor" 2>/dev/null || true)
+        if [ "$dup_proto" = "ipv6" ]; then
+            count=$(scgkeg_egress_filter_count_for_ip "$dup_iface" "$minor" "$dip/128" ipv6 2>/dev/null || true)
+        else
+            count=$(scgkeg_egress_filter_count "$dup_iface" "$minor" ip 2>/dev/null || true)
+        fi
         [ "${count:-0}" -gt 1 ] || continue
         printf '%s|%s|%s|%s|%s|%s\n' "$minor" "$count" "${dkbps:-}" "${dkbps:-}" "$dip" "$dclass"
-    done < "$SCGKEG_DATA_DIR/qos.devices"
+    done < "$dup_file"
     return 0
+}
+
+# The policy signature a probe result belongs to: interface, police
+# pref, configured global upload rate, number of per-device upload
+# records. Must stay identical to probe_signature in
+# scripts/datapath_probe.sh — the supervisor re-probes when it changes,
+# and the honesty rendering (U2) treats a verdict for another signature
+# as stale. $1 is the hotspot interface (may be empty when none is
+# active).
+scgkeg_probe_signature() {
+    _sg_iface="${1:-}"
+    _sg_pref="$SCGKEG_INGRESS_GLOBAL_PRIO"
+    if [ -f "$SCGKEG_DATA_DIR/offload.pref" ]; then
+        _sg_file_pref=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.pref" PREF 2>/dev/null || true)
+        if scgkeg_valid_uint "$_sg_file_pref" && [ "$_sg_file_pref" -ge 1 ] 2>/dev/null && [ "$_sg_file_pref" -le 65535 ] 2>/dev/null; then
+            _sg_pref="$_sg_file_pref"
+        fi
+    fi
+    _sg_kbps=$(scgkeg_get_config "$SCGKEG_DATA_DIR/global.up.conf" LIMIT_KPS 2>/dev/null || true)
+    scgkeg_valid_uint "$_sg_kbps" || _sg_kbps="none"
+    _sg_devices=0
+    if [ -f "$SCGKEG_DATA_DIR/qos.devices.up" ]; then
+        _sg_devices=$("$SCGKEG_WC" -l < "$SCGKEG_DATA_DIR/qos.devices.up" 2>/dev/null | "$SCGKEG_TR" -d ' ')
+    fi
+    [ -n "$_sg_devices" ] || _sg_devices=0
+    printf '%s|%s|%s|%s\n' "$_sg_iface" "$_sg_pref" "$_sg_kbps" "$_sg_devices"
+}
+
+# U2 (Phase 1: Universal Discovery Engine) — the honest one-line
+# rendering of the configured upload limit, from the probe verdict in
+# data/offload.probe (U1). $1 is the hotspot interface (may be empty;
+# the upload owner record is the fallback). The WebUI reads this exact
+# line (ui.js statusField "Upload limit"), so the verdict travels with
+# the rate: a bypassed limit is never shown as if it worked. Display
+# only — the enforcement path is untouched.
+#   no limit at all         Upload limit: <none>
+#   enforced                Upload limit: 256 kbit/s — enforced (probe: ...)
+#   bypassed / partial      Upload limit: 256 kbit/s — NOT enforced (bypassed): ...
+#   inconclusive / no probe / stale
+#                           Upload limit: 256 kbit/s — unverified (...)
+scgkeg_upload_limit_line() {
+    _ul_iface="${1:-}"
+    if [ -z "$_ul_iface" ]; then
+        _ul_iface=$(scgkeg_get_config "$SCGKEG_DATA_DIR/qos.owner.up" iface 2>/dev/null || true)
+    fi
+    _ul_kbps=$(scgkeg_get_config "$SCGKEG_DATA_DIR/global.up.conf" LIMIT_KPS 2>/dev/null || true)
+    _ul_devices=0
+    if [ -f "$SCGKEG_DATA_DIR/qos.devices.up" ]; then
+        _ul_devices=$("$SCGKEG_WC" -l < "$SCGKEG_DATA_DIR/qos.devices.up" 2>/dev/null |"$SCGKEG_TR" -d ' ')
+    fi
+    [ -n "$_ul_devices" ] || _ul_devices=0
+    if [ -z "$_ul_kbps" ] && [ "$_ul_devices" = "0" ]; then
+        printf 'Upload limit: <none>\n'
+        return 0
+    fi
+    if [ -n "$_ul_kbps" ]; then
+        _ul_configured="$_ul_kbps kbit/s"
+    else
+        _ul_configured="<none> (per-device limits only)"
+    fi
+    if [ ! -f "$SCGKEG_DATA_DIR/offload.probe" ]; then
+        printf 'Upload limit: %s — unverified (no probe result yet — run a speed test, then re-probe)\n' "$_ul_configured"
+        return 0
+    fi
+    _ul_verdict=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" verdict 2>/dev/null || true)
+    _ul_sig=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" signature 2>/dev/null || true)
+    _ul_now_sig=$(scgkeg_probe_signature "$_ul_iface")
+    if [ -n "$_ul_sig" ] && [ -n "$_ul_now_sig" ] && [ "$_ul_sig" != "$_ul_now_sig" ]; then
+        printf 'Upload limit: %s — unverified (stale probe result: the policy changed since the probe ran — re-probe pending)\n' "$_ul_configured"
+        return 0
+    fi
+    _ul_fraction=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" fraction_percent 2>/dev/null || true)
+    _ul_pref=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" pref 2>/dev/null || true)
+    _ul_police=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" police_bytes 2>/dev/null || true)
+    _ul_rx=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" iface_rx_bytes 2>/dev/null || true)
+    _ul_reason=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" reason 2>/dev/null || true)
+    _ul_ipv6=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" ipv6_caveat 2>/dev/null || true)
+    _ul_ipv6_note=""
+    if [ "$_ul_ipv6" = "1" ]; then
+        _ul_ipv6_note="; IPv6 traffic is unshaped, so the fraction is a lower bound for total upload"
+    fi
+    case "$_ul_verdict" in
+        enforced)
+            printf 'Upload limit: %s — enforced (probe: police saw %s%% of the upload, pref %s%s)\n' "$_ul_configured" "${_ul_fraction:-?}" "${_ul_pref:-?}" "$_ul_ipv6_note"
+            ;;
+        bypassed)
+            printf 'Upload limit: %s — NOT enforced (bypassed): police saw %s%% of the upload (police +%s B of interface +%s B, pref %s%s); the police stays installed — it only caps the non-offloaded residue\n' "$_ul_configured" "${_ul_fraction:-?}" "${_ul_police:-?}" "${_ul_rx:-?}" "${_ul_pref:-?}" "$_ul_ipv6_note"
+            ;;
+        partial)
+            printf 'Upload limit: %s — NOT enforced (partial): police saw %s%% of the upload (police +%s B of interface +%s B, pref %s%s); the police stays installed — it only caps the traffic that reaches it\n' "$_ul_configured" "${_ul_fraction:-?}" "${_ul_police:-?}" "${_ul_rx-?}" "${_ul_pref:-?}" "$_ul_ipv6_note"
+            ;;
+        inconclusive)
+            printf 'Upload limit: %s — unverified (%s — run a speed test, then re-probe)\n' "$_ul_configured" "${_ul_reason:-not enough traffic to judge}"
+            ;;
+        *)
+            printf 'Upload limit: %s — unverified (unrecognised probe verdict: %s)\n' "$_ul_configured" "${_ul_verdict:-<empty>}"
+            ;;
+    esac
+    return 0
+}
+# --- fq_codel leaf qdiscs ------------------------------------------------
+# Every HTB class this module installs (the default class 1:10 and each
+# per-device class 1:1xx) gets a fq_codel leaf qdisc, so the queue that
+# builds up under a limit is managed by an AQM instead of growing
+# unbounded (the v1.3.3-mv1 diagnostic showed ~182 KB HTB backlog /
+# ~1.6 s queueing at 880 kbit/s with no leaf). A leaf lives at parent
+# <classid> with handle <minor>:, e.g. class 1:10 carries
+# `qdisc fq_codel 10: parent 1:10`. The leaf is best-effort and
+# capability-gated: on a kernel without fq_codel the class still works
+# without one. SCGKEG_FQ_CODEL_OVERRIDE forces the capability (1 =
+# supported, 0 = unsupported) for tests; the engine records the probed
+# outcome in data/qos.fq_codel.
+
+# The handle a leaf qdisc takes under CLASSID ("1:10" -> "10:").
+scgkeg_leaf_handle_for() {
+    printf '%s:\n' "${1#*:}"
+}
+
+# True when `tc qdisc show` lists a fq_codel leaf under CLASSID on IFACE.
+# The root line of a default fq_codel qdisc has no parent field, so it
+# can never match here.
+scgkeg_leaf_fq_codel_ok() {
+    leaf_iface="${1:-}"
+    leaf_class="${2:-}"
+    scgkeg_valid_iface "$leaf_iface" || return 1
+    [ -n "$leaf_class" ] || return 1
+    scgkeg_tc qdisc show dev "$leaf_iface" 2>/dev/null | scgkeg_strip_noise | \
+        "$SCGKEG_AWK" -v id="$leaf_class" '
+            $1 == "qdisc" && $2 == "fq_codel" && $4 == "parent" && $5 == id { found = 1 }
+            END { exit !found }'
+}
+
+# Number of fq_codel leaves parented under an HTB class (1:*) on IFACE.
+scgkeg_fq_codel_leaf_count() {
+    count_iface="${1:-}"
+    scgkeg_valid_iface "$count_iface" || return 1
+    scgkeg_tc qdisc show dev "$count_iface" 2>/dev/null | scgkeg_strip_noise | \
+        "$SCGKEG_AWK" '
+            $1 == "qdisc" && $2 == "fq_codel" && $4 == "parent" && $5 ~ /^1:/ { n++ }
+            END { print n + 0 }'
+}
+# --- Per-device counter parsers (V2-A) -------------------------------------
+# The two helpers below read a `tc -s` listing on stdin and print one row per
+# kernel object the module owns. They are pure parsers: the caller runs tc
+# once per direction and resolves the rows to MACs. Both spellings of the
+# u32 match are understood: the dotted `match ip src 10.0.0.5/32` that
+# `tc -p` prints and the hex `match 0aee02d9/ffffffff` of the default
+# output. Interval expressions ({8}) are avoided: some old awks do not
+# support them.
+#
+# Parse `tc -s class show` and print one `classid|bytes` line per device
+# class (minor in SCGKEG_DEVICE_MINOR_BASE..MAX). The root and global
+# classes are ignored; a class with no Sent line produces no row.
+scgkeg_class_counters() {
+    "$SCGKEG_AWK" -v base="$SCGKEG_DEVICE_MINOR_BASE" \
+        -v max="$SCGKEG_DEVICE_MINOR_MAX" '
+        /^class htb 1:/ {
+            cur = ""
+            if ($3 ~ /^1:[0-9]+$/) {
+                split($3, a, ":")
+                if (a[2] + 0 >= base && a[2] + 0 <= max) cur = $3
+            }
+        }
+        /^ Sent [0-9]+ bytes/ && cur != "" {
+            print cur "|" $2
+            cur = ""
+        }'
+}
+
+# Parse `tc -s filter show dev IF ingress` and print one
+# `prio|src_ip|bytes|drops` line per per-device police slot (prio
+# SCGKEG_INGRESS_PRIO_MIN..MAX). Sent bytes are the bytes the police let
+# through; drops is the packet count the police dropped, reported
+# separately from usage. The catch-all slot (pref 999) and netd's BPF slots
+# (pref 2/3) are outside the range and never produce a row. A block with no
+# Sent line (no counters) produces no row.
+scgkeg_ingress_counters() {
+    "$SCGKEG_AWK" -v min="$SCGKEG_INGRESS_PRIO_MIN" \
+        -v max="$SCGKEG_INGRESS_PRIO_MAX" '
+        /^filter / {
+            pref = ""; src = ""
+            for (i = 1; i <= NF; i++) {
+                if ($i == "pref" || $i == "prio") pref = $(i + 1)
+            }
+        }
+        {
+            for (i = 1; i <= NF; i++) {
+                if ($i == "src" && $(i + 1) ~ /^[0-9][0-9.]*(\/[0-9]+)?$/) {
+                    src = $(i + 1)
+                    sub(/\/.*/, "", src)
+                } else if ($i == "match" && $(i + 1) ~ /^[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]\/ffffffff$/) {
+                    h = tolower($(i + 1))
+                    sub(/\/.*/, "", h)
+                    src = ""
+                    for (k = 1; k <= 7; k += 2) {
+                        pair = substr(h, k, 2)
+                        v = 0
+                        for (j = 1; j <= 2; j++) {
+                            c = substr(pair, j, 1)
+                            v = v * 16 + index("0123456789abcdef", c) - 1
+                        }
+                        src = src (src == "" ? "" : ".") v
+                    }
+                }
+            }
+        }
+        /^ Sent [0-9]+ bytes/ {
+            if (pref != "" && pref + 0 >= min && pref + 0 <= max && src != "" && src != "0.0.0.0") {
+                drops = 0
+                for (i = 1; i <= NF; i++) {
+                    if ($i == "(dropped" || $i == "dropped") drops = $(i + 1) + 0
+                }
+                print pref "|" src "|" $2 "|" drops
+            }
+            pref = ""; src = ""
+        }'
 }
 
 # --- Single-writer lock --------------------------------------------------
@@ -894,6 +1761,13 @@ scgkeg_lock_release() {
     export SCGKEG_LOCK_HELD
     return 0
 }
+
+# Runtime environment detection (C-C1, scripts/discovery.sh): functions
+# only — sourcing it never runs detection. Every worker that sources
+# common.sh gets the recorded-environment helpers and the resolved
+# SCGKEG_GETPROP / SCGKEG_UNAME / ... command variables.
+# shellcheck disable=SC1090
+[ -f "$SCGKEG_ROOT/scripts/discovery.sh" ] && . "$SCGKEG_ROOT/scripts/discovery.sh"
 
 
 return 0 2>/dev/null || exit 0

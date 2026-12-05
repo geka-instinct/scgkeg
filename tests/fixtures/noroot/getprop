@@ -1,0 +1,15 @@
+ro.product.manufacturer=Google
+ro.product.model=Pixel 7
+ro.product.device=panther
+ro.product.brand=google
+ro.build.version.release=13
+ro.build.version.sdk=33
+ro.build.display.id=TQ3A.230805.001
+ro.build.type=user
+ro.boot.verifiedbootstate=green
+ro.hardware=gs201
+ro.soc.model=gs201
+ro.board.platform=gs201
+ro.vendor.build.version.sdk=33
+ro.build.version.incremental=TQ3A.230805.001
+ro.build.flavor=panther-user

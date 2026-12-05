@@ -1,0 +1,4 @@
+[    1.234567] net_sched: sch_htb: hierarchical token bucket
+[    2.000000] cfg80211: loaded
+[  179.400000] wlan: [2860:I:IPA] wlan_ipa_uc_offload_enable_disable: 1966: offload_type=0, session_id=1, enable=1
+[    3.000000] qcacld-3.0: wlan2 brought up as softap

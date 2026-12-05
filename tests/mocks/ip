@@ -2,8 +2,16 @@
 # Test double for Android's ip command. Controlled by IP_FIXTURE.
 fixture="${IP_FIXTURE:?IP_FIXTURE not set}"
 case "$*" in
+  "-V")
+    printf 'ip utility, iproute2-ss171113\n'
+    exit 0
+    ;;
   "-o -4 addr show")
     cat "$fixture/addrs" 2>/dev/null
+    exit 0
+    ;;
+  "-o -6 addr show")
+    cat "$fixture/addrs6" 2>/dev/null
     exit 0
     ;;
   "route show default")
@@ -26,6 +34,24 @@ case "$*" in
   neigh\ show\ dev\ *)
     iface=${4:-}
     cat "$fixture/neigh.$iface" 2>/dev/null
+    exit 0
+    ;;
+  "-s link show dev "*)
+    iface=${5:-}
+    stats_file="$fixture/linkstats.$iface"
+    if grep -q 'RX:' "$stats_file" 2>/dev/null; then cat "$stats_file"; exit 0; fi
+    if [ -f "$stats_file" ]; then
+        set -- $(cat "$stats_file" 2>/dev/null)
+        tx=${1:-0}; rx=${2:-0}
+    else
+        tx=0; rx=0
+    fi
+    printf '9: %s: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc mq state UP mode DEFAULT group default qlen 1000\n' "$iface"
+    printf '    link/ether 00:11:22:33:44:55 brd ff:ff:ff:ff:ff:ff\n'
+    printf '    RX: bytes  packets  errors  dropped overrun mcast\n'
+    printf '    %s 0 0 0 0 0\n' "$rx"
+    printf '    TX: bytes  packets  errors  dropped carrier collsns\n'
+    printf '    %s 0 0 0 0 0\n' "$tx"
     exit 0
     ;;
   link\ show\ dev\ *)

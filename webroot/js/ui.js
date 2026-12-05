@@ -7,7 +7,7 @@
  * script duplicated the whole controller in api.js/ui.js and drifted).
  */
 
-import api, { assertRate } from "./api.js";
+import api, { assertRate, assertDuration, parseJobStatus } from "./api.js";
 import { parseDaily, formatBytes, bindResponsive } from "./charts.js";
 
 const $ = id => document.getElementById(id);
@@ -50,6 +50,94 @@ function statusField(text, field) {
 
 let capabilities = {};
 
+// --- async backend jobs ---------------------------------------------------
+// Long actions (apply, proof, doctor, export) run in the background on the
+// device: the bridge call that starts one returns in milliseconds, so the
+// page never freezes while the shell works. The poll below is one `cat` of
+// a small job file — cheap enough to run every second while a countdown
+// keeps ticking next to it. The notice shows the elapsed time so a slow
+// action (the state lock can hold an apply for up to 20 s while the
+// supervisor holds it) reads as progress, not a hang.
+async function runJob(label, scriptName, args = [], timeoutMs = 120000) {
+  const id = await api.startJob(scriptName, args);
+  const started = Date.now();
+  try {
+    for (;;) {
+      const parsed = parseJobStatus(await api.jobStatus(id));
+      if (parsed.status === "done") {
+        if (parsed.code !== 0) throw new Error(parsed.output || `${label} failed (exit ${parsed.code}).`);
+        return parsed.output;
+      }
+      if (parsed.status !== "running") throw new Error(parsed.output || `${label} failed: ${parsed.status}.`);
+      if (Date.now() - started > timeoutMs) throw new Error(`${label} timed out after ${Math.floor(timeoutMs / 1000)}s.`);
+      notice(`${label}… ${Math.floor((Date.now() - started) / 1000)}s`, "");
+      await new Promise(resolve => setTimeout(resolve, 1000));
+    }
+  } finally {
+    await api.forgetJob(id);
+  }
+}
+
+// --- live countdowns ------------------------------------------------------
+// Timers are stored as absolute epochs on the device; the page re-renders
+// the remaining time from that epoch once a second instead of waiting for a
+// manual Refresh. When a countdown reaches zero the displayed state is
+// re-fetched (the limit may have changed), and one delayed re-fetch covers
+// the supervisor tick that restores the previous limit up to a cycle later.
+// One shared 1 s interval drives every countdown on the page.
+const countdowns = new Map();
+let countdownTimer = null;
+let delayedRefresh = null;
+
+function formatRemaining(total) {
+  const left = Math.max(0, Math.floor(total));
+  if (left >= 3600) return `${Math.floor(left / 3600)}h${String(Math.floor((left % 3600) / 60)).padStart(2, "0")}m`;
+  if (left >= 60) return `${Math.floor(left / 60)}m${String(left % 60).padStart(2, "0")}s`;
+  return `${left}s`;
+}
+
+function relativeTime(epochSeconds) {
+  const epoch = Number(epochSeconds || 0);
+  if (!epoch) return "unknown";
+  const ago = Math.max(0, Math.floor(Date.now() / 1000) - epoch);
+  if (ago < 60) return "just now";
+  if (ago < 3600) return `${Math.floor(ago / 60)}m ago`;
+  if (ago < 86400) return `${Math.floor(ago / 3600)}h ago`;
+  return `${Math.floor(ago / 86400)}d ago`;
+}
+
+function registerCountdown(scope, element, base, expiryEpochMs, onZero) {
+  if (!element || !expiryEpochMs) return;
+  countdowns.set(element, { scope, base: base || "", expiry: expiryEpochMs, onZero, fired: false });
+  if (!countdownTimer) countdownTimer = setInterval(tickCountdowns, 1000);
+}
+
+function resetCountdowns(scope) {
+  countdowns.forEach((entry, element) => {
+    if (entry.scope === scope) countdowns.delete(element);
+  });
+}
+
+function tickCountdowns() {
+  const now = Date.now();
+  countdowns.forEach((entry, element) => {
+    const left = Math.floor((entry.expiry - now) / 1000);
+    if (left > 0) {
+      element.textContent = entry.base ? `${entry.base} (ends in ${formatRemaining(left)})` : `ends in ${formatRemaining(left)}`;
+      return;
+    }
+    if (entry.fired) return;
+    entry.fired = true;
+    element.textContent = entry.base ? `${entry.base} (restoring…)` : "restoring…";
+    if (typeof entry.onZero === "function") entry.onZero();
+  });
+}
+
+function scheduleDelayedRefresh(delayMs, refreshFn) {
+  if (delayedRefresh) clearTimeout(delayedRefresh);
+  delayedRefresh = setTimeout(() => { delayedRefresh = null; refreshFn(); }, delayMs);
+}
+
 // Every refresh stamps the time the displayed data was fetched, so "is this
 // current?" has an answer on screen instead of a guess. The stamp is UTC:
 // the module stores absolute UTC epochs, and the WebView locale/timezone
@@ -69,6 +157,7 @@ function warnings() {
 }
 
 async function refreshDashboard() {
+  resetCountdowns("dashboard");
   try {
     const [iface, qos, devices] = await Promise.all([
       api.interfaceName(),
@@ -77,17 +166,34 @@ async function refreshDashboard() {
     ]);
     setText("iface", iface || "no hotspot");
     setText("mode", statusField(qos, "Mode"));
-    let limitText = statusField(qos, "Saved policy");
+    const limitBase = statusField(qos, "Saved policy");
+    let limitText = limitBase;
     try {
       const timer = (await api.timers()).find(row => row[0] === "global");
       if (timer) {
         const left = Number(timer[2]);
-        limitText += ` (ends in ${left >= 3600 ? `${Math.floor(left / 3600)}h${String(Math.floor((left % 3600) / 60)).padStart(2, "0")}m` : left >= 60 ? `${Math.floor(left / 60)}m` : `${left}s`})`;
+        if (left > 0) {
+          limitText += ` (ends in ${formatRemaining(left)})`;
+          registerCountdown("dashboard", $("limit"), limitBase, Date.now() + left * 1000, () => {
+            refreshDashboard();
+            scheduleDelayedRefresh(15000, refreshDashboard);
+          });
+        } else {
+          limitText += " (restoring…)";
+          scheduleDelayedRefresh(10000, refreshDashboard);
+        }
       }
     } catch (_) { /* the timer note is optional */ }
     setText("limit", limitText);
     setText("upLimit", statusField(qos, "Upload limit"));
-    setText("deviceCount", Math.max(0, devices.length - 1));
+    // "Connected devices" counts live devices only. Offline rows are records
+    // of devices seen earlier (one of them from the previous subnet), not
+    // connections; counting them made the dashboard disagree with the
+    // device list's live states.
+    const records = devices.slice(1);
+    const live = records.filter(row => row[3] !== "offline").length;
+    const offline = records.length - live;
+    setText("deviceCount", offline > 0 ? `${live} (+${offline} offline)` : String(live));
     const rootQdisc = statusField(qos, "Root qdisc");
     const owned = statusField(qos, "Owned");
     const state = $("serviceState");
@@ -116,14 +222,42 @@ async function refreshDashboard() {
 }
 
 function deviceRow(row) {
-  const [id, ip, mac, state, iface, policy, , , timer] = row;
+  const [id, ip, mac, state, iface, policy, , lastSeen, timer, vendor, name, badge] = row;
   const tr = document.createElement("tr");
+  if (state === "offline") tr.className = "offline";
   const shownPolicy = policy === "1kps" ? "soft-blocked (1 kbit/s)" : policy;
-  [id, ip, mac, state, iface, shownPolicy, timer].forEach(value => {
+
+  // Device: the id on the first line, the identification under it. The
+  // vendor is certain only for a real MAC with an OUI hit; a randomized MAC
+  // is labelled as such and never guessed, and the model is only the DHCP
+  // name (a guess), never the codename.
+  const deviceCell = document.createElement("td");
+  deviceCell.textContent = id || "—";
+  const identityParts = [];
+  if (vendor && vendor !== "Unknown") identityParts.push(vendor);
+  if (name) identityParts.push(name);
+  let identity = identityParts.join(" · ");
+  if (badge && badge !== "unknown") identity += identity ? ` (${badge})` : `(${badge})`;
+  const sub = document.createElement("span");
+  sub.className = "device-sub";
+  sub.textContent = identity || "Unknown device";
+  deviceCell.appendChild(sub);
+
+  const stateText = state === "offline" ? `offline · last seen ${relativeTime(lastSeen)}` : state;
+  const cells = [deviceCell];
+  [[ip], [mac], [stateText], [iface], [shownPolicy]].forEach(([value]) => {
     const td = document.createElement("td");
     td.textContent = value || "—";
-    tr.appendChild(td);
+    cells.push(td);
   });
+  // The timer cell is filled by the backend once; the countdown ticker takes
+  // it over below (refreshDevices registers it from timers.sh list).
+  const timerCell = document.createElement("td");
+  timerCell.textContent = timer || "—";
+  cells.push(timerCell);
+  cells.forEach(td => tr.appendChild(td));
+  tr._timerCell = timerCell;
+  tr._ip = ip;
 
   const action = document.createElement("td");
   action.className = "actions";
@@ -150,12 +284,11 @@ function deviceRow(row) {
       const rate = assertRate(input.value);
       busy(apply, true);
       if (forInput.value.trim()) {
-        notice(await api.applyDeviceFor(ip, rate, forInput.value), "ok");
+        notice(await runJob("Applying timed device limit", "timers.sh", ["device", ip, rate, assertDuration(forInput.value)]), "ok");
       } else {
-        await api.applyDevice(ip, rate);
-        notice(`Limit ${rate} applied to ${ip}.`, "ok");
+        notice(await runJob("Applying device limit", "device_manager.sh", ["apply", ip, rate]), "ok");
       }
-      await refreshDevices();
+      await refreshDevices({ fresh: false });
     } catch (error) {
       noticeError(error);
     } finally {
@@ -166,9 +299,9 @@ function deviceRow(row) {
   remove.addEventListener("click", async () => {
     try {
       busy(remove, true);
-      await api.removeDevice(ip);
+      await runJob("Removing device limit", "device_manager.sh", ["remove", ip]);
       notice(`Limit removed from ${ip}.`, "ok");
-      await refreshDevices();
+      await refreshDevices({ fresh: false });
     } catch (error) {
       noticeError(error);
     } finally {
@@ -179,8 +312,10 @@ function deviceRow(row) {
   block.addEventListener("click", async () => {
     try {
       busy(block, true);
-      notice(await api.softBlock(ip, forInput.value), "ok");
-      await refreshDevices();
+      const args = ["block", ip];
+      if (forInput.value.trim()) args.push(assertDuration(forInput.value));
+      notice(await runJob("Soft-blocking device", "timers.sh", args), "ok");
+      await refreshDevices({ fresh: false });
     } catch (error) {
       noticeError(error);
     } finally {
@@ -204,18 +339,45 @@ function tableMessage(text) {
   return tr;
 }
 
-async function refreshDevices() {
+// fresh=true re-runs hotspot discovery first (the Refresh button and the
+// first visit to the tab); after an apply the records were already refreshed
+// by the apply itself, so a plain list is enough — and a list no longer
+// triggers a reconcile of its own.
+async function refreshDevices({ fresh = false } = {}) {
+  resetCountdowns("devices");
   const body = $("deviceRows");
   if (body) body.replaceChildren(tableMessage("Loading…"));
   try {
-    const rows = await api.devices({ refresh: true });
+    const rows = await api.devices({ refresh: fresh });
     if (!body) return;
     body.replaceChildren();
     if (rows.length < 2) {
       body.replaceChildren(tableMessage("No devices seen yet. Connect a phone to the hotspot and refresh."));
       return;
     }
-    rows.slice(1).forEach(row => body.appendChild(deviceRow(row)));
+    // Live devices first, offline records last (muted, with last seen).
+    // An offline row is a device seen earlier — one of them from the
+    // previous subnet — not a connection.
+    const records = rows.slice(1);
+    const live = records.filter(row => row[3] !== "offline");
+    const offline = records.filter(row => row[3] === "offline");
+    const rendered = [...live, ...offline].map(row => deviceRow(row));
+    rendered.forEach(tr => body.appendChild(tr));
+    // Device countdowns tick live from timers.sh list (one cheap read);
+    // the backend list only prints the remaining time at fetch time.
+    try {
+      const timers = await api.timers();
+      const byIp = new Map(timers.filter(row => row[0] === "device").map(row => [row[1], Number(row[2])]));
+      rendered.forEach(tr => {
+        const left = byIp.get(tr._ip);
+        if (tr._timerCell && left > 0) {
+          registerCountdown("devices", tr._timerCell, "", Date.now() + left * 1000, () => {
+            refreshDevices({ fresh: false });
+            scheduleDelayedRefresh(15000, () => refreshDevices({ fresh: false }));
+          });
+        }
+      });
+    } catch (_) { /* device countdowns are optional */ }
     stampUpdated();
   } catch (error) {
     if (body) {
@@ -276,7 +438,7 @@ async function runDoctor() {
   try {
     busy(button, true);
     setText("doctorOut", "Running checks…");
-    setText("doctorOut", await api.doctor());
+    setText("doctorOut", await runJob("Running doctor", "doctor.sh", []));
   } catch (error) {
     setText("doctorOut", error.message);
   } finally {
@@ -287,7 +449,7 @@ async function runDoctor() {
 function activateTab(name) {
   document.querySelectorAll(".tab").forEach(tab => tab.classList.toggle("active", tab.dataset.tab === name));
   document.querySelectorAll("section").forEach(section => section.classList.toggle("active", section.id === name));
-  if (name === "devices") refreshDevices();
+  if (name === "devices") refreshDevices({ fresh: true });
   if (name === "analytics") refreshAnalytics();
   if (name === "admin") refreshAdmin();
 }
@@ -305,10 +467,9 @@ function bind() {
       busy(button, true);
       const forText = $("rateFor")?.value.trim();
       if (forText) {
-        notice(await api.applyGlobalFor(rate, forText), "ok");
+        notice(await runJob("Applying timed global limit", "timers.sh", ["global", rate, assertDuration(forText)]), "ok");
       } else {
-        await api.applyGlobal(rate);
-        notice(`Global limit ${rate} applied and verified.`, "ok");
+        notice(await runJob("Applying global limit", "qos_engine.sh", ["apply-global", rate]), "ok");
       }
       await refreshDashboard();
     } catch (error) {
@@ -322,7 +483,7 @@ function bind() {
     const button = event.currentTarget;
     try {
       busy(button, true);
-      await api.clearGlobal();
+      await runJob("Clearing global limit", "qos_engine.sh", ["clear-global"]);
       notice("Global limit cleared.", "ok");
       await refreshDashboard();
     } catch (error) {
@@ -343,7 +504,7 @@ function bind() {
     try {
       const rate = assertRate($("upRate").value);
       busy(button, true);
-      notice(await api.applyGlobalUpload(rate), "ok");
+      notice(await runJob("Applying upload limit", "qos_engine.sh", ["apply-global-up", rate]), "ok");
       await refreshDashboard();
     } catch (error) {
       noticeError(error);
@@ -356,7 +517,7 @@ function bind() {
     const button = event.currentTarget;
     try {
       busy(button, true);
-      await api.clearGlobalUpload();
+      await runJob("Clearing upload limit", "qos_engine.sh", ["clear-global-up"]);
       notice("Upload limit cleared.", "ok");
       await refreshDashboard();
     } catch (error) {
@@ -366,24 +527,32 @@ function bind() {
     }
   });
 
-  $("refreshDevices")?.addEventListener("click", refreshDevices);
-  $("clearDevices")?.addEventListener("click", async () => {
+  $("refreshDevices")?.addEventListener("click", () => refreshDevices({ fresh: true }));
+  $("clearDevices")?.addEventListener("click", async event => {
+    const button = event.currentTarget;
     try {
-      await api.clearDevices();
+      busy(button, true);
+      await runJob("Clearing all device limits", "device_manager.sh", ["clear"]);
       notice("All device limits cleared.", "ok");
-      await refreshDevices();
+      await refreshDevices({ fresh: false });
     } catch (error) {
       noticeError(error);
+    } finally {
+      busy(button, false);
     }
   });
   $("refreshAnalytics")?.addEventListener("click", refreshAnalytics);
-  $("sampleNow")?.addEventListener("click", async () => {
+  $("sampleNow")?.addEventListener("click", async event => {
+    const button = event.currentTarget;
     try {
-      await api.sampleNow();
+      busy(button, true);
+      await runJob("Taking sample", "analytics.sh", ["sample"]);
       notice("Sample recorded.", "ok");
       await refreshAnalytics();
     } catch (error) {
       noticeError(error);
+    } finally {
+      busy(button, false);
     }
   });
   $("exportDiag")?.addEventListener("click", async () => {
@@ -391,7 +560,7 @@ function bind() {
     try {
       busy(button, true);
       setText("diagOut", "Collecting…");
-      setText("diagOut", await api.exportDiagnostics());
+      setText("diagOut", await runJob("Exporting diagnostic bundle", "diag_export.sh", []));
       notice("Diagnostic bundle exported.", "ok");
     } catch (error) {
       setText("diagOut", error.message);
@@ -405,7 +574,7 @@ function bind() {
       busy(button, true);
       await refreshDashboard();
       const active = document.querySelector(".tab.active")?.dataset.tab;
-      if (active === "devices") await refreshDevices();
+      if (active === "devices") await refreshDevices({ fresh: true });
       else if (active === "analytics") await refreshAnalytics();
       else if (active === "admin") await refreshAdmin();
       else stampUpdated();
@@ -423,7 +592,7 @@ function bind() {
     try {
       busy(button, true);
       setText("proofOut", "Measuring for 10 seconds…");
-      setText("proofOut", await api.proof(10));
+      setText("proofOut", await runJob("Measuring traffic", "proof.sh", ["10"]));
     } catch (error) {
       setText("proofOut", error.message);
     } finally {
@@ -437,11 +606,15 @@ function bind() {
       setText("proofOut", error.message);
     }
   });
-  $("backup")?.addEventListener("click", async () => {
+  $("backup")?.addEventListener("click", async event => {
+    const button = event.currentTarget;
     try {
-      setText("backupResult", await api.backup());
+      busy(button, true);
+      setText("backupResult", await runJob("Backing up state", "database.sh", ["backup"]));
     } catch (error) {
       setText("backupResult", error.message);
+    } finally {
+      busy(button, false);
     }
   });
   $("saveInterval")?.addEventListener("click", async () => {

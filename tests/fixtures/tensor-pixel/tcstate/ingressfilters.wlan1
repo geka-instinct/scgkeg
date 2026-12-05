@@ -1,0 +1,2 @@
+filter parent ffff: protocol ipv6 pref 2 bpf chain 0 handle 0x1 tether_downstream6
+filter parent ffff: protocol ip pref 3 bpf chain 0 handle 0x1 tether_upstream4
