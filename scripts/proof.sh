@@ -154,6 +154,27 @@ case "$verdict" in
     *) printf 'Verdict: traffic is counted but no class carries a limit to compare with.\n' ;;
 esac
 
+# IPv6: the download verdict above already covers IPv6 download — both
+# protocols share one HTB class, so the class counters aggregate them —
+# but an uncovered global IPv6 address on a limited device is a bypass
+# the class counters cannot see. Say so explicitly instead of letting a
+# "holding" verdict imply both protocols are shaped. (IPv6 upload proof
+# waits for the IPA-offload verdict, like the IPv4 upload proof: the same
+# bypass that defeats IPv4 upload policing would defeat IPv6 upload
+# policing.)
+if [ -f "$SCGKEG_DATA_DIR/device.bind" ]; then
+    for proof_mac in $("$SCGKEG_AWK" -F'|' '!seen[tolower($2)]++ { print tolower($2) }' "$SCGKEG_DATA_DIR/device.bind" 2>/dev/null); do
+        proof_line=$(scgkeg_ipv6_coverage "$iface" "$proof_mac" 2>/dev/null || printf 'unknown|')
+        proof_state=${proof_line%%|*}; proof_addrs=${proof_line#*|}
+        case "$proof_state" in
+            partial-ipv6) printf 'WARNING: IPv6 bypass — limited device %s has no IPv6 filter for %s; its IPv6 traffic is unshaped even when the download verdict above says holding.\n' "$proof_mac" "$proof_addrs" ;;
+            unsupported) printf 'WARNING: IPv6 shaping is unsupported on this tc/kernel (ipv6-unsupported); the download verdict above covers IPv4 only.\n' ;;
+        esac
+    done
+fi
+printf 'IPv6 filters on %s (download):\n' "$iface"
+scgkeg_tc filter show dev "$iface" parent "$SCGKEG_ROOT_HANDLE" 2>/dev/null | "$SCGKEG_GREP" 'protocol ipv6' || printf '(none installed)\n'
+
 # Software cannot confirm that offload is off; this verdict is the only
 # confirmation. If the kernel log shows the IPA path switched on after the
 # guard was set, say so explicitly: the hotspot has to be restarted before

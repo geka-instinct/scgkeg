@@ -19,7 +19,8 @@ verify. Four rules drive every component:
 
 ```
 KernelSU / KernelSU-Next
-   post-fs-data.sh   state directories, schema marker, stale lock cleanup
+   post-fs-data.sh   state directories, schema marker, stale lock cleanup,
+                     boot permission repair (V2-I)
    service.sh        single supervisor, 30 s cycle, log rotation
    uninstall.sh      stop, owned-rule cleanup, remove state
    action.sh         runs doctor.sh (module Action button)
@@ -69,17 +70,76 @@ Single hierarchy, one code path:
 ```
 root 1: htb default 10
   1:10    global limit       htb rate <kbps>kbit ceil <kbps>kbit
+            fq_codel 10:     leaf AQM under the default class
   1:1xx   per-device limits  htb rate <kbps>kbit ceil <kbps>kbit
+            fq_codel <xx>:   leaf AQM under each device class
           filter parent 1: protocol ip prio <xx> u32 match ip dst <ip>/32 flowid 1:<xx>
+          filter parent 1: protocol ipv6 prio <xx> u32 match ip6 dst <ipv6>/128 flowid 1:<xx>
 ```
+
+The IPv6 sibling filter points at the same class and prio as the IPv4
+filter, so IPv4+IPv6 download share one cap: the two protocols together
+cannot exceed the device rate. Upload is different — see the ingress
+section below: each protocol gets its own police node at the same rate,
+so upload is capped per protocol.
 
 Class minors are allocated from the device table (first free from 100), so two
 addresses can never share a class. The old `100 + (last octet % 100)` scheme
 collided.
 
 When only BusyBox `tc` is available the engine installs a TBF root instead and
-refuses per-device shaping with a message naming the missing capability. A
-static iproute2 binary in `bin/tc` takes precedence over `/system/bin/tc`.
+refuses per-device shaping with a message naming the missing capability. The
+binary is resolved once per process by `scgkeg_tc_resolve()` (`scripts/common.sh`)
+in this order: `SCGKEG_TC` override, `/system/bin/tc`, the bundled
+`bin/tc`, KernelSU BusyBox `tc`, `PATH tc`. The ROM's tc is preferred when
+present because a system binary kept current by the ROM must win over a
+bundled copy that can go stale; the bundled binary is a fallback for phones
+whose ROM ships no usable iproute2 `tc`. A fully static `tc` cannot work —
+`tc` loads its qdisc/filter plugins (`q_htb.so`, `f_u32.so`, …) with
+`dlopen` — so the bundled form is a dynamic build plus its plugins, and
+the engine sets `TC_LIB_DIR` to the module's `bin/` when it runs the
+bundled binary. A bundled binary is only trusted with a checksum record
+(`bin/tc.sha256`); `scgkeg_bundled_tc_status()` reports `verified` /
+`mismatch` / `unverified` / `unchecked` / `absent`, the doctor reports it
+as `bundled-tc`, and `build.sh` refuses to package a binary whose checksum
+is missing or mismatched. No verified bundled binary ships yet (V2-J
+deferred the binary itself — see `bin/README.md` for the build assessment
+and what is missing).
+
+### fq_codel leaf qdiscs (v2.0.0, V2-D)
+
+Every HTB class carries a fq_codel leaf, so the queue that builds up under a
+limit is managed by an AQM instead of growing unbounded (the v1.3.3-mv1
+diagnostic showed ~182 KB HTB backlog / ~1.6 s queueing at 880 kbit/s with no
+leaf). The old module attached fq_codel only to the default class, so only
+unmatched traffic benefited; here the default class (`1:10`) and every
+per-device class (`1:1xx`) get one. The total class (`1:1`) is an interior
+class, not a leaf, so it gets none.
+
+- **Install.** `tc qdisc replace dev <if> parent 1:<minor> handle <minor>:
+  fq_codel`, right after the class is installed and verified. `replace`
+  with an explicit handle installs or replaces in place, so a repeated
+  apply leaves exactly one leaf per class — unlike a u32 `filter replace`
+  without a handle, which stacks nodes.
+- **Capability gate.** The leaf is best-effort and never fails the apply:
+  on a kernel without fq_codel the class still shapes without one. The
+  outcome of a leaf install attempt is recorded in `data/qos.fq_codel`
+  (`supported=1|0` plus the probe epoch); a negative is trusted for a day
+  (`SCGKEG_FQ_CODEL_REPROBE_SECONDS`, default 86400) and then re-probed,
+  so a kernel that gains fq_codel later does not stay leaf-less forever.
+  `doctor.sh` reports it (`fq-codel`), `qos_engine.sh status` prints the
+  leaf count, and `capabilities` prints `tc_fq_codel=1|0|unknown`.
+- **Verification.** The leaf is read back from `tc qdisc show`
+  (`scgkeg_leaf_fq_codel_ok`); a failed install is logged, not reported
+  as an error, because the class still works.
+- **Reconcile.** A missing leaf is restored without rebuilding the tree:
+  `reconcile` checks the leaf on the default class and on every device
+  class whose class and filter are already correct.
+- **Soft-block.** A 1 kbit/s soft-block class gets a leaf like any other:
+  HTB still enforces the rate, the leaf only manages the queue inside it.
+- **Tuning.** Leaf parameters are the kernel defaults (target 5 ms,
+  interval 100 ms); nothing is tuned yet, and the latency-under-load
+  improvement is unproven on device.
 
 ### Ownership model
 
@@ -98,6 +158,46 @@ cannot prove it owns.
 (`tc class show`/`tc qdisc show` for the expected rate). Equal state means no
 mutation at all. This replaced a 5 s loop that replaced the qdisc on every tick.
 
+### "Limit lost" events (V2-K)
+
+A repair used to be visible only as a line in `service.log`, which the user
+never sees. When reconcile finds a saved limit missing from the kernel and
+repairs it — or tries and fails — it records a structured event in
+`data/qos.events`, one line per loss:
+
+```
+2026-12-04 11:40:10|global|root-changed|iface=wlan1 rate=512kps|lost
+```
+
+`scope` is `global`, `device` or `upload`; `reason` is `root-missing` (no
+root qdisc at all), `root-changed` (a different root is installed),
+`rate-mismatch` (the root is ours but the rate drifted), `device-policy-lost`,
+`upload-policy-lost`, or `repair-failed` (the re-apply itself was refused).
+`state` is `lost` until reconcile verifies the limit back in place, then
+`restored`; removing the limit deliberately clears its open events too.
+An open loss is recorded once, not once per supervisor tick, and the file
+is bounded to the last 20 events (pruned like analytics). `status()` shows
+the count, the unresolved count and the latest event — the WebUI dashboard
+displays that status output, so the event is visible there with no WebUI
+change — and the diagnostic bundle includes the events file as its own
+section. A dismiss action in the WebUI is a follow-up for after the WebUI
+responsiveness work (PR #4) merges.
+
+### Timer restore promptness
+
+The supervisor only runs `timers.sh tick` once per cycle (default INTERVAL
+30 s), so a restore could fire up to ~30 s after expiry. The tick cadence
+is deliberately not shortened (battery/CPU on a phone). Instead, storing a
+timed limit arms a detached one-shot waker (`timers.sh _wake`) that sleeps
+until that timer's absolute expiry and then ticks once, so the restore
+fires within a second or two. The tick stays the authority and the backstop:
+if the waker dies (reboot, kill) or the state lock is busy when it wakes,
+the tick still expires the timer on its next cycle. The waker takes the
+lock only after its sleep, never across it, and is spawned with the
+inherited `SCGKEG_LOCK_HELD` flag cleared so its tick runs under a lock it
+took itself. A waker whose timer was removed early, or re-timed to a later
+expiry, finds nothing due and is a no-op; it never re-arms itself.
+
 ## Persistence
 
 `/data/adb/ksu/scgkeg`, `0700` directories and `0600` files:
@@ -105,17 +205,24 @@ mutation at all. This replaced a 5 s loop that replaced the qdisc on every tick.
 | Path | Content |
 |---|---|
 | `config/schema.version` | schema marker (1) |
-| `config/settings.conf` | `interval`, `allow_replace_foreign` |
+| `config/settings.conf` | `interval`, `allow_replace_foreign`, `strict_dual_stack` |
 | `data/global.conf` | `LIMIT_KPS`, `LIMIT_KBIT`, `IFACE`, `MODE`, `TS` |
 | `data/devices.conf` | `id\|ip\|mac\|state\|iface\|policy\|quota\|last_seen` |
 | `data/qos.devices` | `ip\|kbps\|classid\|iface\|ts` |
+| `data/qos.devices.v6` | `addr\|kbps\|classid\|iface\|mac\|ts` |
+| `data/qos.devices.up.v6` | `addr\|kbps\|prio\|iface\|mac\|ts` |
+| `data/devices.v6` | `mac\|addr\|last_seen` |
 | `data/qos.owner` | `iface`, `root`, `kind` |
+| `data/qos.fq_codel` | `supported`, `ts` of the last leaf-probe outcome |
 | `data/qos.error` | last failure message |
+| `data/qos.events` | `timestamp\|scope\|reason\|detail\|state`, last 20 limit-loss events (V2-K) |
 | `data/clients.snapshot` | `ip\|mac\|state\|iface\|family` |
 | `data/analytics.samples` | `ts\|iface\|rx\|tx`, 24 h retention |
 | `data/analytics.daily` | `day\|iface\|rx_bytes\|tx_bytes`, 30 d retention |
-| `data/analytics.devices` | `day\|mac\|down_bytes\|up_bytes\|up_drops`, 30 d retention (V2-A, PR #5; read by the V2-C weekly view) |
-| `run/` | `active_iface`, `service.lock`, `stop`, `analytics.last` |
+| `data/quotas.conf` | `mac\|period\|down_bytes\|up_bytes\|action\|throttle_kbps\|cycle_start_day` |
+| `data/quotas.state` | `mac\|down_active\|up_active\|previous_down\|base_down\|warn80_down\|warn90_down\|warn80_up\|warn90_up\|warn100_up\|granted_down\|granted_up\|counting_down\|counting_up\|last_period` |
+| `data/analytics.devices` | `day\|mac\|down_bytes\|up_bytes\|up_drops`, 30 d retention (V2-A) |
+| `run/` | `active_iface`, `service.lock`, `stop`, `analytics.last`, `analytics.devices.last` (V2-A) |
 | `log/` | `service.log`, `boot.log`, `uninstall.log`, rotated at 512 KiB |
 
 Writes go through a temp file plus rename. Values are read by key with `sed`,
@@ -139,6 +246,104 @@ applies are counted, and a device that changes MAC appears as a new device.
 Weeks are computed by pure awk date arithmetic (the inverse of
 `scgkeg_epoch_ymd`), since Android's toybox `date` has no portable
 day-of-week option.
+## Quotas (V2-B, unreleased)
+
+Daily quotas per device, MAC-keyed (`data/quotas.conf` + `data/quotas.state`;
+the `devices.conf` quota column is not a safe store — `device_manager.sh
+refresh()` writes `"-"` into it for every live device). Periods are local
+calendar periods: daily (midnight), weekly (Monday 00:00), monthly
+(`cycle_start_day` 00:00, clamped to the last day of shorter months). There
+is no wake mechanism: the reset happens on the first supervisor tick after
+the boundary, and the log says on-time (within one supervisor interval) or
+catch-up (with the elapsed seconds after midnight for daily, or the
+period-start date for weekly/monthly).
+
+**Download enforces; upload is accounting-only.** A quota fires at 100% of
+the effective allowance (usage + grants) with warnings at 80%/90%/100% once
+per cycle, per direction. The action is `throttle` (to a configured rate)
+or `soft-block` (1 kbit/s); there is no hard-block primitive, so `block` is
+refused. The action rate is written into the recorded policy in
+`qos.devices`, so `reconcile()` does not undo it, and the pre-action rate
+lives in `quotas.state` (`previous_down` = the live recorded rate at fire
+time, `base_down` = the timer's previous when a timer was running, else the
+same). While an action is active and usage stays at or above 100%, the tick
+re-asserts the action rate if the recorded rate drifted and no timer is
+running. Upload usage is a lower bound labelled "policed traffic only": the
+ingress police counters under-count real upload while the IPA hardware
+offload bypasses the filter, so no upload action is wired until the offload
+fix lands. Quotas are IPv4-only.
+
+**Counting.** A device with no limit gets a counting class (download) and/or
+counting police filter (upload, only when an upload allowance exists) at the
+unlimited ceiling (100000 kbit/s), installed via `apply-device` /
+`apply-device-up` and retried silently each tick until it succeeds; `clear`
+removes them only when the recorded rate is exactly the ceiling, no timer is
+running, and the counting flag is set. Usage is read from the folded rows of
+`data/analytics.devices` (the V2-A contract) — never from live counters, so
+a counter reset cannot trigger a quota.
+
+**Timer precedence.** The more restrictive rate wins, and each restore path
+consults the other's state: `timers.conf` rows gained a sixth field `rate`
+(the timer's own rate). When a timer is set while a quota action is active,
+its `previous` is the quota base and its rate is applied only when more
+restrictive than the quota rate. When a timer expires while a quota action
+is active, the class stays at the quota rate. When a quota period rolls over
+while a timer is running, the quota restores to the timer's rate; when the
+timer later expires it restores the timer's previous (the quota base). Each
+subsystem owns its own state file and only reads the other's (via
+`quotas.sh active-rate` / `base-rate`).
+
+**Grants and rollover.** `grant` adds bytes to the effective allowance for
+the current cycle only; a grant below 100% lifts an active action at once.
+At rollover the active action is restored (or parked in `device.bind` with
+ip `"-"` when the device is away, so a returning device gets the base rate,
+not the expired action rate), markers and grants are cleared, and no new
+quota or timer record is created. On a restore failure the device limit is
+removed rather than leaving the device throttled by an expired quota; if
+even the removal fails, the recorded policy is rewritten to the base rate so
+`reconcile()` repairs it next cycle.
+
+**Merge conditions.** This chunk merges after PR #5 (V2-A): it consumes the
+`analytics.devices` contract and `device-counters` without vendoring them.
+Monthly windows need `analytics.devices` retention raised from 30 to 62
+days — that code lives in PR #5's `analytics.sh`, so until it lands monthly
+windows are effectively capped at 30 days (under-count only, safe
+direction). The WebUI exposes the quota API (`api.js` only); the
+device-table display follows after the WebUI rework (PR #4) merges.
+On-device verification is pending.
+### Per-device accounting (V2-A)
+
+The same sample also calls `qos_engine.sh device-counters`, which reads the
+kernel counters the module owns — one `tc -s class show` for download (HTB
+class Sent bytes, device minors 100-999) and one `tc -s filter show … ingress`
+for upload (police Sent bytes, slots 10-99) — and resolves each row to a MAC:
+class → IP via `qos.devices`, prio → IP via `qos.devices.up` (the filter's
+own `match ip src` is authoritative when the record disagrees), then IP → MAC
+via `device.bind` with `clients.snapshot` as fallback. The sampler keys on
+MAC, not IP, so a device that moved to a new address (hotspot subnet change)
+keeps its history; rows that cannot be resolved to a MAC are skipped and
+counted on stderr, never attributed to anyone.
+
+Deltas are folded into `data/analytics.devices` (`day|mac|down_bytes|
+up_bytes|up_drops`, 30-day retention, same atomic-write + backup discipline
+as the other state files) against the last sample in
+`run/analytics.devices.last` (`mac|dl_class|dl_bytes|up_prio|up_bytes|
+up_drops`). A counter that went backwards — a qdisc rebuild zeroes the
+counters — or a class/prio that changed re-baselines that direction instead
+of counting as negative usage or a huge jump. `up_drops` is the packet count
+the police dropped. Sent bytes are taken as the bytes the police let through
+and drops are reported separately, never added to usage; this reading of the
+police counters must be confirmed on-device against a known upload (see the
+V2-A PR's verification list).
+The catch-all upload slot (pref 999) and netd's BPF slots (pref 2/3) are
+outside the per-device range and never produce a row. With only BusyBox tc
+there are no class counters, so `device-counters` prints a warning and no
+rows instead of pretending.
+
+Engine-side data surface: `analytics.sh devices` prints today's rows and
+`analytics.sh history devices` prints all retained rows; `status` adds a
+separate "Per-device today" section. The WebUI reads these later; it does
+not parse `tc` output itself.
 
 ## WebUI contract
 
@@ -152,6 +357,31 @@ instead of an empty success.
 `ui.js` is the only file that binds events, and `index.html` loads it as a
 module with an external stylesheet, so there is exactly one handler per control.
 
+Long actions never run on the bridge call itself: `ui.js` starts them with
+`webui_job.sh start` (which returns in milliseconds) and polls `status` once a
+second until the job reports done. The poll is one `cat` of a small job file,
+so the page stays responsive — including the countdowns — while an apply waits
+on the state lock or runs its tc calls. The dashboard reads the cached
+interface (`hotspot.sh active`) instead of re-running detect on every refresh,
+and `device_manager.sh list` is a pure read: the supervisor refreshes the
+records every cycle and the Refresh button refreshes explicitly.
+
+Timer countdowns tick live: the page stores the expiry epoch from
+`timers.sh list` and re-renders the remaining time once a second. When a
+countdown reaches zero it re-fetches the state, and once more after 15 s, to
+cover the supervisor tick that restores the previous limit up to a cycle later.
+
+## Device identity
+
+`device_manager.sh list` appends VENDOR, NAME and BADGE to every row. VENDOR
+comes from the MAC OUI (`scripts/oui.txt`, curated from the IEEE registry,
+handset/mobile vendors only); a locally-administered (randomized) MAC is
+reported as "Random MAC" and never looked up, and a prefix outside the table
+is "Unknown", never a guess. NAME is the DHCP hostname from the dnsmasq
+leases file, cleaned up — a guess at the model, never the codename. BADGE is
+the confidence in the identification: confirmed (real MAC, OUI hit), likely
+(a DHCP name, but no certain vendor), unknown (neither).
+
 ## Failure handling
 
 Missing binary, no interface, non-root execution, foreign qdisc, unsupported
@@ -160,12 +390,58 @@ non-zero exit, a message on stderr, a line in `data/qos.error` and a UI notice.
 The supervisor contains worker failures by running each worker as a separate
 process.
 
-## Extension points
+## File modes (v2.0.0 V2-I)
 
+A stripped exec bit is silent until something tries to run the file: the
+connector stripped the bit from `diag_export.sh` (found at 644 on device
+2026-12-04) and nothing caught it, because `doctor.sh check_files` only
+tested presence. Two halves now cover it:
+
+- `doctor.sh` checks modes as content, not presence. `file-modes` expects
+  0755 for every file the module must execute (module-root scripts,
+  `scripts/*.sh`, `bin/tc` when present, and `build.sh` / `tests/mocks/*`
+  when present — the last two are not shipped in the zip, so an installed
+  module never fails on them). `state-modes` expects 0700 for the state
+  directories and 0600 for the state files the module itself guarantees
+  (`schema.version`, `settings.conf`, `global.conf`, `devices.conf`,
+  `qos.devices`, `device.bind`, `timers.conf`, `global.up.conf`,
+  `qos.devices.up`, `run/module_root`, the log file). A wrong mode is a
+  failure naming the file and both modes; a mode that cannot be read at all
+  (no usable `stat` or `ls`) is a warning. Modes are read by
+  `scgkeg_file_mode` in `common.sh` (`stat -c %a`, with `ls -ld` parsing as
+  the fallback).
+- `post-fs-data.sh` repairs modes once per boot: 0755 on the module's
+  executables, 0600 on the known state files, 0700 on the state directories.
+  It is a bounded boot action, not a background service — nothing re-runs,
+  nothing outside the module dir and the state dir is touched, and `chmod`
+  is idempotent, so a second run changes nothing. The repair is logged to
+  `boot.log`.
+
+State files stay 0600 on every write path: `database.sh` chmods its temp
+file before the rename in `set`, `delete` and `repair`, and the schema
+rewrite in `migrate`; `qos_engine.sh`, `timers.sh` and `offload.sh` run
+under `umask 077`; `post-fs-data.sh` and `scgkeg_init_state` force 0700 /
+0600 at creation.
+
+Testing note: git stores every file at 644 and `build.sh` sets 0755 at
+package time, so a source checkout genuinely has the wrong modes. The test
+harness sets `SCGKEG_DOCTOR_CHECK_MODES=0` so the doctor can run against the
+checkout; `tests/test_file_modes.sh` stages a fake installed module root
+and runs the checks there with the checks enabled.
+
+## Extension points
 - Per-device byte accounting: parse `tc -s class show` counters, or use
   nftables sets; never relabel interface totals.
-- Full IPv6 per-device shaping (`protocol ipv6`, `match ip6 dst`) — see the
-  IPv6 section below; detection and warning only in v1.3.3-mv1.
+- Quotas (V2-B, unreleased): daily/weekly/monthly per-device allowances in
+  `quotas.conf`, download enforced (throttle / soft-block), upload
+  accounting-only until the upload offload fix. The WebUI API is ready
+  (`quotas.sh`); the device-table display follows after the WebUI rework.
+  - Full IPv6 per-device shaping — shipped (see the IPv6 section below);
+  what is still open is on-device verification of the capability probe
+  and of the upload direction under the IPA-offload verdict.
+- Per-device byte accounting: done in V2-A (`analytics.devices`, keyed by
+  MAC). Quotas (V2-B) and weekly history (V2-C) build on those counters;
+  never relabel interface totals as per-device usage.
 - Quota enforcement on top of the accounting counters (the device table already
   has a `quota` column).
 - Native netlink backend to drop the `tc` binary dependency.
@@ -190,9 +466,18 @@ A plain ingress qdisc the module installed itself keeps `parent ffff:`:
 tc qdisc add dev <if> handle ffff: ingress          # only when no hook exists
 tc filter add dev <if> ingress protocol ip prio 999 u32 match u32 0 0 \
     police rate <kbps>kbit burst <bytes> drop       # shared clsact hook
+tc filter add dev <if> ingress protocol ipv6 prio 999 u32 match u32 0 0 \
+    police rate <kbps>kbit burst <bytes> drop       # IPv6 catch-all, same prio
 tc filter add dev <if> ingress protocol ip prio <10..99> u32 \
     match ip src <device>/32 police rate <kbps>kbit burst <bytes> drop
+tc filter add dev <if> ingress protocol ipv6 prio <10..99> u32 \
+    match ip6 src <ipv6>/128 police rate <kbps>kbit burst <bytes> drop
 ```
+
+Upload is capped per protocol, not per device: the IPv4 and IPv6 police
+nodes at one prio each enforce the policy rate independently, so a device
+using both protocols can upload up to twice the rate in total. The
+download side has no such asymmetry — both protocols share one HTB class.
 
 `scgkeg_set_ingress_parent()` resolves the selector per interface, and every
 ingress filter command (install, verify, delete, status, doctor probe,
@@ -237,41 +522,100 @@ that path. So nothing in this module ever says offload is "confirmed off".
 What it does say, in `offload.sh status`, in `doctor.sh` and in `proof.sh`:
 
 - `Confirmed: no — software cannot confirm; run proof.sh`.
-- When the setting was changed (`data/offload.changed`: epoch plus the
-  dmesg timestamp of the last IPA enable line at that moment) and when the
-  hotspot last started (`run/hotspot_started`, written by `hotspot.sh
-  reconcile` on a new interface).
+- When the setting was changed (`data/offload.changed`: epoch, the value
+  that was set, plus the dmesg timestamp of the last IPA enable line at
+  that moment) and when the hotspot last started (`run/hotspot_started`,
+  written by `hotspot.sh reconcile` on a new interface).
 - A `restart hotspot` warning when an IPA `enable=1` line appears in dmesg
   after the guard was set (`offload.sh restart-needed`, exit 0). With no
   change record — set before v1.3.3-mv1, or set by hand — any IPA line in
   the log triggers the same warning, because the setting only takes effect
   when the hotspot next starts.
 
+The guard is re-asserted by `qos_engine.sh reconcile` on every supervisor
+cycle, so a hotspot restart is covered within one cycle while limits exist
+(`ensure` is silent while the setting is already 1). When `ensure` cannot
+set the value it logs what the `settings` command actually said — the
+observed value, the put exit status and output, and the read-back result —
+instead of one bare warning.
+
 The Measure verdict (`proof.sh`) is the only confirmation that a limit
 holds: packets counted in the class at or below the limit. A "holding"
 verdict with a stale IPA line and no restart warning is still only as good
 as the window it measured.
 
-## IPv6: detected and warned about, not shaped (v1.3.3-mv1)
+## IPv6: dual-stack shaping (V2-F, Unreleased)
 
-Every limit this module installs matches IPv4 only (`protocol ip`,
-`match ip dst` / `match ip src`). A client with a global IPv6 address can
-therefore bypass its limit entirely, and nothing in the UI may pretend
-otherwise.
+Limits are dual-stack. Every device limit installs an IPv6 sibling filter
+next to its IPv4 filter, in both directions:
 
-What v1.3.3-mv1 does instead:
+- **Download:** one IPv6 filter per known global IPv6 address of the
+  device, `protocol ipv6 prio <xx> u32 match ip6 dst <addr>/128`, at the
+  same prio and pointing at the same HTB class as the IPv4 filter. IPv4
+  and IPv6 download therefore share one cap: the two protocols together
+  cannot exceed the device rate. The global download limit needs no extra
+  work — the HTB default class already caps IPv6 download in aggregate.
+- **Upload:** one police node per protocol at the same prio (10–99), each
+  at the policy rate, plus a second catch-all police filter
+  `protocol ipv6 prio 999 u32 match u32 0 0` at the global rate. Upload is
+  therefore capped **per protocol**: a device using both protocols can
+  upload up to twice the rate in total. This is inherent to police nodes
+  (there is no shared queue to police against) and is reported honestly,
+  not split `R/2` per protocol.
 
-- `hotspot.sh` already records IPv6 neighbours in `clients.snapshot` with
-  a family marker; `scgkeg_ipv6_unshaped()` (common.sh) lists the global
-  ones — link-local `fe80::/10` and `::1` are excluded, they cannot carry
-  internet traffic.
-- `doctor.sh` warns `ipv6-unshaped` when such a client is connected, and
-  `qos_engine.sh status` prints the same warning with the addresses.
-- The WebUI devices hint says IPv6 traffic is not shaped.
+Discovery follows the address **set** per MAC, not one address: the
+neighbour snapshot (`clients.snapshot`, family marker) is the source of
+truth, `device_manager.sh refresh` records the current set in
+`data/devices.v6` (`mac|addr|last_seen`), and `reconcile()` follows it
+like IPv4 MAC→IP rebinding — a rotated privacy address gets a filter,
+a rotated-away one loses it, and the IPv4 filter is never touched by a
+v6 change. Device identity stays the MAC; IPv4 remains the primary key
+for timers and `devices.conf`. A privacy-address rotation leaves up to
+one supervisor tick plus neighbour-table detection lag of unshaped IPv6;
+the tick is not shortened for this.
 
-What it does not do, deliberately: install an opt-in IPv6 filter. The `tc`
-test double prints every filter as `protocol ip` and cannot distinguish an
-`ip6` match, so a `protocol ipv6` filter would ship with no mock coverage
-and could break the IPv4 path it shares. Full IPv6 shaping needs a mock
-that models `ip6` filters (and a real-device check that the phone's `tc`
-accepts `match ip6 dst`), and stays open.
+Only global unicast addresses count (`2000::/3`). Link-local `fe80::/10`,
+`::1`, ULA `fc00::/7` and multicast `ff00::/8` are excluded by one
+predicate (`scgkeg_ipv6_global()`), used by detection, shaping and the
+doctor alike. All addresses are stored and compared in fully expanded
+lowercase form, so one address written two ways is never two addresses.
+
+**Capability gate.** Whether `tc` ss171113 / kernel 4.14.357 accepts
+`match ip6 dst/src` at all is unestablished on the reference device, so
+every IPv6 install is gated by a live probe (`scgkeg_tc_ipv6()`):
+it installs a throwaway `protocol ipv6` filter matching only the
+documentation address `2001:db8::1` (RFC 3849, never real traffic),
+verifies it, and deletes it, recording the exact `tc` stderr on failure.
+On probe failure IPv4 proceeds untouched, IPv6 filters are never
+attempted, and the state is reported as `ipv6-unsupported` — distinct
+from `ipv6-unshaped` (an address exists with no filter). The probe runs
+only when a device actually has a global IPv6 address, so IPv4-only
+applies make no extra `tc` calls.
+
+**Coverage is computed live**, from the snapshot plus a kernel read-back,
+never from a stored claim. `status()` prints a per-device coverage line
+(`full` / `PARTIAL` / `unsupported` / `unknown`); the doctor reports
+`ipv6-shaped`, `ipv6-unshaped` or `ipv6-unsupported` as three distinct
+states; `proof.sh` names an uncovered address as an IPv6 bypass the
+class counters cannot see (download class counters aggregate both
+protocols, so a "holding" download verdict says nothing about an
+uncovered address).
+
+**Strict Dual-Stack Enforcement** (`strict_dual_stack=1` in
+`settings.conf`, default off) is reporting and admission, not a
+fail-closed apply: a device is reported fully limited only when every
+protocol it uses is shaped, the doctor promotes `ipv6-unshaped` to a
+failure, and a partial apply never prints a bare "Applied" success.
+A failed IPv6 address leaves its verified siblings installed and
+recorded; only the failed address is uncovered and retried by reconcile,
+and the IPv4 limit is never touched by an IPv6 failure.
+
+**Open, still unverified on device** (device testing is paused): whether
+the hotspot assigns global IPv6 at all; the exact `tc filter show`
+rendering of an `ip6` match; whether a pref-scoped `filter del` without
+a protocol removes one protocol or both (the engine always deletes with
+protocol + match, so it does not depend on the answer); whether the
+kernel actually matches `ip6` (install success is not proof); and IPv6
+upload enforcement, which waits for the IPA-offload verdict — the same
+bypass that defeats IPv4 upload policing would defeat IPv6 upload
+policing.
