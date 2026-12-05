@@ -54,7 +54,7 @@ assert_contains "$line" "police saw 90% of the upload" "enforced: fraction shown
 assert_contains "$line" "pref 999" "enforced: pref shown"
 
 # --- bypassed --------------------------------------------------------------
-write_probe bypassed 10 100000 1000000 "wlan1|999|256|0" ""
+write_probe bypassed 10 100000 1000000 "wlan1|999|256|0" ""; cat "$D/offload.probe"; sh -c '. "$PROJECT_ROOT/scripts/common.sh" >/dev/null; scgkeg_upload_limit_line wlan1'
 line=$(up_line)
 assert_contains "$line" "256 kbit/s — NOT enforced (bypassed)" "bypassed: limit shown as NOT enforced"
 assert_contains "$line" "police saw 10% of the upload" "bypassed: fraction shown"
