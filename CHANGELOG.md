@@ -199,7 +199,6 @@
 
 ### Changed
 
-
 - *All timestamps are UTC; all day boundaries are UTC (C-C12).** Log lines
     (`scgkeg_log`, the lifecycle scripts' `log()`, the timer expiry log) now
     use `date -u` instead of local time, and `analytics.sh today()` now
