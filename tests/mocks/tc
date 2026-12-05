@@ -79,6 +79,9 @@ case "$obj:$action" in
         # Some iproute2 builds print these between records on a 4.14 kernel.
         [ -f "$state/noise" ] && printf '!!!Deficit -4, rta_len=48\n'
         [ -f "$state/ingress.$dev" ] && cat "$state/ingress.$dev"
+        # Leaf qdiscs hang off classes; the root line above stays first, so
+        # the root-kind parse (first line) never sees a leaf.
+        [ -f "$state/leaves.$dev" ] && cat "$state/leaves.$dev"
         exit 0
         ;;
     qdisc:replace|qdisc:add)
@@ -87,6 +90,26 @@ case "$obj:$action" in
                 *clsact*) printf 'qdisc clsact ffff: parent ffff:fff1\n' > "$state/ingress.$dev" ;;
                 *) printf 'qdisc ingress ffff: parent ffff:fff1\n' > "$state/ingress.$dev" ;;
             esac
+            exit 0
+        fi
+        # A leaf qdisc hangs off a class, not off the root: it lives in its
+        # own store and never replaces the root qdisc. `replace` with an
+        # explicit handle installs or replaces in place, so a repeated
+        # apply leaves exactly one leaf per class (unlike a u32 `filter
+        # replace` without a handle, which stacks nodes).
+        if [ "$kind" = "fq_codel" ] && [ -n "$parent" ]; then
+            if [ -f "$state/no-fq-codel" ]; then
+                printf 'RTNETLINK answers: No such file or directory\n' >&2
+                exit 2
+            fi
+            tmp="$state/leaves.$dev.new"
+            if [ -f "$state/leaves.$dev" ]; then
+                grep -Fv "qdisc fq_codel $handle parent $parent" "$state/leaves.$dev" > "$tmp" 2>/dev/null || : > "$tmp"
+            else
+                : > "$tmp"
+            fi
+            printf 'qdisc fq_codel %s parent %s limit 10240p flows 1024 quantum 1514 target 5ms interval 100ms\n' "$handle" "$parent" >> "$tmp"
+            mv "$tmp" "$state/leaves.$dev"
             exit 0
         fi
         # A multiqueue root is exclusive: the kernel refuses to modify it in
@@ -111,7 +134,16 @@ case "$obj:$action" in
             rm -f "$state/ingress.$dev" "$state/ingressfilters.$dev"
             exit 0
         fi
-        rm -f "$state/qdisc.$dev" "$state/classes.$dev" "$state/filters.$dev"
+        # Deleting the qdisc under one class removes that class's leaf.
+        # The trailing space keeps parent 1:10 from matching 1:100.
+        if [ -n "$parent" ]; then
+            if [ -f "$state/leaves.$dev" ]; then
+                grep -Fv "parent $parent " "$state/leaves.$dev" > "$state/l.new" 2>/dev/null || : > "$state/l.new"
+                mv "$state/l.new" "$state/leaves.$dev"
+            fi
+            exit 0
+        fi
+        rm -f "$state/qdisc.$dev" "$state/classes.$dev" "$state/filters.$dev" "$state/leaves.$dev"
         exit 0
         ;;
     class:replace|class:add)
@@ -151,6 +183,11 @@ case "$obj:$action" in
         if [ -f "$state/classes.$dev" ]; then
             grep -v "class htb $classid " "$state/classes.$dev" > "$state/c.new" 2>/dev/null || : > "$state/c.new"
             mv "$state/c.new" "$state/classes.$dev"
+        fi
+        # Deleting a class deletes its leaf qdisc in the kernel.
+        if [ -f "$state/leaves.$dev" ]; then
+            grep -Fv "parent $classid " "$state/leaves.$dev" > "$state/l.new" 2>/dev/null || : > "$state/l.new"
+            mv "$state/l.new" "$state/leaves.$dev"
         fi
         exit 0
         ;;
@@ -224,6 +261,33 @@ case "$obj:$action" in
         ;;
     filter:show)
         if ingress_parent "$parent" || [ "$ingress" = "1" ]; then
+            if [ "$stats" = "1" ] && [ -f "$state/ingressfilters.$dev" ]; then
+                # -s prints one multi-line block per filter, like real tc:
+                # the match as hex (no -p) and a Sent line from
+                # ingressstats.$dev ("prio bytes drops"). A filter with no
+                # stats entry prints no Sent line, so it yields no counter.
+                while IFS= read -r line; do
+                    pref=$(printf '%s' "$line" | awk '{ for (i=1;i<=NF;i++) if ($i=="pref") print $(i+1) }')
+                    src=$(printf '%s' "$line" | awk '{ for (i=1;i<=NF;i++) if ($i=="src") print $(i+1) }')
+                    rate=$(printf '%s' "$line" | awk '{ for (i=1;i<=NF;i++) if ($i=="rate") print $(i+1) }')
+                    burst=$(printf '%s' "$line" | awk '{ for (i=1;i<=NF;i++) if ($i=="burst") print $(i+1) }')
+                      bytes=$(awk -v p="$pref" '{ gsub("[|]", " "); if ($1 == p) print $2 }' "$state/ingressstats.$dev" 2>/dev/null)
+                      pkts=$(awk -v p="$pref" '{ gsub("[|]", " "); if ($1 == p) print (NF >= 4 ? $3 : 10) }' "$state/ingressstats.$dev" 2>/dev/null)
+                    drops=$(awk -v p="$pref" '{ gsub("[|]", " "); if ($1 == p) print (NF >= 4 ? $4 : $3) }' "$state/ingressstats.$dev" 2>/dev/null)
+                    printf 'filter protocol ip pref %s u32 chain 0\n' "$pref"
+                    printf 'filter protocol ip pref %s u32 chain 0 fh 800::800 order 2048 key ht 800 bkt 0 terminal flowid ??? not_in_hw\n' "$pref"
+                    if [ -n "$src" ]; then
+                        addr=${src%%/*}
+                        printf '  match %s/ffffffff at 0\n' "$(printf '%02x%02x%02x%02x' $(printf '%s' "$addr" | tr '.' ' '))"
+                    else
+                        printf '  match 00000000/00000000 at 0\n'
+                    fi
+                    printf ' police 0x1 rate %s burst %s mtu 2Kb action drop overhead 0b\n' "$rate" "$burst"
+                    printf '\tref 1 bind 1\n'
+                    [ -n "$bytes" ] && printf ' Sent %s bytes %s pkt (dropped %s, overlimits 0 requeues 0)\n' "$bytes" "${pkts:-10}" "${drops:-0}"
+                done < "$state/ingressfilters.$dev"
+                exit 0
+            fi
             [ -f "$state/ingressfilters.$dev" ] && cat "$state/ingressfilters.$dev"
             exit 0
         fi

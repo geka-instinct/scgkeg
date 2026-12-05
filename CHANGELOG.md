@@ -44,6 +44,233 @@
   defeat IPv6 upload policing. Upload-counter summation per MAC
   (IPv4+IPv6 counters into one device row) is a V2-A-contract item to be
   completed when V2-F meets the unmerged per-device accounting work.
+- **Bundled `tc` slot with checksum harness and doctor reporting (V2-J).**
+  The module can now fall back to a bundled iproute2 `tc` in `bin/tc` on
+  phones whose ROM ships no usable one, and the whole slot is wired even
+  though no binary ships yet (see below). `scgkeg_tc_resolve()` now
+  prefers `/system/bin/tc` when present — a system binary kept current by
+  the ROM must win over a bundled copy that can go stale — with the
+  bundled binary as the fallback, then KernelSU BusyBox `tc`, then `PATH
+  tc` (previously the bundled binary was tried before the system one).
+  The resolved source is recorded as `SCGKEG_TC_SOURCE` (`env | system |
+  bundled | busybox | path`), printed by `qos_engine.sh capabilities`
+  as `tc_source=` alongside the new `tc_bundled=` line, and printed by
+  the doctor in the `tc` line. A bundled binary is only trusted with a
+  checksum record: `scgkeg_bundled_tc_status()` reports `verified` /
+  `mismatch` / `unverified` / `unchecked` / `absent` against
+  `bin/tc.sha256`, the doctor reports it as `bundled-tc`, and `build.sh`
+  refuses to package a `bin/tc` whose checksum record is missing or does
+  not match (and makes a packaged `bin/tc` executable — the generic
+  packaging rule leaves non-`.sh` files at 0644). When the bundled
+  binary runs, the engine sets `TC_LIB_DIR` to the module's `bin/` so
+  the binary finds its qdisc/filter plugin `.so` files.
+- **No verified bundled binary ships yet — the binary is deferred.**
+  A fully static `tc` cannot work: `tc` loads its qdiscs as plugins
+  (`q_htb.so`, `f_u32.so`, …) with `dlopen`, so a static binary starts
+  but cannot display or change any qdisc (verified against the iproute2
+  6.9.0 source: `get_tc_lib()` honours `TC_LIB_DIR`, `tc/tc_util.c`).
+  The build environment was assessed on 2026-12-04: iproute2 6.9.0
+  source is fetchable (tarball SHA-256 recorded in `bin/README.md`), a
+  musl cross toolchain is reachable, but there is no Android NDK, no
+  aarch64 cross compiler and no `qemu-aarch64` here (no apt candidate),
+  so a built binary could not be smoke-tested — and the snapshot-push
+  transport used to publish branches rejects binary contents, so a
+  binary could not be pushed through this channel at all. Shipping one
+  needs a cross toolchain (NDK or musl), a qemu smoke test, and a
+  binary-capable push. `bin/README.md` records the full assessment, the
+  slot contract and the manual-install path. On-device verification is
+  pending (device testing is paused).
+- **fq_codel leaf qdiscs under every HTB class (V2-D).** The module shaped
+  with HTB but attached no AQM leaf, so queues could grow unbounded under
+  load (the v1.3.3-mv1 diagnostic showed ~182 KB HTB backlog / ~1.6 s
+  queueing at 880 kbit/s). The default class (`1:10`) and every per-device
+  class (`1:1xx`) now get a `fq_codel` leaf (`tc qdisc replace dev <if>
+  parent 1:<minor> handle <minor>: fq_codel`), verified by read-back from
+  `tc qdisc show`. The old module attached fq_codel only to the default
+  class, so only unmatched traffic benefited. Installation is
+  capability-gated: on a kernel without fq_codel the class still works
+  without a leaf, the apply never fails, and the outcome is recorded in
+  `data/qos.fq_codel` (a negative is re-probed after a day) and reported
+  by `doctor.sh` (`fq-codel`), `qos_engine.sh status` (leaf count) and
+  `capabilities` (`tc_fq_codel=1|0|unknown`). Reconcile restores a missing
+  leaf without rebuilding the tree, and a repeated apply leaves exactly
+  one leaf per class (`qdisc replace` with an explicit handle replaces in
+  place). Leaf parameters are the kernel defaults (target 5 ms, interval
+  100 ms). On-device verification is pending (device testing is paused).
+## v1.4.0
+
+### Added
+
+- **"Limit lost" events (V2-K).** When the supervisor's reconcile finds a
+  saved limit missing from the kernel — a root qdisc gone or replaced, a
+  device class/filter dropped, an upload police filter gone — and repairs
+  it (or tries and fails), the loss is now recorded as a structured event
+  in `data/qos.events` (`timestamp|scope|reason|detail|state`, last 20
+  events) instead of living only in `service.log`. Reasons are
+  `root-missing`, `root-changed`, `rate-mismatch`, `device-policy-lost`,
+  `upload-policy-lost` and `repair-failed`. An open loss is recorded once,
+  not once per tick; the event is marked `restored` when reconcile verifies
+  the limit back in place, and clearing a limit deliberately clears its
+  open events. `qos_engine.sh status` shows the recorded/unresolved counts
+  and the latest event (the WebUI dashboard displays that status output, so
+  the event is visible there with no WebUI change), and the diagnostic
+  bundle includes the events file as its own section. A dismiss action in
+  the WebUI is a follow-up for after the WebUI responsiveness work (PR #4)
+  merges. On-device verification is pending (device testing is paused).
+### Fixed
+
+- **The diagnostic bundle now includes the supervisor log (`log/service.log`).**
+  The bundle's "service log" section actually dumped the module log
+  (`log/scgkeg.log`): `diag_export.sh` runs standalone, so `common.sh`
+  defaulted `SCGKEG_LOG_FILE` to `scgkeg.log`, while the supervisor writes
+  its tick, reconcile and timer-restore events to `service.log` — a real
+  124 KiB supervisor log was missing from a 2026-12-04 bundle, so
+  supervisor timing could not be proven from a diag. The bundle now
+  includes `service.log` as its own "supervisor log" section, capped the
+  same way as every other log (last 400 lines, `SCGKEG_DIAG_LINES`), and
+  the header says so. The old section is relabelled "module log" (it was
+  never the service log). When the export runs under the supervisor,
+  where `SCGKEG_LOG_FILE` already is `service.log`, it is included once
+  instead of twice. A missing `service.log` is reported as `(missing)`,
+  like any other absent log.
+### Added
+
+- **Doctor checks file modes, and boot repairs them (V2-I).** The connector
+  stripped the exec bit from `diag_export.sh` (found at 644 on device
+  2026-12-04) and nothing caught it, because `doctor.sh check_files` only
+  tested presence. The doctor now has two mode checks: `file-modes` expects
+  0755 for every file the module must execute (module-root scripts,
+  `scripts/*.sh`, `bin/tc` when present, and `build.sh` / `tests/mocks/*`
+  when present — the last two are not shipped in the zip, so an installed
+  module never fails on them), and `state-modes` expects 0700 for the state
+  directories and 0600 for the state files the module itself guarantees. A
+  wrong mode is a failure naming the file and the expected/actual mode; a
+  mode that cannot be read at all (no usable `stat` or `ls`) is a warning.
+  Modes are read by the new `scgkeg_file_mode` helper in `common.sh`
+  (`stat -c %a`, with `ls -ld` parsing as the fallback).
+- **Boot permission repair.** `post-fs-data.sh` now ensures the module's
+  modes once per boot: 0755 on its executables, 0600 on the known state
+  files, 0700 on the state directories, and logs the result to `boot.log`.
+  This is a bounded boot action, not a background permission service:
+  nothing re-runs, nothing outside the module dir and the state dir is
+  touched, and `chmod` is idempotent, so a second run changes nothing.
+  `database.sh` now also chmods 0600 on the write paths that did not
+  (`delete`, `repair`, the schema rewrite in `migrate`), so the 0600 the
+  doctor enforces holds on every write, not just on `set`.
+### Fixed
+
+- **The offload guard now says why it failed.** Diagnostic `scgkeg-diag-20261204-114309` showed one bare warning — "could not disable tethering hardware offload" — with no way to tell whether the `settings` read, the write or the read-back had failed: both commands discarded their output. `offload.sh ensure` now captures the `settings get`/`put` exit status and output, and the warning carries the observed value, the put result and the read-back result; the success line records the observed value too, and `data/offload.changed` records the value that was set (the diag had no change record at all).
+- **The guard is re-asserted on every supervisor cycle.** The IPA offload path switches on when the hotspot starts, before any limit is applied — so a restart could leave the setting lost while limits still exist, and the guard only ran after an apply/remove. `qos_engine.sh reconcile` now re-asserts the guard; `ensure` is silent while the setting is already 1, so this adds no log lines to a healthy cycle.
+- **The diagnostic bundle now carries the police counters.** The ingress section only read `tc filter show dev IF ingress` (no `-s`), so the police node's packet/byte/drop counters were invisible and a diag could not tell a bypassed filter from a broken rate — exactly the question the 2026-12-04 upload test left open (256 kbit/s installed, fast.com read 5.8 Mbps). The bundle now also dumps `tc -s filter show dev IF ingress` for every interface.
+- **A timed limit now restores within ~1-2 s of expiry instead of up to
+  ~30 s late.** Diagnostic `scgkeg-diag-20261204-094003` showed a global
+  timer (512 kbit/s for 60 s, previous 256) that expired 09:36:41 while the
+  limit was still 512 at 09:37:06: the supervisor only runs `timers.sh
+  tick` once per cycle (default INTERVAL 30 s), so the restore could only
+  fire at the next tick, racing the user's manual intervention at 09:37:13.
+  Shortening the tick cadence was rejected (battery/CPU on a phone), so
+  `store()` now arms a detached one-shot waker per timed set: it sleeps
+  until the timer's expiry and then runs `timers.sh _wake`, which ticks
+  once. The supervisor tick stays the authority and the backstop — timer
+  records are absolute epochs, so if the waker dies (reboot, kill) or the
+  state lock is busy when it wakes, the tick still expires the timer on
+  its next cycle, exactly as before. The waker takes the lock only after
+  its sleep (never across it, so it cannot block other operations), is
+  spawned with the inherited `SCGKEG_LOCK_HELD` flag cleared so its tick
+  runs under a lock it took itself, exits after one tick, and is a no-op
+  when the timer was removed early or re-timed to a later expiry. Restore
+  semantics are unchanged (PR #3's previous-inheritance fix stands).
+- **The WebUI no longer freezes on every button.** A limit apply used to
+  block the page for 10–15 s: the bridge call waited for the whole shell
+  command (state lock, tc calls, then a dashboard refresh that re-ran a
+  full hotspot detect and a device-list refresh), and a device-tab Apply
+  paid for three hotspot reconciles (apply, refresh, list). Long actions
+  now run as background jobs (`scripts/webui_job.sh start`, polled with
+  `status` — one `cat` of a small file): the start call returns in
+  milliseconds, the button shows the elapsed time while the job runs, and
+  the page — including the countdown below — stays responsive. The
+  dashboard also reads the cached interface (`hotspot.sh active`, one
+  `cat`) instead of re-running detect on every refresh, and
+  `device_manager.sh list` is a pure read now (the supervisor refreshes
+  every cycle; the Refresh button refreshes explicitly). No engine
+  behaviour changed: rates, filters and timers are applied exactly as
+  before, only the path that runs them.
+- **Timer countdowns tick live.** The dashboard and the device rows showed
+  a static "ends in Ns" that only moved after a manual Refresh. The page
+  now re-renders the remaining time from the timer's expiry epoch once a
+  second; when a countdown reaches zero it re-fetches the state (the
+  limit may have changed) and re-fetches once more after 15 s, covering
+  the supervisor tick that restores the previous limit up to a cycle
+  later. The Refresh button still works as before.
+- **The device list stops double-counting.** The dashboard counted every
+  record, including offline ones from a previous subnet, as "connected",
+  and `hotspot.sh status` counted the IPv6 link-local row of a phone as a
+  second client. The dashboard now counts live devices only (offline
+  records are shown as "+N offline"), offline rows are dimmed and show
+  when they were last seen, and the status count is one row per MAC (the
+  IPv4 row wins; a global IPv6 row is kept only when the MAC has no IPv4
+  row). The snapshot file itself is unchanged.
+
+### Added
+
+- **Per-device manufacturer and model line.** Each device row now shows
+  the vendor from the MAC OUI (`scripts/oui.txt`, 974 prefixes from the
+  IEEE registry, filtered to handset/mobile vendors), the DHCP hostname
+  the client sent (dnsmasq leases), and a confidence badge: confirmed
+  (real MAC, OUI hit), likely (a DHCP name, but no certain vendor),
+  unknown (neither). A locally-administered (randomized) MAC is shown as
+  "Random MAC" and never guessed — on a network where every client
+  randomizes, the line comes from the DHCP names alone. The model is only
+  ever a guess from that name (e.g. Redmi-Note-12); the codename is not
+  promised.
+
+- **Per-device byte accounting (V2-A, first v2.0.0 chunk).** The supervisor
+  sample now also reads the kernel counters the module owns and folds them
+  into `data/analytics.devices` (`day|mac|down_bytes|up_bytes|up_drops`,
+  30-day retention, same atomic-write + backup discipline as the other
+  state files):
+  - `qos_engine.sh device-counters [IFACE]` — one `tc -s class show` for
+    download (HTB class Sent bytes, device minors 100-999) and one
+    `tc -s filter show … ingress` for upload (police Sent bytes, slots
+    10-99), resolved to MACs: class → IP via `qos.devices`, prio → IP via
+    `qos.devices.up` (the filter's own `match ip src` is authoritative
+    when the record disagrees), then IP → MAC via `device.bind` with
+    `clients.snapshot` as fallback. Rows that cannot be resolved to a MAC
+    are skipped and counted on stderr, never attributed to anyone.
+    Read-only, no state lock. With only BusyBox `tc` there are no class
+    counters, so it prints a warning and no rows instead of pretending.
+  - `analytics.sh` folds deltas against `run/analytics.devices.last`
+    (`mac|dl_class|dl_bytes|up_prio|up_bytes|up_drops`). Counters are keyed
+    by MAC, not IP, so a device that moves to a new address (hotspot
+    subnet change) keeps its history. A counter that went backwards — a
+    qdisc rebuild zeroes the counters — or a class/prio that changed
+    re-baselines that direction instead of counting as negative usage or a
+    huge jump. `up_drops` is the packet count the police dropped, reported
+    separately and never added to usage. The catch-all upload slot
+    (pref 999) and netd's BPF slots (pref 2/3) never produce a row.
+  - Engine-side data surface for the future WebUI: `analytics.sh devices`
+    (today's rows), `analytics.sh history devices` (all retained rows),
+    and a separate "Per-device today" section in `status`. Interface
+    totals are still shown separately and never presented as per-device
+    usage.
+  - `analytics.devices` is a registered database file: `database.sh list`
+    reads it, `backup` includes it, `repair` restores it.
+  - Tests: new `tests/test_counters.sh` (6 assertions: both `tc -s`
+    parsers against real-shaped listings, hex and dotted matches, BPF and
+    catch-all exclusion, missing Sent lines) and a per-device section in
+    `tests/test_analytics.sh` (28 assertions: baseline, delta folding,
+    counter reset, address change, class-id reuse, unresolvable class,
+    pruning, `devices`/`history devices`/`status`, interface row
+    unaffected) plus backup/repair coverage in `tests/test_database.sh`
+    (4 assertions). Full suite 520 passed / 0 failed. The mock `tc` now
+    models `-s` ingress filter output (multi-line blocks with hex matches
+    and Sent lines from `ingressstats.$dev`).
+  - Not yet verified on-device: per-device `match ip src /32` upload
+    matching, rate enforcement under real upload load, the police Sent
+    reading (compare a per-device upload delta against a known upload
+    size), timer restore for upload, and a day of sampling (daily row
+    survives). No WebUI change in this chunk; the WebUI reads the new
+    commands later.
 
 ## v1.3.5 — duplicate u32 nodes, timer previous, update.json automation
 

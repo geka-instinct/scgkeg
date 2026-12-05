@@ -466,6 +466,18 @@ reconcile() {
     return 0
 }
 
+# The interface the supervisor last reconciled, from its cache file. One
+# `cat`, no detection: the WebUI reads this on every refresh instead of
+# re-running the full evidence scan (several `iw` and `ip route table all`
+# calls) for an answer that changes only when the hotspot restarts.
+active_iface() {
+    [ -f "$ACTIVE_IFACE_FILE" ] || return 1
+    iface=$(scgkeg_trim "$("$SCGKEG_CAT" "$ACTIVE_IFACE_FILE" 2>/dev/null || true)")
+    scgkeg_valid_iface "$iface" || return 1
+    printf '%s\n' "$iface"
+    return 0
+}
+
 show_status() {
     iface=$(select_iface 2>/dev/null || true)
     printf 'Interface: %s\n' "${iface:-<none>}"
@@ -480,9 +492,29 @@ show_status() {
     if [ -n "$iface" ]; then
         printf 'Link: %s\n' "$("$SCGKEG_IP" -o link show dev "$iface" 2>/dev/null | "$SCGKEG_SED" -n '1p')"
         collect_clients "$iface" "$DISCOVERY_TMP" 2>/dev/null || true
-        printf 'Clients: %s\n' "$("$SCGKEG_WC" -l < "$DISCOVERY_TMP" 2>/dev/null | tr -d ' ')"
-        "$SCGKEG_CAT" "$DISCOVERY_TMP" 2>/dev/null || true
-        rm -f "$DISCOVERY_TMP" 2>/dev/null || true
+        # One row per MAC: a phone with both an IPv4 and an IPv6 link-local
+        # neighbour entry is one client, not two — the snapshot keeps both
+        # rows (the global-IPv6 row is what the unshaped-IPv6 check reads),
+        # but the count and the listing here show the device once. The IPv4
+        # row wins; a global IPv6 row is kept only when the MAC has no IPv4
+        # row, so an IPv6-only client still shows up.
+        deduped="${DISCOVERY_TMP}.dedup"
+        if "$SCGKEG_AWK" -F'|' '
+            { mac = tolower($2); fam = $5
+              if (!(mac in seen)) { order[++n] = mac; seen[mac] = 1 }
+              if (fam == "ipv4") { row[mac] = $0; has4[mac] = 1 }
+              else if (!has4[mac] && row[mac] == "") { row[mac] = $0 }
+            }
+            END { for (i = 1; i <= n; i++) print row[order[i]] }' \
+            "$DISCOVERY_TMP" > "$deduped" 2>/dev/null; then
+            printf 'Clients: %s\n' "$("$SCGKEG_WC" -l < "$deduped" 2>/dev/null | tr -d ' ')"
+            "$SCGKEG_CAT" "$deduped" 2>/dev/null || true
+            rm -f "$deduped" "$DISCOVERY_TMP" 2>/dev/null || true
+        else
+            printf 'Clients: %s\n' "$("$SCGKEG_WC" -l < "$DISCOVERY_TMP" 2>/dev/null | tr -d ' ')"
+            "$SCGKEG_CAT" "$DISCOVERY_TMP" 2>/dev/null || true
+            rm -f "$DISCOVERY_TMP" 2>/dev/null || true
+        fi
     fi
 }
 
@@ -496,6 +528,9 @@ case "${1:-reconcile}" in
         ;;
     detect)
         select_iface || exit 1
+        ;;
+    active)
+        active_iface || exit 1
         ;;
     list)
         iface=$(select_iface) || exit 1

@@ -41,6 +41,10 @@ SCGKEG_LOG_KEEP_LINES="${SCGKEG_LOG_KEEP_LINES:-400}"
 
 KSU_BUSYBOX="${KSU_BUSYBOX:-/data/adb/ksu/bin/busybox}"
 
+# The ROM's tc. Overridable for tests; on the reference device this is
+# iproute2-ss171113. See scgkeg_tc_resolve() for the selection order.
+SCGKEG_SYSTEM_TC="${SCGKEG_SYSTEM_TC:-/system/bin/tc}"
+
 # Root handle used by SCGKEG on the hotspot interface. Everything this module
 # installs lives under this handle, which is what makes ownership verifiable.
 SCGKEG_ROOT_HANDLE="${SCGKEG_ROOT_HANDLE:-1:}"
@@ -64,6 +68,10 @@ SCGKEG_UNLIMITED_KBPS="${SCGKEG_UNLIMITED_KBPS:-100000}"
 # quantum is supplied the kernel uses it verbatim and skips that warning
 # check, so leaf classes stay quiet at any rate.
 SCGKEG_HTB_QUANTUM_BYTES="${SCGKEG_HTB_QUANTUM_BYTES:-1500}"
+# How long a recorded "fq_codel is not supported" stays trusted before the
+# engine probes again (a kernel module loaded later, or a new boot, can
+# gain fq_codel support). A positive record never ages out.
+SCGKEG_FQ_CODEL_REPROBE_SECONDS="${SCGKEG_FQ_CODEL_REPROBE_SECONDS:-86400}"
 SCGKEG_DEVICE_MINOR_BASE="${SCGKEG_DEVICE_MINOR_BASE:-100}"
 SCGKEG_DEVICE_MINOR_MAX="${SCGKEG_DEVICE_MINOR_MAX:-999}"
 
@@ -168,6 +176,59 @@ SCGKEG_KILL="${SCGKEG_KILL:-$(find_cmd kill /system/bin/kill)}"
 # shellcheck disable=SC2209 # kill is the fallback command name
 scgkeg_cmd_usable "$SCGKEG_KILL" || SCGKEG_KILL=kill
 SCGKEG_IW="${SCGKEG_IW:-$(find_cmd iw /system/bin/iw)}"
+# Used only to verify the bundled tc against bin/tc.sha256; a missing tool
+# means the checksum cannot be checked here, never a silent pass.
+SCGKEG_SHA256SUM="${SCGKEG_SHA256SUM:-$(find_cmd sha256sum /system/bin/sha256sum)}"
+SCGKEG_STAT="${SCGKEG_STAT:-$(find_cmd stat /system/bin/stat)}"
+SCGKEG_LS="${SCGKEG_LS:-$(find_cmd ls /system/bin/ls)}"
+
+# scgkeg_file_mode FILE — print the octal mode of FILE (e.g. 755), or print
+# nothing and return 1 when the mode cannot be read. stat -c %a first (GNU
+# and BusyBox both support it); `ls -ld` permission-string parsing as the
+# fallback for a system without stat. Used by the doctor file-mode checks
+# (V2-I); the boot repair in post-fs-data.sh chmods unconditionally instead,
+# so it does not need this helper.
+scgkeg_file_mode() {
+    mode_file=${1:-}
+    [ -n "$mode_file" ] && [ -e "$mode_file" ] || return 1
+    if scgkeg_cmd_usable "$SCGKEG_STAT"; then
+        mode_out=$("$SCGKEG_STAT" -c %a "$mode_file" 2>/dev/null || true)
+        case "$mode_out" in
+            ''|*[!0-7]*) ;;
+            *) printf '%s\n' "$mode_out"; return 0 ;;
+        esac
+    fi
+    if scgkeg_cmd_usable "$SCGKEG_LS"; then
+        mode_perm=$("$SCGKEG_LS" -ld "$mode_file" 2>/dev/null | "$SCGKEG_AWK" '{ print $1 }' 2>/dev/null || true)
+        case "$mode_perm" in
+            ??????????)
+                # Drop the file-type character; fold setuid/setgid/sticky
+                # into the plain exec bit they stand for, then convert each
+                # rwx triplet to its octal digit.
+                mode_perm=$(printf '%s' "$mode_perm" | "$SCGKEG_SED" 's/s/x/g; s/S/-/g; s/t/x/g; s/T/-/g' 2>/dev/null || true)
+                mode_octal=$(printf '%s' "$mode_perm" | "$SCGKEG_AWK" '{
+                    s = substr($0, 2)
+                    out = ""
+                    for (g = 0; g < 3; g++) {
+                        v = 0
+                        if (substr(s, g*3+1, 1) == "r") v += 4
+                        if (substr(s, g*3+2, 1) == "w") v += 2
+                        if (substr(s, g*3+3, 1) == "x") v += 1
+                        out = out v
+                    }
+                    print out
+                }' 2>/dev/null || true)
+                case "$mode_octal" in
+                    ???) printf '%s\n' "$mode_octal"; return 0 ;;
+                esac
+                ;;
+        esac
+    fi
+    return 1
+}
+# Detacher for the timer waker (timers.sh): `nohup` if present, else the bare
+# name, in which case the spawn falls back to a plain background launch.
+SCGKEG_NOHUP="${SCGKEG_NOHUP:-$(find_cmd nohup nohup)}"
 
 scgkeg_init_state() {
     "$SCGKEG_MKDIR" -p "$SCGKEG_CONFIG_DIR" "$SCGKEG_DATA_DIR" \
@@ -323,30 +384,50 @@ scgkeg_iface_exists() {
 }
 
 # Resolve the traffic-control binary once per process.
-#   SCGKEG_TC_CMD  command string (may contain a space, e.g. busybox tc)
-#   SCGKEG_TC_KIND iproute2 | busybox
-#   SCGKEG_TC_HTB  1 when htb classes and u32 filters are supported
+#   SCGKEG_TC_CMD    command string (may contain a space, e.g. busybox tc)
+#   SCGKEG_TC_KIND   iproute2 | busybox
+#   SCGKEG_TC_HTB    1 when htb classes and u32 filters are supported
+#   SCGKEG_TC_SOURCE env | system | bundled | busybox | path
+#
+# Selection order: an explicit SCGKEG_TC override first (tests and manual
+# debugging), then the ROM's /system/bin/tc when it exists — on the reference
+# device that is iproute2, and a system binary that is kept current by the
+# ROM must win over a bundled copy that can go stale. The bundled
+# $SCGKEG_ROOT/bin/tc is a FALLBACK for phones whose ROM ships no usable
+# iproute2 tc, not a replacement for the system one. KernelSU BusyBox tc
+# and PATH tc follow, in that order.
 #
 # BusyBox's tc applet only implements a subset (pfifo/tbf/sfq and friends); it
 # has no htb class support and no u32 match, so per-device shaping requires a
 # real iproute2 tc. A static tc can be dropped into the module's bin/ folder.
+# See bin/README.md: no verified bundled binary ships yet, and a fully
+# static tc cannot load qdisc plugins at all — the bundled form is a dynamic
+# build with its q_*.so / f_*.so plugins next to it.
 scgkeg_tc_resolve() {
     [ -n "${SCGKEG_TC_RESOLVED:-}" ] && return 0
     SCGKEG_TC_RESOLVED=1
     SCGKEG_TC_CMD=""
     SCGKEG_TC_KIND=""
     SCGKEG_TC_HTB=0
+    # shellcheck disable=SC2034 # read by qos_engine.sh capabilities and doctor.sh
+    SCGKEG_TC_SOURCE=""
 
     if [ -n "${SCGKEG_TC:-}" ] && [ -x "${SCGKEG_TC}" ]; then
         SCGKEG_TC_CMD="$SCGKEG_TC"
+        SCGKEG_TC_SOURCE="env"
+    elif [ -x "$SCGKEG_SYSTEM_TC" ]; then
+        SCGKEG_TC_CMD="$SCGKEG_SYSTEM_TC"
+        SCGKEG_TC_SOURCE="system"
     elif [ -x "$SCGKEG_ROOT/bin/tc" ]; then
         SCGKEG_TC_CMD="$SCGKEG_ROOT/bin/tc"
-    elif [ -x /system/bin/tc ]; then
-        SCGKEG_TC_CMD=/system/bin/tc
+        SCGKEG_TC_SOURCE="bundled"
     elif [ -x "$KSU_BUSYBOX" ] && "$KSU_BUSYBOX" --list 2>/dev/null | "$SCGKEG_GREP" -qx tc; then
         SCGKEG_TC_CMD="$KSU_BUSYBOX tc"
+        SCGKEG_TC_SOURCE="busybox"
     elif command -v tc >/dev/null 2>&1; then
         SCGKEG_TC_CMD=$(command -v tc)
+        # shellcheck disable=SC2034 # read by qos_engine.sh capabilities and doctor.sh
+        SCGKEG_TC_SOURCE="path"
     fi
 
     [ -n "$SCGKEG_TC_CMD" ] || return 1
@@ -362,9 +443,67 @@ scgkeg_tc_resolve() {
     return 0
 }
 
+# Hex SHA-256 of a file, or failure when the file is missing, the tool is
+# unusable, or the output is not a 64-digit hex digest. Never prints a
+# partial or unvalidated value.
+scgkeg_sha256_file() {
+    [ -f "${1:-}" ] || return 1
+    scgkeg_cmd_usable "$SCGKEG_SHA256SUM" || return 1
+    sha_out=$("$SCGKEG_SHA256SUM" "$1" 2>/dev/null) || return 1
+    sha_hash=${sha_out%% *}
+    case "$sha_hash" in *[!0-9a-f]*) return 1 ;; esac
+    [ "${#sha_hash}" -eq 64 ] || return 1
+    printf '%s\n' "$sha_hash"
+}
+
+# The checksum a bundled tc must match, from bin/tc.sha256 (first field,
+# validated as 64 lowercase hex digits). Fails when the record is missing
+# or malformed: a missing or malformed record means "no usable record",
+# never "verified".
+scgkeg_bundled_tc_sha() {
+    bundled_record="$SCGKEG_ROOT/bin/tc.sha256"
+    [ -f "$bundled_record" ] || return 1
+    IFS=' ' read -r bundled_hash _bundled_rest < "$bundled_record" 2>/dev/null || true
+    case "$bundled_hash" in *[!0-9a-f]*) return 1 ;; esac
+    [ "${#bundled_hash}" -eq 64 ] || return 1
+    printf '%s\n' "$bundled_hash"
+}
+
+# Status of the bundled tc slot, as one word plus optional fields:
+#   absent                        no bin/tc
+#   verified <sha256>             bin/tc matches bin/tc.sha256
+#   mismatch <actual> <expected>  bin/tc does not match the record
+#   unverified                    bin/tc present, no usable checksum record
+#   unchecked                     bin/tc + record present, no sha256sum tool
+# The doctor and the test suite read this; the resolver does not consult
+# it, so a checksum failure is reported, not silently worked around.
+scgkeg_bundled_tc_status() {
+    bundled_bin="$SCGKEG_ROOT/bin/tc"
+    [ -x "$bundled_bin" ] || { printf 'absent\n'; return 0; }
+    bundled_expected=$(scgkeg_bundled_tc_sha) || { printf 'unverified\n'; return 0; }
+    bundled_actual=$(scgkeg_sha256_file "$bundled_bin") || { printf 'unchecked\n'; return 0; }
+    if [ "$bundled_actual" = "$bundled_expected" ]; then
+        printf 'verified %s\n' "$bundled_actual"
+    else
+        printf 'mismatch %s %s\n' "$bundled_actual" "$bundled_expected"
+    fi
+    return 0
+}
+
 # Intentionally unquoted: the command may be "busybox tc".
 scgkeg_tc() {
     scgkeg_tc_resolve || return 127
+    # The bundled tc is a dynamic build whose qdisc/filter plugins are
+    # .so files shipped next to it (bin/q_htb.so, bin/f_u32.so, ...).
+    # iproute2 looks for them in its compiled-in LIBDIR unless TC_LIB_DIR
+    # points elsewhere (tc/tc_util.c: get_tc_lib), and /usr/lib/tc does
+    # not exist on Android — without this the bundled tc starts but
+    # cannot display or change any qdisc. An explicitly set TC_LIB_DIR
+    # is respected: the caller may point the plugins elsewhere.
+    if [ "$SCGKEG_TC_CMD" = "$SCGKEG_ROOT/bin/tc" ] && [ -z "${TC_LIB_DIR:-}" ]; then
+        TC_LIB_DIR="$SCGKEG_ROOT/bin"
+        export TC_LIB_DIR
+    fi
     $SCGKEG_TC_CMD "$@"
 }
 
@@ -1244,6 +1383,124 @@ scgkeg_egress_duplicates() {
         printf '%s|%s|%s|%s|%s|%s\n' "$minor" "$count" "${dkbps:-}" "${dkbps:-}" "$dip" "$dclass"
     done < "$dup_file"
     return 0
+}
+
+# --- fq_codel leaf qdiscs ------------------------------------------------
+# Every HTB class this module installs (the default class 1:10 and each
+# per-device class 1:1xx) gets a fq_codel leaf qdisc, so the queue that
+# builds up under a limit is managed by an AQM instead of growing
+# unbounded (the v1.3.3-mv1 diagnostic showed ~182 KB HTB backlog /
+# ~1.6 s queueing at 880 kbit/s with no leaf). A leaf lives at parent
+# <classid> with handle <minor>:, e.g. class 1:10 carries
+# `qdisc fq_codel 10: parent 1:10`. The leaf is best-effort and
+# capability-gated: on a kernel without fq_codel the class still works
+# without one. SCGKEG_FQ_CODEL_OVERRIDE forces the capability (1 =
+# supported, 0 = unsupported) for tests; the engine records the probed
+# outcome in data/qos.fq_codel.
+
+# The handle a leaf qdisc takes under CLASSID ("1:10" -> "10:").
+scgkeg_leaf_handle_for() {
+    printf '%s:\n' "${1#*:}"
+}
+
+# True when `tc qdisc show` lists a fq_codel leaf under CLASSID on IFACE.
+# The root line of a default fq_codel qdisc has no parent field, so it
+# can never match here.
+scgkeg_leaf_fq_codel_ok() {
+    leaf_iface="${1:-}"
+    leaf_class="${2:-}"
+    scgkeg_valid_iface "$leaf_iface" || return 1
+    [ -n "$leaf_class" ] || return 1
+    scgkeg_tc qdisc show dev "$leaf_iface" 2>/dev/null | scgkeg_strip_noise | \
+        "$SCGKEG_AWK" -v id="$leaf_class" '
+            $1 == "qdisc" && $2 == "fq_codel" && $4 == "parent" && $5 == id { found = 1 }
+            END { exit !found }'
+}
+
+# Number of fq_codel leaves parented under an HTB class (1:*) on IFACE.
+scgkeg_fq_codel_leaf_count() {
+    count_iface="${1:-}"
+    scgkeg_valid_iface "$count_iface" || return 1
+    scgkeg_tc qdisc show dev "$count_iface" 2>/dev/null | scgkeg_strip_noise | \
+        "$SCGKEG_AWK" '
+            $1 == "qdisc" && $2 == "fq_codel" && $4 == "parent" && $5 ~ /^1:/ { n++ }
+            END { print n + 0 }'
+}
+# --- Per-device counter parsers (V2-A) -------------------------------------
+# The two helpers below read a `tc -s` listing on stdin and print one row per
+# kernel object the module owns. They are pure parsers: the caller runs tc
+# once per direction and resolves the rows to MACs. Both spellings of the
+# u32 match are understood: the dotted `match ip src 10.0.0.5/32` that
+# `tc -p` prints and the hex `match 0aee02d9/ffffffff` of the default
+# output. Interval expressions ({8}) are avoided: some old awks do not
+# support them.
+#
+# Parse `tc -s class show` and print one `classid|bytes` line per device
+# class (minor in SCGKEG_DEVICE_MINOR_BASE..MAX). The root and global
+# classes are ignored; a class with no Sent line produces no row.
+scgkeg_class_counters() {
+    "$SCGKEG_AWK" -v base="$SCGKEG_DEVICE_MINOR_BASE" \
+        -v max="$SCGKEG_DEVICE_MINOR_MAX" '
+        /^class htb 1:/ {
+            cur = ""
+            if ($3 ~ /^1:[0-9]+$/) {
+                split($3, a, ":")
+                if (a[2] + 0 >= base && a[2] + 0 <= max) cur = $3
+            }
+        }
+        /^ Sent [0-9]+ bytes/ && cur != "" {
+            print cur "|" $2
+            cur = ""
+        }'
+}
+
+# Parse `tc -s filter show dev IF ingress` and print one
+# `prio|src_ip|bytes|drops` line per per-device police slot (prio
+# SCGKEG_INGRESS_PRIO_MIN..MAX). Sent bytes are the bytes the police let
+# through; drops is the packet count the police dropped, reported
+# separately from usage. The catch-all slot (pref 999) and netd's BPF slots
+# (pref 2/3) are outside the range and never produce a row. A block with no
+# Sent line (no counters) produces no row.
+scgkeg_ingress_counters() {
+    "$SCGKEG_AWK" -v min="$SCGKEG_INGRESS_PRIO_MIN" \
+        -v max="$SCGKEG_INGRESS_PRIO_MAX" '
+        /^filter / {
+            pref = ""; src = ""
+            for (i = 1; i <= NF; i++) {
+                if ($i == "pref" || $i == "prio") pref = $(i + 1)
+            }
+        }
+        {
+            for (i = 1; i <= NF; i++) {
+                if ($i == "src" && $(i + 1) ~ /^[0-9][0-9.]*(\/[0-9]+)?$/) {
+                    src = $(i + 1)
+                    sub(/\/.*/, "", src)
+                } else if ($i == "match" && $(i + 1) ~ /^[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]\/ffffffff$/) {
+                    h = tolower($(i + 1))
+                    sub(/\/.*/, "", h)
+                    src = ""
+                    for (k = 1; k <= 7; k += 2) {
+                        pair = substr(h, k, 2)
+                        v = 0
+                        for (j = 1; j <= 2; j++) {
+                            c = substr(pair, j, 1)
+                            v = v * 16 + index("0123456789abcdef", c) - 1
+                        }
+                        src = src (src == "" ? "" : ".") v
+                    }
+                }
+            }
+        }
+        /^ Sent [0-9]+ bytes/ {
+            if (pref != "" && pref + 0 >= min && pref + 0 <= max && src != "" && src != "0.0.0.0") {
+                drops = 0
+                for (i = 1; i <= NF; i++) {
+                    if ($i == "(dropped" || $i == "dropped") drops = $(i + 1) + 0
+                }
+                print pref "|" src "|" $2 "|" drops
+            }
+            pref = ""; src = ""
+        }'
 }
 
 # --- Single-writer lock --------------------------------------------------

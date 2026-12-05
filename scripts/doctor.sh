@@ -47,7 +47,7 @@ check_root() {
 
 check_files() {
     missing=""
-    for script in common.sh hotspot.sh qos_engine.sh device_manager.sh timers.sh proof.sh offload.sh analytics.sh database.sh doctor.sh; do
+    for script in common.sh hotspot.sh qos_engine.sh device_manager.sh timers.sh proof.sh offload.sh analytics.sh database.sh doctor.sh webui_job.sh; do
         [ -f "$ROOTDIR/scripts/$script" ] || missing="$missing $script"
     done
     if [ -z "$missing" ]; then ok scripts "all worker scripts present in $ROOTDIR/scripts"; else bad scripts "missing:$missing"; fi
@@ -56,6 +56,82 @@ check_files() {
     else
         bad module.prop "module.prop not found in $ROOTDIR"
     fi
+}
+
+check_file_modes() {
+    # Modes are content, not presence: the connector stripped the exec bit
+    # from diag_export.sh (found at 644 on device 2026-12-04) and
+    # check_files still passed, because it only tests presence. A wrong
+    # mode is a failure naming the file and both modes; the boot repair in
+    # post-fs-data.sh is what puts it right again. Files that are not
+    # shipped in the module zip (build.sh, the test mocks) are checked only
+    # when present, so an installed module never fails on them.
+    [ "${SCGKEG_DOCTOR_CHECK_MODES:-1}" = "0" ] && return
+    mode_checked=0
+    mode_readable=0
+    mode_bad=0
+    for rel in post-fs-data.sh service.sh uninstall.sh action.sh build.sh \
+        bin/tc \
+        scripts/common.sh scripts/hotspot.sh scripts/qos_engine.sh \
+        scripts/device_manager.sh scripts/timers.sh scripts/proof.sh \
+        scripts/offload.sh scripts/analytics.sh scripts/database.sh \
+        scripts/doctor.sh scripts/diag_export.sh scripts/webui_job.sh \
+        tests/mocks/ip tests/mocks/tc tests/mocks/iw tests/mocks/id \
+        tests/mocks/getprop tests/mocks/uname tests/mocks/logcat \
+        tests/mocks/dmesg tests/mocks/ksud; do
+        [ -f "$ROOTDIR/$rel" ] || continue
+        mode_checked=$((mode_checked + 1))
+        mode=$(scgkeg_file_mode "$ROOTDIR/$rel" 2>/dev/null || true)
+        if [ -z "$mode" ]; then continue; fi
+        mode_readable=$((mode_readable + 1))
+        if [ "$mode" = "755" ]; then continue; fi
+        mode_bad=$((mode_bad + 1))
+        bad file-modes "$rel is $mode, expected 0755 — run post-fs-data.sh (or reboot) to repair it"
+    done
+    if [ "$mode_checked" -gt 0 ] && [ "$mode_readable" -eq 0 ]; then
+        warn file-modes "file modes could not be read (no usable stat or ls); executable bits not checked"
+        return
+    fi
+    [ "$mode_checked" -eq 0 ] || [ "$mode_bad" -gt 0 ] || ok file-modes "$mode_checked executable(s) at 0755"
+}
+
+check_state_modes() {
+    # State is private: directories 0700, state files and the log 0600.
+    # Only the files the module itself guarantees at 0600 are checked
+    # (database.sh init/set, post-fs-data.sh, scgkeg_init_state); anything
+    # else the module writes is covered by the umask 077 in qos_engine.sh,
+    # timers.sh and offload.sh. A wrong mode here is a failure, same as for
+    # the executables; the boot repair fixes it.
+    [ "${SCGKEG_DOCTOR_CHECK_MODES:-1}" = "0" ] && return
+    state_checked=0
+    state_bad=0
+    for dir in "$SCGKEG_STATE_DIR" "$SCGKEG_CONFIG_DIR" "$SCGKEG_DATA_DIR" \
+        "$SCGKEG_RUN_DIR" "$SCGKEG_LOG_DIR" "$SCGKEG_STATE_DIR/backup"; do
+        [ -d "$dir" ] || continue
+        state_checked=$((state_checked + 1))
+        mode=$(scgkeg_file_mode "$dir" 2>/dev/null || true)
+        [ -n "$mode" ] || continue
+        if [ "$mode" != "700" ]; then
+            state_bad=$((state_bad + 1))
+            bad state-modes "directory $dir is $mode, expected 0700"
+        fi
+    done
+    for file in "$SCGKEG_CONFIG_DIR/schema.version" "$SCGKEG_CONFIG_DIR/settings.conf" \
+        "$SCGKEG_DATA_DIR/global.conf" "$SCGKEG_DATA_DIR/devices.conf" \
+        "$SCGKEG_DATA_DIR/qos.devices" "$SCGKEG_DATA_DIR/device.bind" \
+        "$SCGKEG_DATA_DIR/timers.conf" "$SCGKEG_DATA_DIR/global.up.conf" \
+        "$SCGKEG_DATA_DIR/qos.devices.up" "$SCGKEG_RUN_DIR/module_root" \
+        "$SCGKEG_LOG_FILE"; do
+        [ -f "$file" ] || continue
+        state_checked=$((state_checked + 1))
+        mode=$(scgkeg_file_mode "$file" 2>/dev/null || true)
+        [ -n "$mode" ] || continue
+        if [ "$mode" != "600" ]; then
+            state_bad=$((state_bad + 1))
+            bad state-modes "$file is $mode, expected 0600"
+        fi
+    done
+    [ "$state_checked" -eq 0 ] || [ "$state_bad" -gt 0 ] || ok state-modes "$state_checked state path(s) at 0700/0600"
 }
 
 check_tools() {
@@ -85,10 +161,10 @@ check_tools() {
 
 check_tc() {
     if ! scgkeg_tc_resolve; then
-        bad tc "no tc binary: no bin/tc, no /system/bin/tc, no busybox tc applet"
+        bad tc "no tc binary: no /system/bin/tc, no bundled bin/tc, no busybox tc applet"
         return
     fi
-    ok tc "command=$SCGKEG_TC_CMD kind=$SCGKEG_TC_KIND"
+    ok tc "command=$SCGKEG_TC_CMD kind=$SCGKEG_TC_KIND source=$SCGKEG_TC_SOURCE"
     if ! scgkeg_tc qdisc show >/dev/null 2>&1; then
         bad tc-run "$SCGKEG_TC_CMD cannot read qdisc state (SELinux or broken binary?)"
         return
@@ -101,6 +177,27 @@ check_tc() {
     # Ingress policing is verified by check_ingress() below, which installs
     # a real probe filter on the hotspot interface: tc kind alone proves
     # nothing about the hook (see the probe).
+}
+
+check_bundled_tc() {
+    # The bundled binary is a fallback, not the default: the engine
+    # prefers /system/bin/tc when it is iproute2. This check only reports
+    # the slot's state (see bin/README.md); it never installs, downloads,
+    # or executes the bundled binary, and an absent binary is not a
+    # failure while the system tc works.
+    bundled_status=$(scgkeg_bundled_tc_status)
+    case "$bundled_status" in
+        absent)
+            ok bundled-tc "absent: no binary shipped in $ROOTDIR/bin (deferred); engine uses ${SCGKEG_TC_CMD:-no tc resolved}" ;;
+        verified*)
+            ok bundled-tc "present and verified: sha256 ${bundled_status#verified } matches $ROOTDIR/bin/tc.sha256" ;;
+        mismatch*)
+            bad bundled-tc "sha256 mismatch: $ROOTDIR/bin/tc does not match bin/tc.sha256 — the bundled binary is not trusted" ;;
+        unverified)
+            warn bundled-tc "present but no bin/tc.sha256 checksum on record: unverified binary" ;;
+        unchecked)
+            warn bundled-tc "present with a checksum record but no sha256sum tool here: cannot verify" ;;
+    esac
 }
 
 check_ingress() {
@@ -230,6 +327,30 @@ check_qdisc() {
     else
         ok ownership "no saved ownership record (nothing installed yet)"
     fi
+}
+
+check_fq_codel() {
+    [ -n "$iface" ] || return
+    [ "$(scgkeg_root_qdisc_kind "$iface" 2>/dev/null || true)" = "htb" ] || return
+    # The engine records what the last leaf install found; a kernel
+    # without fq_codel is a warning, not a failure — the classes still
+    # shape, they just queue without an AQM.
+    recorded=""
+    [ -f "$SCGKEG_DATA_DIR/qos.fq_codel" ] && recorded=$(scgkeg_get_config "$SCGKEG_DATA_DIR/qos.fq_codel" supported 2>/dev/null || true)
+    leaves=$(scgkeg_fq_codel_leaf_count "$iface" 2>/dev/null || true)
+    if [ "$recorded" = "0" ]; then
+        warn fq-codel "fq_codel is not supported by this kernel: HTB classes work without a leaf qdisc, but queues can grow under load (latency)"
+        return
+    fi
+    if [ "${leaves:-0}" -gt 0 ]; then
+        ok fq-codel "$leaves fq_codel leaf(s) under HTB classes"
+        return
+    fi
+    if [ "$recorded" = "1" ]; then
+        warn fq-codel "fq_codel is supported but no leaf qdisc is installed; the next reconcile restores it"
+        return
+    fi
+    ok fq-codel "availability not probed yet (no leaf install attempted)"
 }
 
 check_policy() {
@@ -391,13 +512,17 @@ printf 'SCGKEG doctor — module %s\n' "$ROOTDIR"
 printf 'State: %s\n\n' "$SCGKEG_STATE_DIR"
 check_root
 check_files
+check_file_modes
+check_state_modes
 check_tools
 check_tc
+check_bundled_tc
 check_interface
 check_ingress
 check_tc_ipv6
 check_filter_duplicates
 check_qdisc
+check_fq_codel
 check_policy
 check_offload
 check_ipv6
