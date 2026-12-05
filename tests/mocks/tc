@@ -22,6 +22,10 @@
 #   ingressfilters.<dev>  filters already on the ingress hook, e.g. netd's
 #                 BPF offload filters at prefs 2/3 (seeded, not installed
 #                 through the mock: the mock does not model `bpf` adds)
+#   qdiscstats.<dev>  `tc -s qdisc show` Sent bytes for the device
+#                 (a missing file means no counters were recorded, so
+#                 no Sent line is printed; the probe reads that as
+#                 "upstream unavailable")
 # The mock models IPv6 filters (`protocol ipv6`, `match ip6 src|dst`) in
 # both directions, which the engine does not install yet (V2-F mock-first
 # rule): the filter is recorded and listed, so a future engine change is
@@ -129,9 +133,16 @@ case "$obj:$action" in
         # — what the fixtures vary is the shape, which the module's parser
         # must tolerate in both orders.
         if [ "$stats" = "1" ]; then
-        qb=$(cat "$state/qdiscstats.$dev" 2>/dev/null)
-        case "$qb" in ''|*[!0-9]*) qb=123456;; esac
+        # The Sent line comes from the qdiscstats fixture only: a missing
+        # fixture means no counters were recorded (the probe's upstream
+        # sample treats that as unavailable), not a 123456-byte counter.
+        # The value still defaults to 123456 when the file holds garbage,
+        # so the old/new-order shape tests keep their illustrative number.
+        if [ -f "$state/qdiscstats.$dev" ]; then
+            qb=$(cat "$state/qdiscstats.$dev" 2>/dev/null)
+            case "$qb" in ''|*[!0-9]*) qb=123456;; esac
             printf ' Sent %s bytes 789 pkt (dropped 3, overlimits 0 requeues 0)\n' "$qb"
+        fi
             case "$(cat "$state/stats-order" 2>/dev/null)" in
                 old) : ;;
                 *) printf ' rate 0bit 0pps backlog 0b 0p requeues 0\n' ;;
