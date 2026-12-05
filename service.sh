@@ -126,6 +126,7 @@ QOS="$SCRIPTDIR/qos_engine.sh"
 DEVICES="$SCRIPTDIR/device_manager.sh"
 ANALYTICS="$SCRIPTDIR/analytics.sh"
 TIMERS="$SCRIPTDIR/timers.sh"
+QUOTAS="$SCRIPTDIR/quotas.sh"
 OFFLOAD="$SCRIPTDIR/offload.sh"
 
 log "service supervisor started; module=$ROOTDIR boot_wait=${boot_wait}s interval=${INTERVAL}s"
@@ -164,6 +165,11 @@ while [ ! -e "$STOP_FILE" ]; do
             fi
             if [ -f "$ANALYTICS" ]; then
                 run_sh "$ANALYTICS" sample >> "$LOG_FILE" 2>&1 || true
+            fi
+            # Quotas run last: they evaluate the fresh counters the sample
+            # just folded, after timers and the QoS reconcile have settled.
+            if [ -f "$QUOTAS" ]; then
+                run_sh "$QUOTAS" tick >> "$LOG_FILE" 2>&1 || true
             fi
         fi
     else

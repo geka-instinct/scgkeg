@@ -12,11 +12,16 @@ FIXTURE="$TMP/fixture"
 NET="$TMP/net"
 
 mkdir -p "$BIN" "$FIXTURE" "$STATE" "$NET"
-for mock in ip tc iw id getprop uname logcat dmesg ksud settings; do
+for mock in ip tc iw id getprop uname logcat dmesg ksud settings ping; do
     [ -f "$PROJECT_ROOT/tests/mocks/$mock" ] || continue
     cp "$PROJECT_ROOT/tests/mocks/$mock" "$BIN/"
     chmod 0755 "$BIN/$mock"
 done
+# The connectivity test (V2-N4) pings real targets by default; the mock
+# answers for every target unless $PING_STATE scripts a verdict.
+mkdir -p "$TMP/pingstate"
+export PING_STATE="$TMP/pingstate"
+export SCGKEG_PING="$BIN/ping"
 
 export IP_FIXTURE="$FIXTURE"
 export TC_STATE="$TMP/tcstate"
@@ -40,6 +45,14 @@ export SCGKEG_KSUD="$BIN/ksud"
 export SCGKEG_SETTINGS="$BIN/settings"
 export SCGKEG_DIAG_DIR="$TMP/download"
 export SCGKEG_DIAG_STAMP="20260101-000000"
+
+# The doctor's file-mode checks (V2-I) expect an installed module: git
+# stores every file at 644 and build.sh sets 0755 at package time, so a
+# source checkout genuinely has the wrong modes. Skip the mode checks when
+# the doctor runs against the checkout; tests/test_file_modes.sh stages a
+# fake installed module root and runs the checks there with
+# SCGKEG_DOCTOR_CHECK_MODES=1.
+export SCGKEG_DOCTOR_CHECK_MODES=0
 
 FAILED=0
 PASSED=0

@@ -1,0 +1,44 @@
+#!/bin/sh
+# Test double for ping. Controlled by PING_STATE (a directory).
+#
+#   $PING_STATE/sequence — one verdict per line (pass|fail|inconclusive);
+#     each invocation consumes the first line. With no sequence file every
+#     target answers, which is what most tests want.
+#   $PING_STATE/usage-error — if present, print usage text and exit 2
+#     (a ping that rejects the flags: the test cannot run, not a failure).
+#   $PING_STATE/hang — if present, sleep past the watchdog ceiling (the
+#     script traps TERM so the watchdog kill ends it cleanly).
+#
+# Exit: 0 the target answered, 1 it did not answer, 2 the test itself
+# cannot run. The target is the last argument.
+state="${PING_STATE:-}"
+target=""
+for arg in "$@"; do target="$arg"; done
+
+if [ -n "$state" ] && [ -f "$state/hang" ]; then
+    trap 'exit 0' TERM
+    sleep 30
+    exit 0
+fi
+if [ -n "$state" ] && [ -f "$state/usage-error" ]; then
+    printf 'ping: invalid option -- W\nUsage: ping [-c count] [-W timeout] destination\n' >&2
+    exit 2
+fi
+if [ -n "$state" ] && [ -f "$state/sequence" ]; then
+    verdict=$(sed -n '1p' "$state/sequence" 2>/dev/null)
+    tail -n +2 "$state/sequence" > "$state/sequence.new" 2>/dev/null && mv "$state/sequence.new" "$state/sequence"
+    case "$verdict" in
+        fail)
+            printf 'PING %s: 2 packets transmitted, 0 received, 100%% packet loss\n' "$target"
+            exit 1
+            ;;
+        inconclusive)
+            printf 'ping: sendto: Network is unreachable\n' >&2
+            exit 2
+            ;;
+        *)
+            exit 0
+            ;;
+    esac
+fi
+exit 0

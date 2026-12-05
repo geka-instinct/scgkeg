@@ -10,8 +10,15 @@ cat > "$BIN/settings" <<'SH'
 #!/bin/sh
 f="${SETTINGS_FILE:?}"
 case "$1 $2" in
-    "get global") [ -f "$f" ] && cat "$f" || echo null ;;
-    "put global") printf '%s\n' "$4" > "$f" ;;
+    "get global")
+        # Failure modes for the guard-diagnostics tests: a read that fails,
+        # and a read that returns a stale value after a successful write.
+        if [ -n "${SETTINGS_FAIL_GET:-}" ]; then printf '%s\n' "Error: settings provider not ready" >&2; exit 1; fi
+        if [ -n "${SETTINGS_STALE_READBACK:-}" ]; then printf '0\n'; exit 0; fi
+        [ -f "$f" ] && cat "$f" || echo null ;;
+    "put global")
+        if [ -n "${SETTINGS_FAIL_PUT:-}" ]; then printf '%s\n' "Error: settings put failed" >&2; exit 1; fi
+        printf '%s\n' "$4" > "$f" ;;
     "delete global") rm -f "$f" ;;
 esac
 SH
@@ -83,6 +90,65 @@ rm -f "$STATE/config/settings.conf"
 
 # no settings command: silent
 SCGKEG_SETTINGS=/nonexistent run_script qos_engine.sh apply-global 512 wlan1 >/dev/null 2>&1 && pass "missing settings command does not break a limit" || fail "limit failed without settings"
+run_script qos_engine.sh clear-global >/dev/null 2>&1
+
+# --- guard failure diagnostics (offload-guard hardening) -------------------
+# The 2026-12-04 diag showed one warning — "could not disable tethering
+# hardware offload" — with no clue why: `settings get` and `settings put`
+# both discarded their output. The warning now carries the observed value,
+# the put exit status/output and the read-back get result.
+run_script qos_engine.sh apply-global 512 wlan1 >/dev/null 2>&1
+
+# A read that fails: the old code logged the same bare warning for a failed
+# read, a failed write and a lying read-back. The new one names the cause.
+SETTINGS_FAIL_GET=1 run_script offload.sh ensure >/dev/null 2>&1
+log=$(cat "$SCGKEG_LOG_FILE")
+assert_contains "$log" "could not disable tethering hardware offload" "a failed read still warns"
+assert_contains "$log" "put rc=0" "the warning says the write itself worked"
+assert_contains "$log" "read-back: null get rc=1" "the warning names the failed read-back"
+assert_contains "$log" "settings provider not ready" "the warning carries the command's error text"
+[ -f "$D/offload.prev" ] && fail "a failed guard run keeps the change record" || pass "a failed guard run drops the change record (why the diag had none)"
+[ -f "$D/offload.changed" ] && fail "a failed guard run keeps the changed record" || pass "a failed guard run drops the changed record"
+
+# A write that fails: the put exit status and its error text are logged.
+rm -f "$SETTINGS_FILE"
+SETTINGS_FAIL_PUT=1 run_script offload.sh ensure >/dev/null 2>&1
+log=$(cat "$SCGKEG_LOG_FILE")
+assert_contains "$log" "could not disable tethering hardware offload" "a failed write warns"
+assert_contains "$log" "put rc=1" "the warning names the failed put"
+assert_contains "$log" "settings put failed" "the warning carries the put error text"
+[ -f "$SETTINGS_FILE" ] && fail "a failed put still wrote the setting" || pass "a failed put leaves the setting unwritten"
+
+# A write that works but a read-back that lies: the warning says the put
+# worked and names the stale read-back, instead of hiding both behind one
+# bare line.
+rm -f "$SETTINGS_FILE"
+SETTINGS_STALE_READBACK=1 run_script offload.sh ensure >/dev/null 2>&1
+log=$(cat "$SCGKEG_LOG_FILE")
+assert_contains "$log" "put rc=0" "a lying read-back still says the put worked"
+assert_contains "$log" "read-back: 0" "the warning names the stale read-back value"
+assert_eq "$(cat "$SETTINGS_FILE")" "1" "the put really did write 1 (only the read-back lied)"
+
+# The success path logs the observed value and records what was set.
+rm -f "$SETTINGS_FILE"
+run_script offload.sh ensure >/dev/null 2>&1
+assert_contains "$(cat "$SCGKEG_LOG_FILE")" "was: null, now: 1" "the success line records the observed value"
+assert_contains "$(cat "$D/offload.changed")" "value=1" "the change record records the value that was set"
+assert_eq "$(cat "$D/offload.prev")" "null" "the previous (unset) value is remembered again"
+
+# --- the guard re-asserts on reconcile (hotspot restart) --------------------
+# The IPA path switches on when the hotspot starts, before any limit is
+# applied. The supervisor tick runs reconcile, so a restart is covered
+# within one cycle: the setting is re-asserted while limits exist.
+printf '0\n' > "$SETTINGS_FILE"
+run_script qos_engine.sh reconcile >/dev/null 2>&1
+assert_eq "$(cat "$SETTINGS_FILE")" "1" "reconcile re-asserts the guard while limits exist"
+assert_contains "$(cat "$SCGKEG_LOG_FILE")" "was: 0, now: 1" "the re-assertion is logged with the observed value"
+# Already correct: reconcile stays silent instead of logging every cycle.
+before_log=$(wc -l < "$SCGKEG_LOG_FILE" | tr -d ' ')
+run_script qos_engine.sh reconcile >/dev/null 2>&1
+after_log=$(wc -l < "$SCGKEG_LOG_FILE" | tr -d ' ')
+assert_eq "$after_log" "$before_log" "reconcile with the guard already on adds no log lines"
 run_script qos_engine.sh clear-global >/dev/null 2>&1
 
 # --- traffic proof ------------------------------------------------------------

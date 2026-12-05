@@ -195,8 +195,10 @@ rm -f "$TC_STATE/ingressfilters.wlan1" "$TC_STATE/calls"
 run_script qos_engine.sh apply-global-up 256 wlan1 >/dev/null 2>&1 && pass "shared-clsact global upload applied" || fail "shared-clsact global upload failed"
 run_script qos_engine.sh apply-device-up 192.168.43.5 128 wlan1 >/dev/null 2>&1 && pass "shared-clsact device upload applied" || fail "shared-clsact device upload failed"
 run_script qos_engine.sh apply-device-up 192.168.43.6 64 wlan1 >/dev/null 2>&1 && pass "shared-clsact second device upload applied" || fail "shared-clsact second device upload failed"
-up_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && up_count=$(grep -c police "$TC_STATE/ingressfilters.wlan1" || true)
-assert_eq "$up_count" "3" "global plus two device police filters installed on clsact"
+up_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && up_count=$(grep -c "protocol ip .*police" "$TC_STATE/ingressfilters.wlan1" || true)
+assert_eq "$up_count" "3" "global plus two device IPv4 police filters installed on clsact"
+up6_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && up6_count=$(grep -c "protocol ipv6 .*police" "$TC_STATE/ingressfilters.wlan1" || true)
+assert_eq "$up6_count" "1" "the IPv6 global catch-all is installed alongside the IPv4 one"
 
 rm -f "$TC_STATE/calls"
 run_script qos_engine.sh clear-global-up >/dev/null 2>&1 && pass "clear-global-up succeeds on shared clsact" || fail "clear-global-up failed on shared clsact"
@@ -234,6 +236,10 @@ grep -q 'qdisc del dev wlan1 ingress' "$TC_STATE/calls" \
 [ -f "$STATE/data/qos.devices.up" ] && fail "device upload records survived cleanup on shared clsact" || pass "device upload records removed by cleanup on shared clsact"
 
 # --- a re-apply leaves exactly one node at the pref -----------------------
+# The capability probe is pinned on for the upload tests below, so the IPv6
+# catch-all behaviour is deterministic instead of depending on whatever
+# root qdisc the earlier tests left behind.
+export SCGKEG_TC_IPV6_OVERRIDE=1
 # `filter replace` without a handle creates a NEW u32 node per apply
 # instead of replacing the old one (diag 20261204-094003: three pref-999
 # police nodes, 256/256/1024, kernel enforcing the oldest while the
@@ -246,8 +252,10 @@ rm -f "$TC_STATE/ingressfilters.wlan1" "$TC_STATE/calls" "$STATE/data/qos.owner.
 run_script qos_engine.sh apply-global-up 256 wlan1 >/dev/null 2>&1 && pass "first upload apply works" || fail "first upload apply failed"
 run_script qos_engine.sh apply-global-up 256 wlan1 >/dev/null 2>&1 && pass "second upload apply works" || fail "second upload apply failed"
 run_script qos_engine.sh apply-global-up 1024 wlan1 >/dev/null 2>&1 && pass "third upload apply works" || fail "third upload apply failed"
-up_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && up_count=$(grep -c "pref 999" "$TC_STATE/ingressfilters.wlan1" || true)
-assert_eq "$up_count" "1" "three upload applies leave exactly one pref-999 node"
+up_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && up_count=$(grep -c "protocol ip pref 999" "$TC_STATE/ingressfilters.wlan1" || true)
+assert_eq "$up_count" "1" "three upload applies leave exactly one IPv4 pref-999 node"
+up6_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && up6_count=$(grep -c "protocol ipv6 pref 999" "$TC_STATE/ingressfilters.wlan1" || true)
+assert_eq "$up6_count" "1" "three upload applies leave exactly one IPv6 pref-999 node (one node per protocol at the shared prio)"
 assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "1024Kbit" "the one remaining node carries the newest rate"
 assert_not_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "256Kbit" "no stale node survives a re-apply"
 # The same stacking happened on the download side (four identical nodes
@@ -402,6 +410,18 @@ rm -f "$SCGKEG_LOG_FILE"
 run_script qos_engine.sh reconcile >/dev/null 2>&1
 assert_contains "$(cat "$TC_STATE/filters.wlan1")" "c0a82b09/ffffffff" "lost device filter is restored"
 assert_contains "$(cat "$SCGKEG_LOG_FILE")" "device policy restored" "the repair is logged"
+assert_contains "$(cat "$STATE/data/qos.events" 2>/dev/null)" "device-policy-lost" "the device repair is recorded as a limit-lost event"
+
+# --- reconcile restores a per-device upload filter that disappeared ----
+# (V2-B: reconcile used to repair only download policies.)
+run_script qos_engine.sh apply-device-up 192.168.43.9 128 wlan1 >/dev/null 2>&1
+assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "192.168.43.9" "device upload filter installed"
+grep -v "192.168.43.9" "$TC_STATE/ingressfilters.wlan1" > "$TC_STATE/f.new" 2>/dev/null; mv "$TC_STATE/f.new" "$TC_STATE/ingressfilters.wlan1"
+rm -f "$SCGKEG_LOG_FILE"
+run_script qos_engine.sh reconcile >/dev/null 2>&1
+assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "192.168.43.9" "lost device upload filter is restored"
+assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "128Kbit" "the restored upload filter carries the recorded rate"
+assert_contains "$(cat "$SCGKEG_LOG_FILE")" "device upload policy restored" "the upload repair is logged"
 
 # --- one writer at a time --------------------------------------------
 mkdir -p "$STATE/run/state.lock"; printf '%s\n' "$$" > "$STATE/run/state.lock/pid"
@@ -457,5 +477,88 @@ assert_not_contains "$doc" "fe80::" "doctor does not warn about link-local IPv6"
 # --- one detect per process: the iface cache is cleaned up --------------
 run_script qos_engine.sh apply-global 512 wlan1 >/dev/null 2>&1
 assert_not_contains "$(ls "$STATE/run" 2>/dev/null)" "iface." "the per-process iface cache is removed on exit"
+
+# --- V2-K: "limit lost" events -------------------------------------------
+# Reconcile records a structured event when a saved limit is missing from
+# the kernel, status() shows it, and the next healthy tick clears it.
+# An open event is recorded once, never once per tick, including when the
+# repair keeps failing.
+rm -f "$STATE/data/qos.events"
+run_script qos_engine.sh reconcile >/dev/null 2>&1
+[ -f "$STATE/data/qos.events" ] && fail "a quiet reconcile recorded an event" || pass "a quiet reconcile records no event"
+
+# The global root disappears (driver reset, another tool): one tick restores
+# it and records exactly one event; the next tick clears it.
+run_script qos_engine.sh apply-global 512 wlan1 >/dev/null 2>&1
+rm -f "$TC_STATE/qdisc.wlan1"
+run_script qos_engine.sh reconcile >/dev/null 2>&1
+assert_contains "$(cat "$TC_STATE/qdisc.wlan1")" "htb" "reconcile restores a lost global root"
+assert_eq "$(wc -l < "$STATE/data/qos.events" | tr -d ' ')" "1" "one limit-lost event recorded for a lost root"
+assert_contains "$(cat "$STATE/data/qos.events")" "global|root-changed|iface=wlan1 rate=512kps|lost" "the event names scope, reason and rate"
+st=$(run_script qos_engine.sh status 2>&1)
+assert_contains "$st" "Limit lost events: 1 recorded (1 unresolved)" "status shows the unresolved event"
+assert_contains "$st" "global root-changed iface=wlan1 rate=512kps (lost)" "status shows the latest event with its state"
+run_script qos_engine.sh reconcile >/dev/null 2>&1
+assert_eq "$(wc -l < "$STATE/data/qos.events" | tr -d ' ')" "1" "a second tick adds no second event"
+assert_contains "$(cat "$STATE/data/qos.events")" "|restored" "the event is cleared once the limit is back"
+st=$(run_script qos_engine.sh status 2>&1)
+assert_contains "$st" "Limit lost events: 1 recorded (0 unresolved)" "status shows the event as resolved"
+
+# A device filter disappears: the repair is recorded, and the next tick
+# clears it.
+run_script qos_engine.sh apply-device 192.168.43.9 128 wlan1 >/dev/null 2>&1
+grep -v "c0a82b09/ffffffff" "$TC_STATE/filters.wlan1" > "$TC_STATE/f.new" 2>/dev/null; mv "$TC_STATE/f.new" "$TC_STATE/filters.wlan1"
+run_script qos_engine.sh reconcile >/dev/null 2>&1
+assert_contains "$(cat "$TC_STATE/filters.wlan1")" "c0a82b09/ffffffff" "lost device filter is restored again"
+assert_contains "$(cat "$STATE/data/qos.events")" "device|device-policy-lost|ip=192.168.43.9 class=1:100 rate=128kps|lost" "the device loss is recorded"
+run_script qos_engine.sh reconcile >/dev/null 2>&1
+assert_contains "$(cat "$STATE/data/qos.events")" "device|device-policy-lost|ip=192.168.43.9 class=1:100 rate=128kps|restored" "the device event is cleared once the filter is back"
+
+# The upload police filter disappears: reconcile restores it and records
+# the loss; the next tick clears it.
+run_script qos_engine.sh apply-global-up 512 wlan1 >/dev/null 2>&1
+rm -f "$TC_STATE/ingressfilters.wlan1"
+run_script qos_engine.sh reconcile >/dev/null 2>&1
+assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "police rate 512Kbit" "lost upload filter is restored"
+assert_contains "$(cat "$STATE/data/qos.events")" "upload|upload-policy-lost|iface=wlan1 rate=512kps|lost" "the upload loss is recorded"
+run_script qos_engine.sh reconcile >/dev/null 2>&1
+assert_contains "$(cat "$STATE/data/qos.events")" "upload|upload-policy-lost|iface=wlan1 rate=512kps|restored" "the upload event is cleared once the filter is back"
+
+# A repair that cannot happen (foreign root) records repair-failed once,
+# not once per tick, and is cleared when the repair finally succeeds.
+printf 'qdisc netem 8001: root refcnt 2 limit 1000 delay 100ms\n' > "$TC_STATE/qdisc.wlan1"
+rm -f "$STATE/data/qos.owner" "$STATE/data/qos.events"
+run_script qos_engine.sh reconcile >/dev/null 2>&1
+assert_contains "$(cat "$STATE/data/qos.events")" "global|repair-failed|iface=wlan1 rate=512kps|lost" "a failed repair is recorded"
+run_script qos_engine.sh reconcile >/dev/null 2>&1
+assert_eq "$(wc -l < "$STATE/data/qos.events" | tr -d ' ')" "1" "a failed repair is not re-recorded on every tick"
+rm -f "$TC_STATE/qdisc.wlan1"
+run_script qos_engine.sh reconcile >/dev/null 2>&1
+assert_contains "$(cat "$STATE/data/qos.events")" "global|root-changed|iface=wlan1 rate=512kps|lost" "the successful repair is recorded too"
+run_script qos_engine.sh reconcile >/dev/null 2>&1
+assert_contains "$(cat "$STATE/data/qos.events")" "global|repair-failed|iface=wlan1 rate=512kps|restored" "the failed repair is cleared once the limit is back"
+assert_contains "$(cat "$STATE/data/qos.events")" "global|root-changed|iface=wlan1 rate=512kps|restored" "the successful repair is cleared too"
+
+# Removing a limit deliberately clears its open event instead of leaving
+# it unresolved forever.
+run_script qos_engine.sh apply-global 512 wlan1 >/dev/null 2>&1
+rm -f "$TC_STATE/qdisc.wlan1"
+run_script qos_engine.sh reconcile >/dev/null 2>&1
+assert_contains "$(cat "$STATE/data/qos.events")" "|lost" "a fresh loss is open before the removal"
+run_script qos_engine.sh clear-global >/dev/null 2>&1
+assert_not_contains "$(cat "$STATE/data/qos.events")" "|lost" "clearing the limit clears its open event"
+
+# The events file stays bounded: with a cap of 3, five losses keep three.
+rm -f "$STATE/data/qos.events"
+i=1
+while [ "$i" -le 5 ]; do
+    run_script qos_engine.sh apply-global $((100 + i)) wlan1 >/dev/null 2>&1
+    rm -f "$TC_STATE/qdisc.wlan1"
+    ( SCGKEG_EVENTS_MAX=3; export SCGKEG_EVENTS_MAX; run_script qos_engine.sh reconcile >/dev/null 2>&1 )
+    i=$((i + 1))
+done
+assert_eq "$(wc -l < "$STATE/data/qos.events" | tr -d ' ')" "3" "the events file is bounded to the newest entries"
+assert_not_contains "$(cat "$STATE/data/qos.events")" "rate=101kps" "the oldest events are pruned away"
+assert_contains "$(cat "$STATE/data/qos.events")" "rate=105kps" "the newest event is kept"
 
 finish

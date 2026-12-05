@@ -5,7 +5,9 @@
 #
 # Commands:
 #   refresh                 refresh hotspot discovery and device records
-#   list                    print current device records
+#   list                    print current device records (a pure read: the
+#                           supervisor refreshes every cycle and the WebUI
+#                           Refresh button refreshes explicitly)
 #   apply IP RATE [IFACE]   delegate a per-device QoS policy
 #   remove IP               remove the device QoS policy
 #   clear                   remove all recorded device policies
@@ -15,6 +17,16 @@
 # otherwise. One physical phone that shows up with both an IPv4 and an IPv6
 # neighbour entry stays a single record, and a device that disappears is kept
 # as an explicit offline record instead of being silently deleted.
+#
+# list appends three identity fields to every row: VENDOR, NAME and BADGE.
+# VENDOR is the manufacturer from the MAC OUI (scripts/oui.txt) — "Random
+# MAC" when the address is locally administered (Android/iOS per-network
+# randomization breaks OUI identification, so nothing is guessed) and
+# "Unknown" when the prefix is not in the table. NAME is the DHCP hostname
+# the client sent (dnsmasq leases), cleaned up; it is only ever a guess at
+# the model (e.g. Redmi-Note-12) and never the codename. BADGE is the
+# confidence in the identification: confirmed (real MAC, OUI hit), likely
+# (a DHCP name, but no certain vendor), unknown (neither).
 
 case "$0" in
     */*) MODDIR=${0%/*} ;;
@@ -43,6 +55,8 @@ scgkeg_init_state || exit 1
 
 CLIENTS_FILE="$SCGKEG_DATA_DIR/clients.snapshot"
 DEVICES_FILE="$SCGKEG_DATA_DIR/devices.conf"
+DEVICES_V6_FILE="$SCGKEG_DATA_DIR/devices.v6"
+BIND_FILE="$SCGKEG_DATA_DIR/device.bind"
 QOS_DEVICES="$SCGKEG_DATA_DIR/qos.devices"
 TMP_FILE="$SCGKEG_RUN_DIR/devices.$$"
 
@@ -57,9 +71,21 @@ identity_for() {
 }
 
 # Policy text for an address, read from the QoS engine's own records so the
-# device list can never claim a limit that is not installed.
+# device list can never claim a limit that is not installed. A v6-only
+# lookup finds the same policy as the v4 lookup: the address belongs to a
+# MAC, and the MAC owns the policy.
 policy_for() {
     ip="$1"
+    case "$ip" in
+        *:*)
+            [ -f "$CLIENTS_FILE" ] && [ -f "$BIND_FILE" ] || { printf -- '-\n'; return 0; }
+            mac=$("$SCGKEG_AWK" -F'|' -v a="$ip" 'tolower($1) == tolower(a) { print tolower($2); exit }' "$CLIENTS_FILE" 2>/dev/null)
+            [ -n "$mac" ] || { printf -- '-\n'; return 0; }
+            kbps=$("$SCGKEG_AWK" -F'|' -v m="$mac" 'tolower($2) == m && $1 == "down" { print $3; exit }' "$BIND_FILE" 2>/dev/null)
+            if [ -n "$kbps" ]; then printf '%skps\n' "$kbps"; else printf -- '-\n'; fi
+            return 0
+            ;;
+    esac
     [ -f "$QOS_DEVICES" ] || { printf -- '-\n'; return 0; }
     kbps=$("$SCGKEG_AWK" -F'|' -v ip="$ip" '$1 == ip { print $2; exit }' "$QOS_DEVICES" 2>/dev/null)
     if [ -n "$kbps" ]; then printf '%skps\n' "$kbps"; else printf -- '-\n'; fi
@@ -72,19 +98,42 @@ refresh() {
     scgkeg_run "$HOTSPOT" reconcile >/dev/null 2>&1 || \
         { [ -f "$CLIENTS_FILE" ] || scgkeg_warn "hotspot discovery did not find an active interface"; }
     : > "$TMP_FILE" || return 1
+    : > "${TMP_FILE}.v6" || return 1
     now=$(scgkeg_now)
 
     if [ -f "$CLIENTS_FILE" ]; then
         while IFS='|' read -r ip mac state iface family; do
             [ -n "$ip" ] || continue
-            # IPv4 first: a client usually has both a v4 and a v6 neighbour
-            # entry, and the v4 address is the one a policy is keyed on.
-            [ "${family:-ipv4}" = "ipv6" ] && continue
+            # IPv6 rows do not get a device record of their own — one
+            # physical phone with both a v4 and a v6 neighbour entry
+            # stays a single record, keyed on its IPv4 address — but
+            # the device's current global IPv6 address SET is recorded
+            # alongside it in devices.v6 (mac|addr|last_seen, one row
+            # per address), so the engine can follow a rotating privacy
+            # address instead of assuming one address per device.
+            if [ "${family:-ipv4}" = "ipv6" ]; then
+                if scgkeg_ipv6_global "$ip" 2>/dev/null; then
+                    printf '%s|%s|%s\n' "$(printf '%s' "$mac" | tr 'A-Z' 'a-z')" \
+                        "$(scgkeg_normalise_ipv6 "$ip" 2>/dev/null || printf '%s' "$ip")" \
+                        "$now" >> "${TMP_FILE}.v6"
+                fi
+                continue
+            fi
             id=$(identity_for "$mac" "$ip")
             policy=$(policy_for "$ip")
             printf '%s|%s|%s|%s|%s|%s|%s|%s\n' \
                 "$id" "$ip" "$mac" "$state" "$iface" "$policy" "-" "$now" >> "$TMP_FILE"
         done < "$CLIENTS_FILE"
+    fi
+
+    if [ -s "${TMP_FILE}.v6" ]; then
+        "$SCGKEG_AWK" -F'|' '!seen[$1 FS $2]++' "${TMP_FILE}.v6" > "${TMP_FILE}.v6.dedup" 2>/dev/null && \
+            "$SCGKEG_MV" -f "${TMP_FILE}.v6.dedup" "${TMP_FILE}.v6" 2>/dev/null || true
+        "$SCGKEG_CHMOD" 0600 "${TMP_FILE}.v6" 2>/dev/null || true
+        "$SCGKEG_MV" -f "${TMP_FILE}.v6" "$DEVICES_V6_FILE" 2>/dev/null || true
+        "$SCGKEG_CHMOD" 0600 "$DEVICES_V6_FILE" 2>/dev/null || true
+    else
+        "$SCGKEG_RM" -f "${TMP_FILE}.v6" "$DEVICES_V6_FILE" 2>/dev/null || true
     fi
 
     if [ -f "$DEVICES_FILE" ]; then
@@ -115,12 +164,35 @@ refresh() {
         scgkeg_log "device database refreshed: records=$("$SCGKEG_WC" -l < "$DEVICES_FILE" 2>/dev/null | "$SCGKEG_TR" -d ' ')"
 }
 
+# The hotspot DHCP server (dnsmasq) records the hostname each client sent
+# with its DHCP request. The leases file moves between Android builds, so
+# probe the usual places; SCGKEG_DHCP_LEASES overrides for tests. No file
+# means no names — never an error.
+dhcp_leases_file() {
+    if [ -n "${SCGKEG_DHCP_LEASES:-}" ] && [ -r "$SCGKEG_DHCP_LEASES" ]; then
+        printf '%s\n' "$SCGKEG_DHCP_LEASES"
+        return 0
+    fi
+    for cand in /data/misc/dhcp/dnsmasq.leases /data/vendor/wifi/dnsmasq.leases \
+                /data/misc/wifi/dnsmasq.leases /data/vendor/dhcp/dnsmasq.leases; do
+        if [ -r "$cand" ]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    printf '/dev/null\n'
+    return 0
+}
+
 # TIMER is computed at read time from the absolute expiry, never stored.
 list_devices() {
-    printf 'ID|IP|MAC|STATE|INTERFACE|POLICY|QUOTA|LAST_SEEN|TIMER\n'
+    printf 'ID|IP|MAC|STATE|INTERFACE|POLICY|QUOTA|LAST_SEEN|TIMER|VENDOR|NAME|BADGE\n'
     [ -f "$DEVICES_FILE" ] || return 0
     timers="$SCGKEG_DATA_DIR/timers.conf"
     [ -f "$timers" ] || timers=/dev/null
+    oui="$SCGKEG_ROOT/scripts/oui.txt"
+    [ -f "$oui" ] || oui=/dev/null
+    leases=$(dhcp_leases_file)
     now=$(scgkeg_now)
     # The timer expiries are read in BEGIN, not as a first input file.
     # The old code fed timers.conf to awk first and told the files apart
@@ -132,13 +204,27 @@ list_devices() {
     # `exp`: exp() is awk's builtin exponential function, so `exp[...]`
     # is a syntax error in strict awks and the whole program printed
     # nothing (its stderr was discarded here).
-    "$SCGKEG_AWK" -F'|' -v OFS='|' -v now="$now" -v timers="$timers" '
+    # The OUI table and the DHCP leases are read the same way, in BEGIN,
+    # so the whole listing is one awk pass with no per-row process spawns.
+    "$SCGKEG_AWK" -F'|' -v OFS='|' -v now="$now" -v timers="$timers" -v oui="$oui" -v leases="$leases" '
         BEGIN {
             while ((getline line < timers) > 0) {
                 n = split(line, f, "[|]")
                 if (n >= 3 && f[1] == "device") expiry[f[2]] = f[3]
             }
             close(timers)
+            while ((getline line < oui) > 0) {
+                if (line ~ /^#/ || line == "") continue
+                n = split(line, f, " ")
+                if (n >= 2) vendor[f[1]] = f[2]
+            }
+            close(oui)
+            # dnsmasq leases: expiry mac ip hostname client-id
+            while ((getline line < leases) > 0) {
+                n = split(line, f, " ")
+                if (n >= 4 && f[4] != "*" && f[4] != "") names[tolower(f[2])] = f[4]
+            }
+            close(leases)
         }
         {
             t = "-"
@@ -148,7 +234,30 @@ list_devices() {
                 else if (r >= 60) t = sprintf("%dm%02ds", r / 60, r % 60)
                 else t = r "s"
             }
-            print $0, t
+            mac = tolower($3)
+            # Locally-administered bit: the second hex digit of the first
+            # octet is 2, 6, a or e. Such a MAC is randomized per network,
+            # so its OUI says nothing about the maker.
+            c = substr(mac, 2, 1)
+            random = (c == "2" || c == "6" || c == "a" || c == "e")
+            v = vendor[toupper(substr(mac, 1, 8))]
+            name = names[mac]
+            gsub(/[^A-Za-z0-9 ._-]/, "", name)
+            gsub(/[-_]/, " ", name)
+            gsub(/  +/, " ", name)
+            sub(/^ /, "", name); sub(/ $/, "", name)
+            if (length(name) > 24) name = substr(name, 1, 24)
+            if (random) {
+                shown = "Random MAC"
+                badge = (name != "" ? "likely" : "unknown")
+            } else if (v != "") {
+                shown = v
+                badge = "confirmed"
+            } else {
+                shown = "Unknown"
+                badge = (name != "" ? "likely" : "unknown")
+            }
+            print $0, t, shown, name, badge
         }' "$DEVICES_FILE" 2>/dev/null || true
 }
 
@@ -187,7 +296,13 @@ clear_policies() {
 
 case "${1:-status}" in
     refresh) refresh ;;
-    list) refresh >/dev/null 2>&1 || true; list_devices ;;
+    # list is a pure read. It used to refresh first, which ran a full hotspot
+    # reconcile on every call — and the WebUI called list right after an
+    # apply that had already refreshed, and refreshDevices() refreshed again
+    # on top. One device-tab Apply paid for three reconciles. The supervisor
+    # refreshes the records every cycle and the WebUI Refresh button refreshes
+    # explicitly, so a list at most one cycle old is the right price.
+    list) list_devices ;;
     apply) apply_policy "${2:-}" "${3:-}" "${4:-}" ;;
     remove) remove_policy "${2:-}" ;;
     clear) clear_policies ;;
