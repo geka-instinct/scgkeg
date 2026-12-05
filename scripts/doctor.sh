@@ -600,7 +600,7 @@ check_probe() {
     pref=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" pref 2>/dev/null)
     kbps=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" configured_kbps 2>/dev/null)
     police=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" police_bytes 2>/dev/null)
-    tx=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" iface_tx_bytes 2>/dev/null)
+    tx=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" iface_rx_bytes 2>/dev/null)
     reason=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" reason 2>/dev/null)
     # With no upload limit installed the last verdict is history, not
     # the current state — say so instead of presenting it as current.
