@@ -70,10 +70,26 @@ staged_boot_ok() {
     assert_eq "$?" "0" "boot repair exits 0"
 }
 
+# The expected executable count is discovered from the staged root the
+# same way the doctor and the boot repair discover it (fixed entry
+# points plus scripts/*.sh and tests/mocks/*), so adding a script can
+# never break this test again — the 25→26→27→29 hardcoded counts are
+# gone for good. bin/tc is counted only when present, like the doctor
+# and the repair count it.
+staged_exec_count() {
+    count=0
+    for f in "$STAGE/post-fs-data.sh" "$STAGE/service.sh" \
+        "$STAGE/uninstall.sh" "$STAGE/action.sh" "$STAGE/build.sh" \
+        "$STAGE/bin/tc" "$STAGE"/scripts/*.sh "$STAGE"/tests/mocks/*; do
+        [ -f "$f" ] && count=$((count + 1))
+    done
+    printf '%s' "$count"
+}
+
 # A clean installed root passes, and the doctor names the counts.
 doc=$(staged_doctor 2>&1); rc=$?
 assert_eq "$rc" "0" "doctor passes on a clean installed root"
-assert_contains "$doc" "OK   file-modes: 29 executable(s) at 0755" "doctor counts the executables it checked"
+assert_contains "$doc" "OK   file-modes: $(staged_exec_count) executable(s) at 0755" "doctor counts the executables it checked"
 assert_contains "$doc" "OK   state-modes: 11 state path(s) at 0700/0600" "doctor counts the state paths it checked"
 
 # A file that is not shipped (build.sh) is skipped when absent, not failed.
@@ -95,7 +111,7 @@ assert_not_contains "$doc" "OK   file-modes:" "no clean bill of health while a m
 # The boot repair puts it right again.
 staged_boot_ok
 assert_eq "$(stat -c %a "$STAGE/scripts/diag_export.sh")" "755" "boot repair restores 0755 on diag_export.sh"
-assert_contains "$(cat "$MST/log/boot.log" 2>/dev/null)" "permission repair: ensured 0755 on 29 executable(s), 0600 on 4 state file(s)" "boot repair logs what it ensured"
+assert_contains "$(cat "$MST/log/boot.log" 2>/dev/null)" "permission repair: ensured 0755 on $(staged_exec_count) executable(s), 0600 on 4 state file(s)" "boot repair logs what it ensured"
 doc=$(staged_doctor 2>&1); rc=$?
 assert_eq "$rc" "0" "doctor passes after the boot repair"
 

@@ -70,19 +70,22 @@ check_file_modes() {
     mode_checked=0
     mode_readable=0
     mode_bad=0
-    for rel in post-fs-data.sh service.sh uninstall.sh action.sh build.sh \
-        bin/tc \
-        scripts/common.sh scripts/hotspot.sh scripts/qos_engine.sh \
-        scripts/device_manager.sh scripts/timers.sh scripts/proof.sh \
-        scripts/offload.sh scripts/analytics.sh scripts/database.sh \
-        scripts/doctor.sh scripts/diag_export.sh scripts/webui_job.sh \
-        scripts/quotas.sh scripts/connectivity.sh \
-        tests/mocks/ip tests/mocks/tc tests/mocks/iw tests/mocks/id \
-        tests/mocks/getprop tests/mocks/uname tests/mocks/logcat \
-        tests/mocks/dmesg tests/mocks/ksud tests/mocks/ping; do
-        [ -f "$ROOTDIR/$rel" ] || continue
+    # Discover the executables instead of listing them. The list used to
+    # be hardcoded, so every new script (webui_job.sh, quotas.sh,
+    # connectivity.sh, the ping mock) was silently skipped here while the
+    # boot repair — which globs — counted it, and the count assertion
+    # failed (25→26→27→29). This mirrors repair_modes() in
+    # post-fs-data.sh exactly (the same fixed entry points plus the same
+    # two globs), so the doctor and the repair can never disagree.
+    # scripts/*.sh excludes data files (oui.txt); every file under
+    # tests/mocks/ is a mock executable.
+    for f in "$ROOTDIR/post-fs-data.sh" "$ROOTDIR/service.sh" \
+        "$ROOTDIR/uninstall.sh" "$ROOTDIR/action.sh" "$ROOTDIR/build.sh" \
+        "$ROOTDIR/bin/tc" "$ROOTDIR"/scripts/*.sh "$ROOTDIR"/tests/mocks/*; do
+        [ -f "$f" ] || continue
+        rel=${f#"$ROOTDIR"/}
         mode_checked=$((mode_checked + 1))
-        mode=$(scgkeg_file_mode "$ROOTDIR/$rel" 2>/dev/null || true)
+        mode=$(scgkeg_file_mode "$f" 2>/dev/null || true)
         if [ -z "$mode" ]; then continue; fi
         mode_readable=$((mode_readable + 1))
         if [ "$mode" = "755" ]; then continue; fi
