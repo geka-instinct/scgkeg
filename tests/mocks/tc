@@ -30,7 +30,7 @@ obj=$1
 action=$2
 if [ $# -ge 2 ]; then shift 2; else shift $#; fi
 
-dev=""; classid=""; parent=""; rate=""; burst=""; prio=""; dst=""; src=""; kind=""; proto="ip"
+dev=""; handle=""; classid=""; parent=""; rate=""; burst=""; prio=""; dst=""; src=""; kind=""; proto="ip"
 ingress=0
 case "$raw" in *' ingress'*) ingress=1 ;; esac
 case "$raw" in '-p '*|*' -p '*) pretty=1 ;; *) pretty=0 ;; esac
@@ -39,7 +39,7 @@ case "$raw" in *'u32 0 0'*) all_match=1 ;; *) all_match=0 ;; esac
 while [ $# -gt 0 ]; do
     case "$1" in
         dev) dev=$2; shift 2 ;;
-        handle) shift 2 ;;
+        handle) handle=$2; shift 2 ;;
         classid) classid=$2; shift 2 ;;
         parent) parent=$2; shift 2 ;;
         rate) rate=$2; shift 2 ;;
