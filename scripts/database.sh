@@ -49,6 +49,7 @@ valid_file() {
         timers.conf) printf '%s/timers.conf\n' "$SCGKEG_DATA_DIR" ;;
         global.up.conf) printf '%s/global.up.conf\n' "$SCGKEG_DATA_DIR" ;;
         qos.devices.up) printf '%s/qos.devices.up\n' "$SCGKEG_DATA_DIR" ;;
+        analytics.devices) printf '%s/analytics.devices\n' "$SCGKEG_DATA_DIR" ;;
         settings|settings.conf) printf '%s/settings.conf\n' "$SCGKEG_CONFIG_DIR" ;;
         *) return 1 ;;
     esac
@@ -116,6 +117,7 @@ delete_value() {
     [ -f "$target" ] || return 0
     temp="${target}.new.$$"
     "$SCGKEG_AWK" -F'=' -v key="$2" '$1 != key' "$target" > "$temp" || return 1
+    "$SCGKEG_CHMOD" 0600 "$temp" 2>/dev/null || true
     "$SCGKEG_MV" -f "$temp" "$target" 2>/dev/null || return 1
     scgkeg_log "database value deleted: file=$1 key=$2"
 }
@@ -125,7 +127,7 @@ backup() {
     stamp=$(scgkeg_now)
     dir="$BACKUP_DIR/$stamp"
     "$SCGKEG_MKDIR" -p "$dir" || return 1
-    for file in global.conf devices.conf qos.devices settings.conf device.bind timers.conf global.up.conf qos.devices.up; do
+    for file in global.conf devices.conf qos.devices settings.conf device.bind timers.conf global.up.conf qos.devices.up analytics.devices; do
         target=$(valid_file "$file") || return 1
         [ -f "$target" ] && cp -f "$target" "$dir/$file" 2>/dev/null || true
     done
@@ -151,11 +153,12 @@ repair() {
     [ -d "$newest" ] || return 1
     [ -f "$newest/schema.version" ] || return 1
     [ "$("$SCGKEG_CAT" "$newest/schema.version" 2>/dev/null)" = "$SCHEMA_VERSION" ] || return 1
-    for file in global.conf devices.conf qos.devices settings.conf device.bind timers.conf global.up.conf qos.devices.up; do
+    for file in global.conf devices.conf qos.devices settings.conf device.bind timers.conf global.up.conf qos.devices.up analytics.devices; do
         source="$newest/$file"
         target=$(valid_file "$file") || return 1
         [ -f "$source" ] || continue
         cp -f "$source" "${target}.repair" 2>/dev/null || return 1
+        "$SCGKEG_CHMOD" 0600 "${target}.repair" 2>/dev/null || true
         "$SCGKEG_MV" -f "${target}.repair" "$target" 2>/dev/null || return 1
     done
     scgkeg_log "database repaired from backup: $newest"
@@ -171,6 +174,7 @@ migrate() {
             scgkeg_warn "unknown database schema: $current"
             backup >/dev/null 2>&1 || true
             printf '%s\n' "$SCHEMA_VERSION" > "${SCHEMA_FILE}.new" || return 1
+            "$SCGKEG_CHMOD" 0600 "${SCHEMA_FILE}.new" 2>/dev/null || true
             "$SCGKEG_MV" -f "${SCHEMA_FILE}.new" "$SCHEMA_FILE" 2>/dev/null || return 1
             ;;
     esac
