@@ -79,7 +79,7 @@ check_file_modes() {
         scripts/quotas.sh scripts/connectivity.sh \
         tests/mocks/ip tests/mocks/tc tests/mocks/iw tests/mocks/id \
         tests/mocks/getprop tests/mocks/uname tests/mocks/logcat \
-        tests/mocks/dmesg tests/mocks/ksud tests/mocks/ping; do
+        tests/mocks/dmesg tests/mocks/ksud tests/mocks/ping tests/mocks/settings; do
         [ -f "$ROOTDIR/$rel" ] || continue
         mode_checked=$((mode_checked + 1))
         mode=$(scgkeg_file_mode "$ROOTDIR/$rel" 2>/dev/null || true)

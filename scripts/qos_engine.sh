@@ -289,7 +289,7 @@ qos_snapshot_previous() (
 qos_rollback_log() (
     log_trigger="$1"; log_iface="$2"; log_requested="$3"; log_previous="$4"
     log_reason="$5"; log_baseline="$6"; log_after="$7"; log_ok="$8"
-    log_reason=$(printf '%s' "$log_reason" | tr '|\n' '  ' | "$SCGKEG_SED" 's/  */ /g')
+    log_reason=$(printf '%s' "$log_reason" | "$SCGKEG_TR" '|\n' '  ' | "$SCGKEG_SED" 's/  */ /g')
     log_line="$(scgkeg_now)|$log_trigger|$log_iface|$log_requested|$log_previous|$log_reason|$log_baseline|$log_after|$log_ok"
     printf '%s\n' "$log_line" >> "$ROLLBACK_LOG" 2>/dev/null || return 1
     log_temp="${ROLLBACK_LOG}.new.$$"
@@ -2578,7 +2578,7 @@ reconcile_ipv6() (
 # already open. The timestamp is wall-clock local time, like service.log.
 events_prune() (
     [ -f "$EVENTS_FILE" ] || return 0
-    count=$("$SCGKEG_WC" -l < "$EVENTS_FILE" 2>/dev/null | tr -d ' ' || true)
+    count=$("$SCGKEG_WC" -l < "$EVENTS_FILE" 2>/dev/null | "$SCGKEG_TR" -d ' ' || true)
     case "$count" in ''|*[!0-9]*) return 0 ;; esac
     [ "$count" -gt "$SCGKEG_EVENTS_MAX" ] || return 0
     temp="${EVENTS_FILE}.new.$$"
@@ -2927,7 +2927,7 @@ status() (
             !(tolower($1) in macs) { print }' 2>/dev/null || true)
     fi
     if [ -n "$v6_nopolicy" ]; then
-        printf 'IPv6: WARNING — %s client(s) with a global IPv6 address; IPv6 traffic is not shaped (IPv4 limits only)\n' "$(printf '%s\n' "$v6_nopolicy" | "$SCGKEG_WC" -l | tr -d ' ')"
+        printf 'IPv6: WARNING — %s client(s) with a global IPv6 address; IPv6 traffic is not shaped (IPv4 limits only)\n' "$(printf '%s\n' "$v6_nopolicy" | "$SCGKEG_WC" -l | "$SCGKEG_TR" -d ' ')"
         printf '%s\n' "$v6_nopolicy" | "$SCGKEG_SED" -n 's/^/  unshaped IPv6: /p'
     elif [ -n "$v6" ]; then
         printf 'IPv6: every known global IPv6 address belongs to a limited device (see coverage above)\n'
@@ -2953,7 +2953,7 @@ status() (
     # shows this status output (api.js getStatus), so the event is visible
     # there with no WebUI change.
     if [ -f "$EVENTS_FILE" ] && [ -s "$EVENTS_FILE" ]; then
-        ev_total=$("$SCGKEG_WC" -l < "$EVENTS_FILE" 2>/dev/null | tr -d ' ')
+        ev_total=$("$SCGKEG_WC" -l < "$EVENTS_FILE" 2>/dev/null | "$SCGKEG_TR" -d ' ')
         ev_open=$("$SCGKEG_AWK" -F'|' '$5 == "lost" { n++ } END { print n + 0 }' "$EVENTS_FILE" 2>/dev/null)
         printf 'Limit lost events: %s recorded (%s unresolved)\n' "${ev_total:-0}" "${ev_open:-0}"
         printf '  latest: %s\n' "$(latest_limit_event 2>/dev/null || true)"

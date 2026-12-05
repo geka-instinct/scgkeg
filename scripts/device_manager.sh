@@ -113,7 +113,7 @@ refresh() {
             # address instead of assuming one address per device.
             if [ "${family:-ipv4}" = "ipv6" ]; then
                 if scgkeg_ipv6_global "$ip" 2>/dev/null; then
-                    printf '%s|%s|%s\n' "$(printf '%s' "$mac" | tr 'A-Z' 'a-z')" \
+                    printf '%s|%s|%s\n' "$(printf '%s' "$mac" | "$SCGKEG_TR" 'A-Z' 'a-z')" \
                         "$(scgkeg_normalise_ipv6 "$ip" 2>/dev/null || printf '%s' "$ip")" \
                         "$now" >> "${TMP_FILE}.v6"
                 fi

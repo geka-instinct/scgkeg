@@ -1022,7 +1022,7 @@ scgkeg_ipv6_unshaped() {
 # client gains and loses addresses here, and the engine's follow pass
 # installs and removes filters to match it.
 scgkeg_ipv6_addrs_for_mac() {
-    mac=$(printf '%s' "${1:-}" | tr 'A-Z' 'a-z')
+    mac=$(printf '%s' "${1:-}" | "$SCGKEG_TR" 'A-Z' 'a-z')
     [ -n "$mac" ] || return 0
     [ -f "$SCGKEG_DATA_DIR/clients.snapshot" ] || return 0
     "$SCGKEG_AWK" -F'|' -v mac="$mac" '$5 == "ipv6" && tolower($2) == mac && $3 != "FAILED" && $3 != "INCOMPLETE" && tolower($1) ~ /^[23]/ { print tolower($1) }' \
@@ -1162,7 +1162,7 @@ scgkeg_ingress_has_ip6() {
 # address rotates.
 scgkeg_ipv6_coverage() {
     cov_iface="$1"
-    cov_mac=$(printf '%s' "${2:-}" | tr 'A-Z' 'a-z')
+    cov_mac=$(printf '%s' "${2:-}" | "$SCGKEG_TR" 'A-Z' 'a-z')
     [ -n "$cov_mac" ] || { printf 'none|\n'; return 0; }
     addrs=$(scgkeg_ipv6_addrs_for_mac "$cov_mac" 2>/dev/null || true)
     [ -n "$addrs" ] || { printf 'none|\n'; return 0; }
@@ -1183,10 +1183,10 @@ scgkeg_ipv6_coverage() {
     else
         cov_rc=$?
         if [ "$cov_rc" = "1" ]; then
-            printf 'unsupported|%s\n' "$(printf '%s\n' "$addrs" | tr '\n' ' ' | "$SCGKEG_SED" 's/ $//')"
+            printf 'unsupported|%s\n' "$(printf '%s\n' "$addrs" | "$SCGKEG_TR" '\n' ' ' | "$SCGKEG_SED" 's/ $//')"
             return 0
         fi
-        printf 'unknown|%s\n' "$(printf '%s\n' "$addrs" | tr '\n' ' ' | "$SCGKEG_SED" 's/ $//')"
+        printf 'unknown|%s\n' "$(printf '%s\n' "$addrs" | "$SCGKEG_TR" '\n' ' ' | "$SCGKEG_SED" 's/ $//')"
         return 0
     fi
     # The class (download) / prio (upload) the MAC's IPv4 policy uses.
