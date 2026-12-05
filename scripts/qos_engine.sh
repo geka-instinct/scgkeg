@@ -94,6 +94,10 @@ SCGKEG_EVENTS_MAX="${SCGKEG_EVENTS_MAX:-20}"
 OWNER_UP_FILE="$SCGKEG_DATA_DIR/qos.owner.up"
 POLICY_UP_FILE="$SCGKEG_DATA_DIR/global.up.conf"
 DEVICE_UP_FILE="$SCGKEG_DATA_DIR/qos.devices.up"
+# Recorded fq_codel capability: "supported=1|0" plus the epoch it was
+# probed at (see fq_codel_known_unsupported). Written only by a leaf
+# install attempt, never by a read.
+FQ_CODEL_FILE="$SCGKEG_DATA_DIR/qos.fq_codel"
 # Device limits belong to a device, not to an address: kind|mac|kbps|ip, where
 # ip is the address the limit is installed on right now ("-" while the device
 # is away). Reconcile moves the installed limit when the device gets a new IP.
@@ -123,6 +127,7 @@ capabilities() (
     printf 'root_handle=%s\n' "$SCGKEG_ROOT_HANDLE"
     printf 'global_class=1:%s\n' "$SCGKEG_GLOBAL_CLASS"
     printf 'tc_ingress=%s\n' "$SCGKEG_TC_HTB"
+    printf 'tc_fq_codel=%s\n' "$(fq_codel_capability_text)"
     printf 'upload_mode=ingress-police\n'
 )
 
@@ -268,6 +273,87 @@ clear_exclusive_root() (
     esac
 )
 
+# --- fq_codel leaf qdiscs ------------------------------------------------
+# The recorded capability from the last leaf install attempt: 1 when a
+# leaf installed and read back, 0 when the install failed, empty when no
+# leaf install has ever been attempted.
+fq_codel_recorded() (
+    [ -f "$FQ_CODEL_FILE" ] || return 1
+    scgkeg_get_config "$FQ_CODEL_FILE" supported 2>/dev/null
+)
+
+# 1 when fq_codel leaves are known supported, 0 when known unsupported,
+# "unknown" before any leaf install has probed the kernel.
+fq_codel_capability_text() (
+    [ "${SCGKEG_FQ_CODEL_OVERRIDE:-}" = "1" ] && { printf '1\n'; return 0; }
+    [ "${SCGKEG_FQ_CODEL_OVERRIDE:-}" = "0" ] && { printf '0\n'; return 0; }
+    recorded=$(fq_codel_recorded 2>/dev/null || true)
+    [ -n "$recorded" ] && printf '%s\n' "$recorded" || printf 'unknown\n'
+)
+
+# True when the kernel is known not to support fq_codel: forced by
+# SCGKEG_FQ_CODEL_OVERRIDE=0, or a recorded negative probed less than
+# SCGKEG_FQ_CODEL_REPROBE_SECONDS ago. A negative older than that is
+# re-probed, so a kernel that gains fq_codel later does not stay
+# leaf-less forever. A record without a usable timestamp is trusted:
+# the safe direction is to skip a doomed install, not to retry it.
+fq_codel_known_unsupported() (
+    [ "${SCGKEG_FQ_CODEL_OVERRIDE:-}" = "0" ] && return 0
+    [ "${SCGKEG_FQ_CODEL_OVERRIDE:-}" = "1" ] && return 1
+    recorded=$(fq_codel_recorded 2>/dev/null || true)
+    [ "$recorded" = "0" ] || return 1
+    probed=$(scgkeg_get_config "$FQ_CODEL_FILE" ts 2>/dev/null || true)
+    scgkeg_valid_uint "$probed" || return 0
+    now=$(scgkeg_now 2>/dev/null || true)
+    scgkeg_valid_uint "$now" || return 0
+    [ $((now - probed)) -lt "$SCGKEG_FQ_CODEL_REPROBE_SECONDS" ]
+)
+
+# Record the outcome of a leaf install attempt. A positive never ages
+# out, so it is only written when it changes; a negative is always
+# rewritten, so a failed re-probe refreshes its timestamp instead of
+# leaving a stale record that forces an install attempt on every apply.
+record_fq_codel_capability() (
+    value="$1"
+    current=$(fq_codel_recorded 2>/dev/null || true)
+    [ "$current" = "$value" ] && [ "$value" = "1" ] && return 0
+    scgkeg_atomic_write "$FQ_CODEL_FILE" "supported=$value
+ts=$(scgkeg_now)" || true
+)
+
+# Attach the fq_codel leaf under one HTB class. Best-effort and never
+# fatal: a kernel without fq_codel leaves the class working without a
+# leaf, and the missing capability is recorded so later applies skip the
+# attempt instead of retrying it. `qdisc replace` with an explicit
+# handle installs or replaces in place, so a repeated apply leaves
+# exactly one leaf per class.
+ensure_leaf_fq_codel() (
+    leaf_iface="$1"
+    leaf_class="$2"
+    # Resolve here, not via the caller's copy: SCGKEG_TC_HTB is set by
+    # scgkeg_tc_resolve in the subshell that called it, and the tc reads
+    # reconcile does before this one all ran in their own subshells, so
+    # the flag is empty here unless this function resolves it itself.
+    scgkeg_tc_resolve 2>/dev/null || return 0
+    [ "$SCGKEG_TC_HTB" = "1" ] || return 0
+    scgkeg_valid_iface "$leaf_iface" || return 0
+    # The leaf hangs off the class: without the class there is nothing to
+    # attach to, and a failed install here would wrongly record the kernel
+    # as fq_codel-less (a restore that just failed to rebuild the class).
+    [ -n "$(scgkeg_class_line "$leaf_iface" "$leaf_class" 2>/dev/null || true)" ] || return 0
+    scgkeg_leaf_fq_codel_ok "$leaf_iface" "$leaf_class" 2>/dev/null && return 0
+    fq_codel_known_unsupported && return 0
+    handle=$(scgkeg_leaf_handle_for "$leaf_class")
+    if scgkeg_tc qdisc replace dev "$leaf_iface" parent "$leaf_class" handle "$handle" fq_codel 2>/dev/null && \
+        scgkeg_leaf_fq_codel_ok "$leaf_iface" "$leaf_class" 2>/dev/null; then
+        record_fq_codel_capability 1
+    else
+        record_fq_codel_capability 0
+        scgkeg_log "fq_codel leaf not available on $leaf_iface (class $leaf_class works without one)"
+    fi
+    return 0
+)
+
 apply_root_htb() (
     iface="$1"
     kbps="$2"
@@ -322,6 +408,10 @@ apply_root_htb() (
         write_error "verification failed: default class 1:$SCGKEG_GLOBAL_CLASS on $iface is not ${kbps}kbit"
         return 1
     fi
+    # The default class carries the leaf too: unmatched traffic gets the
+    # AQM, not just the devices with their own class. The total class
+    # (1:1) is an interior class, not a leaf, so it gets none.
+    ensure_leaf_fq_codel "$iface" "1:$SCGKEG_GLOBAL_CLASS"
     return 0
 )
 
@@ -949,6 +1039,13 @@ apply_device() (
         fi
     fi
 
+    # The leaf is best-effort: a kernel without fq_codel still shapes
+    # through the class, so this runs after every verification and can
+    # never fail the apply. A 1 kbit/s soft-block class gets a leaf like
+    # any other: HTB still enforces the rate, the leaf only manages the
+    # queue inside it.
+    ensure_leaf_fq_codel "$iface" "$classid"
+
     temp="${DEVICE_FILE}.new.$$"
     if [ -f "$DEVICE_FILE" ]; then
         "$SCGKEG_AWK" -F'|' -v ip="$address" '$1 != ip' "$DEVICE_FILE" > "$temp" 2>/dev/null || : > "$temp"
@@ -978,6 +1075,7 @@ reapply_devices() (
         scgkeg_tc filter del dev "$iface" parent "$SCGKEG_ROOT_HANDLE" prio "${dclass#1:}" u32 2>/dev/null || true
         scgkeg_tc filter add dev "$iface" parent "$SCGKEG_ROOT_HANDLE" protocol ip \
             prio "${dclass#1:}" u32 match ip dst "$dip"/32 flowid "$dclass" 2>/dev/null || true
+        ensure_leaf_fq_codel "$iface" "$dclass"
     done < "$DEVICE_FILE"
     return 0
 )
@@ -1303,6 +1401,15 @@ reconcile() (
         fi
     fi
 
+    # A missing leaf is restored without rebuilding the tree: the classes
+    # and filters are fine, only the AQM is gone. Best-effort, like the
+    # install: a kernel without fq_codel simply stays leaf-less, and the
+    # read-back inside ensure_leaf_fq_codel means a matching tree costs
+    # no tc write at all.
+    if [ "$(scgkeg_root_qdisc_kind "$active" 2>/dev/null || true)" = "htb" ] && is_owned_root "$active"; then
+        ensure_leaf_fq_codel "$active" "1:$SCGKEG_GLOBAL_CLASS"
+    fi
+
     # Move device limits whose device changed address before they are verified.
     rebind_devices "$active"
 
@@ -1317,6 +1424,7 @@ reconcile() (
             [ -n "$dclass" ] || continue
             [ "$dif" = "$active" ] || continue
             if device_state_ok "$active" "$dip" "$dclass" "$dkbps"; then
+            ensure_leaf_fq_codel "$active" "$dclass"
                 clear_limit_lost device "ip=$dip "
                 continue
             fi
@@ -1325,11 +1433,13 @@ reconcile() (
                 record_limit_lost device repair-failed "ip=$dip class=$dclass rate=${dkbps}kps"
                 continue
             fi
+            ensure_leaf_fq_codel "$active" "$dclass"
             # Delete-then-add: a bare `filter replace` stacks a new node
             # per repair cycle instead of replacing the lost one.
             scgkeg_tc filter del dev "$active" parent "$SCGKEG_ROOT_HANDLE" prio "${dclass#1:}" u32 2>/dev/null || true
             scgkeg_tc filter add dev "$active" parent "$SCGKEG_ROOT_HANDLE" protocol ip \
                 prio "${dclass#1:}" u32 match ip dst "$dip"/32 flowid "$dclass" 2>/dev/null || true
+            ensure_leaf_fq_codel "$active" "$dclass"
             if device_state_ok "$active" "$dip" "$dclass" "$dkbps"; then
                 record_limit_lost device device-policy-lost "ip=$dip class=$dclass rate=${dkbps}kps"
                 scgkeg_log "device policy restored: ip=$dip class=$dclass rate=${dkbps}kps iface=$active"
@@ -1405,6 +1515,17 @@ status() (
         scgkeg_tc class show dev "$active" 2>/dev/null | "$SCGKEG_SED" -n '1,20p'
         printf 'Filters:\n'
         scgkeg_tc filter show dev "$active" parent "$SCGKEG_ROOT_HANDLE" 2>/dev/null | "$SCGKEG_SED" -n '1,20p'
+        if [ "$live_kind" = "htb" ]; then
+            leaf_count=$(scgkeg_fq_codel_leaf_count "$active" 2>/dev/null || true)
+            if [ "$(fq_codel_recorded 2>/dev/null || true)" = "0" ] || \
+                [ "${SCGKEG_FQ_CODEL_OVERRIDE:-}" = "0" ]; then
+                printf 'Leaf qdiscs: none (fq_codel is not supported by this kernel; classes work without one)\n'
+            elif [ "${leaf_count:-0}" -gt 0 ]; then
+                printf 'Leaf qdiscs: %s fq_codel leaf(s) under HTB classes\n' "$leaf_count"
+            else
+                printf 'Leaf qdiscs: none installed yet\n'
+            fi
+        fi
         edups=$(scgkeg_egress_duplicates "$active" 2>/dev/null || true)
         # shellcheck disable=SC2086
         for line in $edups; do

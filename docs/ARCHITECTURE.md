@@ -70,7 +70,9 @@ Single hierarchy, one code path:
 ```
 root 1: htb default 10
   1:10    global limit       htb rate <kbps>kbit ceil <kbps>kbit
+            fq_codel 10:     leaf AQM under the default class
   1:1xx   per-device limits  htb rate <kbps>kbit ceil <kbps>kbit
+            fq_codel <xx>:   leaf AQM under each device class
           filter parent 1: protocol ip prio <xx> u32 match ip dst <ip>/32 flowid 1:<xx>
 ```
 
@@ -81,6 +83,41 @@ collided.
 When only BusyBox `tc` is available the engine installs a TBF root instead and
 refuses per-device shaping with a message naming the missing capability. A
 static iproute2 binary in `bin/tc` takes precedence over `/system/bin/tc`.
+
+### fq_codel leaf qdiscs (v2.0.0, V2-D)
+
+Every HTB class carries a fq_codel leaf, so the queue that builds up under a
+limit is managed by an AQM instead of growing unbounded (the v1.3.3-mv1
+diagnostic showed ~182 KB HTB backlog / ~1.6 s queueing at 880 kbit/s with no
+leaf). The old module attached fq_codel only to the default class, so only
+unmatched traffic benefited; here the default class (`1:10`) and every
+per-device class (`1:1xx`) get one. The total class (`1:1`) is an interior
+class, not a leaf, so it gets none.
+
+- **Install.** `tc qdisc replace dev <if> parent 1:<minor> handle <minor>:
+  fq_codel`, right after the class is installed and verified. `replace`
+  with an explicit handle installs or replaces in place, so a repeated
+  apply leaves exactly one leaf per class — unlike a u32 `filter replace`
+  without a handle, which stacks nodes.
+- **Capability gate.** The leaf is best-effort and never fails the apply:
+  on a kernel without fq_codel the class still shapes without one. The
+  outcome of a leaf install attempt is recorded in `data/qos.fq_codel`
+  (`supported=1|0` plus the probe epoch); a negative is trusted for a day
+  (`SCGKEG_FQ_CODEL_REPROBE_SECONDS`, default 86400) and then re-probed,
+  so a kernel that gains fq_codel later does not stay leaf-less forever.
+  `doctor.sh` reports it (`fq-codel`), `qos_engine.sh status` prints the
+  leaf count, and `capabilities` prints `tc_fq_codel=1|0|unknown`.
+- **Verification.** The leaf is read back from `tc qdisc show`
+  (`scgkeg_leaf_fq_codel_ok`); a failed install is logged, not reported
+  as an error, because the class still works.
+- **Reconcile.** A missing leaf is restored without rebuilding the tree:
+  `reconcile` checks the leaf on the default class and on every device
+  class whose class and filter are already correct.
+- **Soft-block.** A 1 kbit/s soft-block class gets a leaf like any other:
+  HTB still enforces the rate, the leaf only manages the queue inside it.
+- **Tuning.** Leaf parameters are the kernel defaults (target 5 ms,
+  interval 100 ms); nothing is tuned yet, and the latency-under-load
+  improvement is unproven on device.
 
 ### Ownership model
 
@@ -151,6 +188,7 @@ expiry, finds nothing due and is a no-op; it never re-arms itself.
 | `data/devices.conf` | `id\|ip\|mac\|state\|iface\|policy\|quota\|last_seen` |
 | `data/qos.devices` | `ip\|kbps\|classid\|iface\|ts` |
 | `data/qos.owner` | `iface`, `root`, `kind` |
+| `data/qos.fq_codel` | `supported`, `ts` of the last leaf-probe outcome |
 | `data/qos.error` | last failure message |
 | `data/qos.events` | `timestamp\|scope\|reason\|detail\|state`, last 20 limit-loss events (V2-K) |
 | `data/clients.snapshot` | `ip\|mac\|state\|iface\|family` |

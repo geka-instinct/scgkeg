@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **fq_codel leaf qdiscs under every HTB class (V2-D).** The module shaped
+  with HTB but attached no AQM leaf, so queues could grow unbounded under
+  load (the v1.3.3-mv1 diagnostic showed ~182 KB HTB backlog / ~1.6 s
+  queueing at 880 kbit/s). The default class (`1:10`) and every per-device
+  class (`1:1xx`) now get a `fq_codel` leaf (`tc qdisc replace dev <if>
+  parent 1:<minor> handle <minor>: fq_codel`), verified by read-back from
+  `tc qdisc show`. The old module attached fq_codel only to the default
+  class, so only unmatched traffic benefited. Installation is
+  capability-gated: on a kernel without fq_codel the class still works
+  without a leaf, the apply never fails, and the outcome is recorded in
+  `data/qos.fq_codel` (a negative is re-probed after a day) and reported
+  by `doctor.sh` (`fq-codel`), `qos_engine.sh status` (leaf count) and
+  `capabilities` (`tc_fq_codel=1|0|unknown`). Reconcile restores a missing
+  leaf without rebuilding the tree, and a repeated apply leaves exactly
+  one leaf per class (`qdisc replace` with an explicit handle replaces in
+  place). Leaf parameters are the kernel defaults (target 5 ms, interval
+  100 ms). On-device verification is pending (device testing is paused).
 ## v1.4.0
 
 ### Added
