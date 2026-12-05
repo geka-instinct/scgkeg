@@ -1599,6 +1599,7 @@ scgkeg_upload_limit_line() {
             ;;
     esac
     return 0
+}
 # --- fq_codel leaf qdiscs ------------------------------------------------
 # Every HTB class this module installs (the default class 1:10 and each
 # per-device class 1:1xx) gets a fq_codel leaf qdisc, so the queue that
