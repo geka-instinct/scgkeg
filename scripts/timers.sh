@@ -110,7 +110,7 @@ expire_log() {
     scgkeg_log "$*"
     data_log="${SCGKEG_LOG_DIR:-}/scgkeg.log"
     [ -n "$data_log" ] && [ "${SCGKEG_LOG_FILE:-}" != "$data_log" ] && \
-        printf '[%s] %s\n' "$("$SCGKEG_DATE" '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" "$*" >> "$data_log" 2>/dev/null || true
+        printf '[%s] %s\n' "$("$SCGKEG_DATE" -u '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" "$*" >> "$data_log" 2>/dev/null || true
 }
 
 existing_previous() {

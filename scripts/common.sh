@@ -326,8 +326,12 @@ scgkeg_rotate_log() {
 }
 
 scgkeg_log() {
+    # Time base (C-C12): all timestamps are UTC, all day boundaries are UTC
+    # (see docs/ARCHITECTURE.md "Time base"). `date -u` is supported by
+    # toybox, GNU and BusyBox date. Local time used to be logged here while
+    # scgkeg_epoch_ymd() and analytics today() disagreed near midnight.
     scgkeg_init_state >/dev/null 2>&1 || true
-    printf '[%s] %s\n' "$("$SCGKEG_DATE" '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" "$*" \
+    printf '[%s] %s\n' "$("$SCGKEG_DATE" -u '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" "$*" \
         >> "$SCGKEG_LOG_FILE" 2>/dev/null || true
     scgkeg_rotate_log
 }

@@ -338,6 +338,20 @@ applies are counted, and a device that changes MAC appears as a new device.
 Weeks are computed by pure awk date arithmetic (the inverse of
 `scgkeg_epoch_ymd`), since Android's toybox `date` has no portable
 day-of-week option.
+## Time base
+
+All timestamps are UTC; all day boundaries are UTC.
+
+Log lines (`scgkeg_log`, the lifecycle scripts' `log()`, the timer expiry
+log), `analytics.sh today()`, the doctor's log-error check and `fmt_epoch`
+all use the same UTC day, defined once by `scgkeg_epoch_ymd()` (UTC by
+arithmetic — toybox `date` has no portable epoch-to-day option). Before this
+unification the logs used local time while the day boundaries were UTC, so
+near midnight the components disagreed: an event at 00:30 local (UTC+2) was
+logged under the local date but belonged to the previous UTC day, and
+analytics folded it into the wrong day. There is no timezone configuration
+option; on the reference device (UTC+2) log timestamps now read two hours
+earlier than before, which is the fix, not a regression.
 ## Quotas (V2-B, unreleased)
 
 Daily quotas per device, MAC-keyed (`data/quotas.conf` + `data/quotas.state`;

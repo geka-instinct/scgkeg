@@ -51,11 +51,12 @@ if [ -z "$BOOT_DATE" ] && [ -x "$KSU_BUSYBOX" ]; then
 fi
 unset _date_path _bb_applet
 
-# Timestamp for log lines: the resolved `date`, or "no-date" when none exists.
+# Timestamp for log lines (UTC, C-C12): the resolved `date`, or "no-date"
+# when none exists.
 boot_stamp() {
     if [ -n "$BOOT_DATE" ]; then
         # shellcheck disable=SC2086 # BOOT_DATE may be "busybox date"
-        $BOOT_DATE '+%Y-%m-%d %H:%M:%S' 2>/dev/null || printf 'no-date\n'
+        $BOOT_DATE -u '+%Y-%m-%d %H:%M:%S' 2>/dev/null || printf 'no-date\n'
     else
         printf 'no-date\n'
     fi
