@@ -1504,8 +1504,23 @@ ingress_device_single() (
     [ -n "$rate" ] && [ "$rate" = "$kbps" ] || return 1
     scgkeg_set_ingress_parent "$iface"
     # shellcheck disable=SC2086
-    scgkeg_tc filter show dev "$iface" $SCGKEG_INGRESS_PARENT 2>/dev/null | \
-        "$SCGKEG_GREP" -q "src $address"
+    listing=$(scgkeg_tc filter show dev "$iface" $SCGKEG_INGRESS_PARENT 2>/dev/null | scgkeg_strip_noise)
+    [ -n "$listing" ] || return 1
+    # tc prints a u32 match as hex unless pretty mode (-p) is on, so the
+    # old plain-text `src <dotted>` never appears on a real device and
+    # this check always failed there — reconcile re-installed the filter
+    # every cycle. Accept both forms, compared as exact fields so
+    # 10.0.0.1 cannot match 10.0.0.10: the pretty `src <dotted>/32`
+    # and the hex `match <hex>/ffffffff` (hex via scgkeg_ipv4_hex).
+    hex=$(scgkeg_ipv4_hex "$address" 2>/dev/null) || return 1
+    printf '%s\n' "$listing" | "$SCGKEG_AWK" -v addr="$address" -v hex="$hex" '
+        {
+            for (i = 1; i < NF; i++) {
+                if ($i == "src" && $(i+1) == addr "/32") found = 1
+                if ($i == "match" && tolower($(i+1)) == hex "/ffffffff") found = 1
+            }
+        }
+        END { exit found ? 0 : 1 }'
 )
 
 apply_global_up() (

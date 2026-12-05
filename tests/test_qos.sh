@@ -132,6 +132,32 @@ before=$(calls)
 run_script qos_engine.sh reconcile >/dev/null 2>&1
 assert_eq "$(calls)" "$before" "reconcile leaves a matching upload policy alone"
 
+# --- reconcile recognises a device upload filter in tc's hex form --------
+# Real tc prints a u32 match as hex unless pretty mode is on
+# (`match c0a82b05/ffffffff at 16`), never `src 192.168.43.5`. The old
+# verification grepped for the plain-text form, so on a real device it
+# always failed and reconcile re-installed the filter every cycle
+# (WARNING every 30 s). Rewrite the stored listing in the real-tc hex
+# form and confirm reconcile leaves it alone.
+grep -v "192.168.43.5\|192.168.43.6" "$TC_STATE/ingressfilters.wlan1" > "$TC_STATE/f.new" 2>/dev/null; mv "$TC_STATE/f.new" "$TC_STATE/ingressfilters.wlan1"
+cat >> "$TC_STATE/ingressfilters.wlan1" <<'EOF'
+filter protocol ip pref 10 u32 chain 0
+filter protocol ip pref 10 u32 fh 800::800 order 2048 key ht 800 bkt 0 terminal flowid 1:10
+  match c0a82b05/ffffffff at 16
+  action order 1: police 0x1 rate 128Kbit burst 1599b mtu 2Kb action drop overhead 0b
+  ref 1 bind 1
+filter protocol ip pref 11 u32 chain 0
+filter protocol ip pref 11 u32 fh 800::800 order 2048 key ht 800 bkt 0 terminal flowid 1:11
+  match c0a82b06/ffffffff at 16
+  action order 1: police 0x1 rate 64Kbit burst 799b mtu 2Kb action drop overhead 0b
+  ref 1 bind 1
+EOF
+rm -f "$SCGKEG_LOG_FILE"
+before=$(calls)
+run_script qos_engine.sh reconcile >/dev/null 2>&1
+assert_eq "$(calls)" "$before" "reconcile leaves a hex-form upload filter alone"
+assert_not_contains "$(cat "$SCGKEG_LOG_FILE" 2>/dev/null)" "WARNING" "no warning for a recognised hex-form filter"
+
 run_script qos_engine.sh remove-device-up 192.168.43.5 >/dev/null 2>&1 && pass "remove-device-up succeeds" || fail "remove-device-up reported failure on success"
 assert_not_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "192.168.43.5" "device upload filter removed"
 assert_eq "$(wc -l < "$STATE/data/qos.devices.up" | tr -d ' ')" "1" "upload record removed"
