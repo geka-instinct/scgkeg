@@ -7,7 +7,7 @@
 #
 # Modelled device variation (C-C2, audit §17) is driven by marker/seed files
 # under $TC_STATE, placed there by tests/fixtures/<name>/tcstate/:
-#   tc-version    `tc -V` output (default: iproute2-ss171113)
+#   tc-version    `tc -V` output (default: tc utility, iproute2-ss171113)
 #   stats-order   `old` or `new`: the two shapes of `tc -s` output. `old` is
 #                 what iproute2-ss171113 on a 4.14 kernel prints (a `Sent`
 #                 line only); `new` adds the `rate ... backlog ...` line
@@ -77,9 +77,12 @@ while [ $# -gt 0 ]; do
 done
 
 # `tc -V`: the version string a fixture seeds, or the reference device's.
+# The seed file holds the RAW `tc -V` output ("tc utility, ..."), exactly
+# what real iproute2 prints — discovery records it verbatim in
+# tc_version_raw, so a bare snapshot token here would lose the prefix.
 case "$obj" in
     -V|--version)
-        if [ -f "$state/tc-version" ]; then cat "$state/tc-version"; else printf 'iproute2-ss171113\n'; fi
+        if [ -f "$state/tc-version" ]; then cat "$state/tc-version"; else printf 'tc utility, iproute2-ss171113\n'; fi
         exit 0
         ;;
 esac
@@ -114,12 +117,6 @@ ingress_parent() {
 }
 
 case "$obj:$action" in
-    -V:)
-        # `tc -V` prints the iproute2 snapshot version (the reference
-        # device's tc reports iproute2-ss171113).
-        printf 'tc utility, iproute2-ss171113\n'
-        exit 0
-        ;;
     qdisc:show)
         if [ -z "$dev" ]; then printf 'qdisc noqueue 0: root\n'; exit 0; fi
         if [ -f "$state/qdisc.$dev" ]; then cat "$state/qdisc.$dev"; else printf 'qdisc fq_codel 0: root refcnt 2 limit 10240p\n'; fi
