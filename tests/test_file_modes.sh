@@ -73,7 +73,7 @@ staged_boot_ok() {
 # A clean installed root passes, and the doctor names the counts.
 doc=$(staged_doctor 2>&1); rc=$?
 assert_eq "$rc" "0" "doctor passes on a clean installed root"
-assert_contains "$doc" "OK   file-modes: 30 executable(s) at 0755" "doctor counts the executables it checked"
+assert_contains "$doc" "OK   file-modes: 32 executable(s) at 0755" "doctor counts the executables it checked"
 assert_contains "$doc" "OK   state-modes: 11 state path(s) at 0700/0600" "doctor counts the state paths it checked"
 
 # A file that is not shipped (build.sh) is skipped when absent, not failed.
@@ -95,7 +95,7 @@ assert_not_contains "$doc" "OK   file-modes:" "no clean bill of health while a m
 # The boot repair puts it right again.
 staged_boot_ok
 assert_eq "$(stat -c %a "$STAGE/scripts/diag_export.sh")" "755" "boot repair restores 0755 on diag_export.sh"
-assert_contains "$(cat "$MST/log/boot.log" 2>/dev/null)" "permission repair: ensured 0755 on 30 executable(s), 0600 on 4 state file(s)" "boot repair logs what it ensured"
+assert_contains "$(cat "$MST/log/boot.log" 2>/dev/null)" "permission repair: ensured 0755 on 32 executable(s), 0600 on 4 state file(s)" "boot repair logs what it ensured"
 doc=$(staged_doctor 2>&1); rc=$?
 assert_eq "$rc" "0" "doctor passes after the boot repair"
 
