@@ -9,7 +9,7 @@ set -u
 write_fixtures
 D="$STATE/data"; mkdir -p "$D" "$STATE/config" "$STATE/run" "$STATE/log"
 
-# write_probe VERDICT FRACTION POLICE_BYTES TX_BYTES SIGNATURE REASON [IPV6] [KBPS]
+# write_probe VERDICT FRACTION POLICE_BYTES RX_BYTES SIGNATURE REASON [IPV6] [KBPS]
 write_probe() {
     {
         printf 'verdict=%s\n' "$1"
@@ -19,7 +19,7 @@ write_probe() {
         printf 'pref=999\n'
         printf 'window=30\n'
         printf 'police_bytes=%s\n' "$3"
-        printf 'iface_tx_bytes=%s\n' "$4"
+        printf 'iface_rx_bytes=%s\n' "$4"
         printf 'upstream_bytes=420000\n'
         printf 'police_dropped=10\n'
         printf 'police_nodes=1\n'
