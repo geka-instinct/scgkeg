@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+### Added
+
+- **Doctor checks file modes, and boot repairs them (V2-I).** The connector
+  stripped the exec bit from `diag_export.sh` (found at 644 on device
+  2026-12-04) and nothing caught it, because `doctor.sh check_files` only
+  tested presence. The doctor now has two mode checks: `file-modes` expects
+  0755 for every file the module must execute (module-root scripts,
+  `scripts/*.sh`, `bin/tc` when present, and `build.sh` / `tests/mocks/*`
+  when present — the last two are not shipped in the zip, so an installed
+  module never fails on them), and `state-modes` expects 0700 for the state
+  directories and 0600 for the state files the module itself guarantees. A
+  wrong mode is a failure naming the file and the expected/actual mode; a
+  mode that cannot be read at all (no usable `stat` or `ls`) is a warning.
+  Modes are read by the new `scgkeg_file_mode` helper in `common.sh`
+  (`stat -c %a`, with `ls -ld` parsing as the fallback).
+- **Boot permission repair.** `post-fs-data.sh` now ensures the module's
+  modes once per boot: 0755 on its executables, 0600 on the known state
+  files, 0700 on the state directories, and logs the result to `boot.log`.
+  This is a bounded boot action, not a background permission service:
+  nothing re-runs, nothing outside the module dir and the state dir is
+  touched, and `chmod` is idempotent, so a second run changes nothing.
+  `database.sh` now also chmods 0600 on the write paths that did not
+  (`delete`, `repair`, the schema rewrite in `migrate`), so the 0600 the
+  doctor enforces holds on every write, not just on `set`.
 ### Fixed
 
 - **The offload guard now says why it failed.** Diagnostic `scgkeg-diag-20261204-114309` showed one bare warning — "could not disable tethering hardware offload" — with no way to tell whether the `settings` read, the write or the read-back had failed: both commands discarded their output. `offload.sh ensure` now captures the `settings get`/`put` exit status and output, and the warning carries the observed value, the put result and the read-back result; the success line records the observed value too, and `data/offload.changed` records the value that was set (the diag had no change record at all).

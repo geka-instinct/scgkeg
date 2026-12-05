@@ -19,7 +19,8 @@ verify. Four rules drive every component:
 
 ```
 KernelSU / KernelSU-Next
-   post-fs-data.sh   state directories, schema marker, stale lock cleanup
+   post-fs-data.sh   state directories, schema marker, stale lock cleanup,
+                     boot permission repair (V2-I)
    service.sh        single supervisor, 30 s cycle, log rotation
    uninstall.sh      stop, owned-rule cleanup, remove state
    action.sh         runs doctor.sh (module Action button)
@@ -221,6 +222,45 @@ capability, tc rejection, verification mismatch and corrupt state all produce a
 non-zero exit, a message on stderr, a line in `data/qos.error` and a UI notice.
 The supervisor contains worker failures by running each worker as a separate
 process.
+
+## File modes (v2.0.0 V2-I)
+
+A stripped exec bit is silent until something tries to run the file: the
+connector stripped the bit from `diag_export.sh` (found at 644 on device
+2026-12-04) and nothing caught it, because `doctor.sh check_files` only
+tested presence. Two halves now cover it:
+
+- `doctor.sh` checks modes as content, not presence. `file-modes` expects
+  0755 for every file the module must execute (module-root scripts,
+  `scripts/*.sh`, `bin/tc` when present, and `build.sh` / `tests/mocks/*`
+  when present — the last two are not shipped in the zip, so an installed
+  module never fails on them). `state-modes` expects 0700 for the state
+  directories and 0600 for the state files the module itself guarantees
+  (`schema.version`, `settings.conf`, `global.conf`, `devices.conf`,
+  `qos.devices`, `device.bind`, `timers.conf`, `global.up.conf`,
+  `qos.devices.up`, `run/module_root`, the log file). A wrong mode is a
+  failure naming the file and both modes; a mode that cannot be read at all
+  (no usable `stat` or `ls`) is a warning. Modes are read by
+  `scgkeg_file_mode` in `common.sh` (`stat -c %a`, with `ls -ld` parsing as
+  the fallback).
+- `post-fs-data.sh` repairs modes once per boot: 0755 on the module's
+  executables, 0600 on the known state files, 0700 on the state directories.
+  It is a bounded boot action, not a background service — nothing re-runs,
+  nothing outside the module dir and the state dir is touched, and `chmod`
+  is idempotent, so a second run changes nothing. The repair is logged to
+  `boot.log`.
+
+State files stay 0600 on every write path: `database.sh` chmods its temp
+file before the rename in `set`, `delete` and `repair`, and the schema
+rewrite in `migrate`; `qos_engine.sh`, `timers.sh` and `offload.sh` run
+under `umask 077`; `post-fs-data.sh` and `scgkeg_init_state` force 0700 /
+0600 at creation.
+
+Testing note: git stores every file at 644 and `build.sh` sets 0755 at
+package time, so a source checkout genuinely has the wrong modes. The test
+harness sets `SCGKEG_DOCTOR_CHECK_MODES=0` so the doctor can run against the
+checkout; `tests/test_file_modes.sh` stages a fake installed module root
+and runs the checks there with the checks enabled.
 
 ## Extension points
 

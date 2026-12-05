@@ -161,6 +161,53 @@ SCGKEG_KILL="${SCGKEG_KILL:-$(find_cmd kill /system/bin/kill)}"
 # shellcheck disable=SC2209 # kill is the fallback command name
 scgkeg_cmd_usable "$SCGKEG_KILL" || SCGKEG_KILL=kill
 SCGKEG_IW="${SCGKEG_IW:-$(find_cmd iw /system/bin/iw)}"
+SCGKEG_STAT="${SCGKEG_STAT:-$(find_cmd stat /system/bin/stat)}"
+SCGKEG_LS="${SCGKEG_LS:-$(find_cmd ls /system/bin/ls)}"
+
+# scgkeg_file_mode FILE — print the octal mode of FILE (e.g. 755), or print
+# nothing and return 1 when the mode cannot be read. stat -c %a first (GNU
+# and BusyBox both support it); `ls -ld` permission-string parsing as the
+# fallback for a system without stat. Used by the doctor file-mode checks
+# (V2-I); the boot repair in post-fs-data.sh chmods unconditionally instead,
+# so it does not need this helper.
+scgkeg_file_mode() {
+    mode_file=${1:-}
+    [ -n "$mode_file" ] && [ -e "$mode_file" ] || return 1
+    if scgkeg_cmd_usable "$SCGKEG_STAT"; then
+        mode_out=$("$SCGKEG_STAT" -c %a "$mode_file" 2>/dev/null || true)
+        case "$mode_out" in
+            ''|*[!0-7]*) ;;
+            *) printf '%s\n' "$mode_out"; return 0 ;;
+        esac
+    fi
+    if scgkeg_cmd_usable "$SCGKEG_LS"; then
+        mode_perm=$("$SCGKEG_LS" -ld "$mode_file" 2>/dev/null | "$SCGKEG_AWK" '{ print $1 }' 2>/dev/null || true)
+        case "$mode_perm" in
+            ??????????)
+                # Drop the file-type character; fold setuid/setgid/sticky
+                # into the plain exec bit they stand for, then convert each
+                # rwx triplet to its octal digit.
+                mode_perm=$(printf '%s' "$mode_perm" | "$SCGKEG_SED" 's/s/x/g; s/S/-/g; s/t/x/g; s/T/-/g' 2>/dev/null || true)
+                mode_octal=$(printf '%s' "$mode_perm" | "$SCGKEG_AWK" '{
+                    s = substr($0, 2)
+                    out = ""
+                    for (g = 0; g < 3; g++) {
+                        v = 0
+                        if (substr(s, g*3+1, 1) == "r") v += 4
+                        if (substr(s, g*3+2, 1) == "w") v += 2
+                        if (substr(s, g*3+3, 1) == "x") v += 1
+                        out = out v
+                    }
+                    print out
+                }' 2>/dev/null || true)
+                case "$mode_octal" in
+                    ???) printf '%s\n' "$mode_octal"; return 0 ;;
+                esac
+                ;;
+        esac
+    fi
+    return 1
+}
 # Detacher for the timer waker (timers.sh): `nohup` if present, else the bare
 # name, in which case the spawn falls back to a plain background launch.
 SCGKEG_NOHUP="${SCGKEG_NOHUP:-$(find_cmd nohup nohup)}"
