@@ -186,7 +186,7 @@ probe_signature() {
     _sg_kbps=$(probe_configured_kbps)
     _sg_devices=0
     if [ -f "$SCGKEG_DATA_DIR/qos.devices.up" ]; then
-        _sg_devices=$("$SCGKEG_WC" -l < "$SCGKEG_DATA_DIR/qos.devices.up" 2>/dev/null | tr -d ' ')
+        _sg_devices=$("$SCGKEG_WC" -l < "$SCGKEG_DATA_DIR/qos.devices.up" 2>/dev/null | "$SCGKEG_TR" -d ' ')
     fi
     [ -n "$_sg_devices" ] || _sg_devices=0
     printf '%s|%s|%s|%s\n' "$_sg_iface" "$_sg_pref" "$_sg_kbps" "$_sg_devices"
@@ -456,7 +456,7 @@ auto_cmd() {
     # Client traffic can only have flowed while a client is connected.
     _au_clients=0
     if [ -f "$SCGKEG_DATA_DIR/clients.snapshot" ]; then
-        _au_clients=$("$SCGKEG_WC" -l < "$SCGKEG_DATA_DIR/clients.snapshot" 2>/dev/null | tr -d ' ')
+        _au_clients=$("$SCGKEG_WC" -l < "$SCGKEG_DATA_DIR/clients.snapshot" 2>/dev/null | "$SCGKEG_TR" -d ' ')
     fi
     [ "${_au_clients:-0}" -gt 0 ] 2>/dev/null || return 0
     _au_pref=$(probe_pref "")
