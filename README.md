@@ -103,9 +103,9 @@ decimals are allowed (`1.5M` = 1536 kbit/s).
 | Script | Commands |
 |---|---|
 | `hotspot.sh` | `detect`, `list`, `reconcile`, `status` |
-| `qos_engine.sh` | `capabilities`, `apply-global RATE [IFACE]`, `clear-global`, `apply-global-up RATE [IFACE]`, `clear-global-up`, `apply-device IP RATE [IFACE]`, `remove-device IP`, `apply-device-up IP RATE [IFACE]`, `remove-device-up IP`, `reconcile`, `cleanup`, `status` |
+| `qos_engine.sh` | `capabilities`, `apply-global RATE [IFACE]`, `clear-global`, `apply-global-up RATE [IFACE]`, `clear-global-up`, `apply-device IP RATE [IFACE]`, `remove-device IP`, `apply-device-up IP RATE [IFACE]`, `remove-device-up IP`, `reconcile`, `cleanup`, `status`, `device-counters [IFACE]` |
 | `device_manager.sh` | `refresh`, `list`, `apply IP RATE [IFACE]`, `remove IP`, `clear`, `status` |
-| `analytics.sh` | `sample`, `status`, `history raw\|daily`, `prune` |
+| `analytics.sh` | `sample`, `status`, `devices`, `history raw\|daily\|devices`, `prune` |
 | `database.sh` | `init`, `get FILE KEY`, `set FILE KEY VALUE`, `delete FILE KEY`, `list FILE`, `backup`, `repair`, `migrate` |
 | `doctor.sh` | no arguments: full diagnostic, exit 1 if a check failed |
 | `diag_export.sh` | `[OUTDIR]`: write one diagnostic bundle (default `/sdcard/Download`) |
@@ -270,8 +270,12 @@ and the download URL cannot drift apart.
 
 - Per-device limits need iproute2 `tc` and match IPv4 destinations only.
 - Upload limits are policing (drop), not shaping, and match IPv4 sources only.
-- Analytics are interface totals. Per-device byte counts would need
-  `tc -s class show` parsing or nftables accounting; not implemented.
+- Analytics are interface totals, plus per-device byte counts keyed by MAC
+  (`analytics.devices`, daily rows): download from the HTB class counters,
+  upload from the ingress police counters. A device that moves to a new
+  address keeps its history; the catch-all upload slot and netd's BPF slots
+  are never attributed to a device. With only BusyBox `tc` there are no
+  per-device counters.
 - Global and per-device limits share one HTB root; changing the global limit
   re-applies device classes.
 - No quota enforcement (bytes per day) yet, although the device table has the
@@ -289,7 +293,8 @@ for t in tests/test_*.sh; do TEST_SH=/bin/sh sh "$t"; done
 Tests run anywhere POSIX `sh` exists: they mock `ip`, `tc` and `id`, and cover
 rate parsing, interface selection, neighbour parsing, hierarchy building,
 ownership refusal, idempotent reconcile, per-device allocation, analytics
-aggregation and persistence.
+aggregation and persistence, and per-device byte accounting (counter
+parsers, delta folding, reset handling, MAC-keyed history).
 
 CI (`.github/workflows/build.yml`) runs the syntax check, ShellCheck, the tests
 and the build on every push, and attaches the zip to a GitHub release on a `v*`
