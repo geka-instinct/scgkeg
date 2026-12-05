@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v1.4.1 (2026-12-05)
+
 ### Added
 
 - **Daily quotas per device (V2-B, download-first).** A quota is MAC-keyed
