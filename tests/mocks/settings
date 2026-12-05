@@ -1,0 +1,13 @@
+#!/bin/sh
+# Test double for Android's settings CLI.
+case "${1:-}" in
+  get)
+    case "${3:-}" in
+      tether_offload_disabled) echo "null" ;;
+      *) echo "null" ;;
+    esac
+    ;;
+  put|delete) exit 0 ;;
+  *) echo "null" ;;
+esac
+exit 0

@@ -345,7 +345,7 @@ collect_clients() {
     output="$2"
     : > "$output" || return 1
     gateway=$(upstream_gateway 2>/dev/null || true)
-    own=$(iface_addresses "$iface" 2>/dev/null | tr '\n' ' ')
+    own=$(iface_addresses "$iface" 2>/dev/null | "$SCGKEG_TR" '\n' ' ')
 
     # A client is a private address seen on the access point. The upstream
     # gateway is excluded by address, and the interface's own addresses are
@@ -451,7 +451,7 @@ reconcile() {
     "$SCGKEG_CHMOD" 0600 "$CLIENTS_FILE" 2>/dev/null || true
 
     purge_gateway_record "$iface"
-    count=$("$SCGKEG_WC" -l < "$CLIENTS_FILE" 2>/dev/null | tr -d ' ')
+    count=$("$SCGKEG_WC" -l < "$CLIENTS_FILE" 2>/dev/null | "$SCGKEG_TR" -d ' ')
     [ -n "$previous" ] && [ "$previous" != "$iface" ] && \
         scgkeg_log "hotspot interface changed: $previous -> $iface"
     # A 30 s cycle that finds the same interface and the same client count has
@@ -463,6 +463,18 @@ reconcile() {
             "$SCGKEG_MV" -f "${LAST_SNAPSHOT_FILE}.new" "$LAST_SNAPSHOT_FILE" 2>/dev/null || true
         scgkeg_log "hotspot reconciled: iface=$iface clients=${count:-0}"
     fi
+    return 0
+}
+
+# The interface the supervisor last reconciled, from its cache file. One
+# `cat`, no detection: the WebUI reads this on every refresh instead of
+# re-running the full evidence scan (several `iw` and `ip route table all`
+# calls) for an answer that changes only when the hotspot restarts.
+active_iface() {
+    [ -f "$ACTIVE_IFACE_FILE" ] || return 1
+    iface=$(scgkeg_trim "$("$SCGKEG_CAT" "$ACTIVE_IFACE_FILE" 2>/dev/null || true)")
+    scgkeg_valid_iface "$iface" || return 1
+    printf '%s\n' "$iface"
     return 0
 }
 
@@ -480,9 +492,29 @@ show_status() {
     if [ -n "$iface" ]; then
         printf 'Link: %s\n' "$("$SCGKEG_IP" -o link show dev "$iface" 2>/dev/null | "$SCGKEG_SED" -n '1p')"
         collect_clients "$iface" "$DISCOVERY_TMP" 2>/dev/null || true
-        printf 'Clients: %s\n' "$("$SCGKEG_WC" -l < "$DISCOVERY_TMP" 2>/dev/null | tr -d ' ')"
-        "$SCGKEG_CAT" "$DISCOVERY_TMP" 2>/dev/null || true
-        rm -f "$DISCOVERY_TMP" 2>/dev/null || true
+        # One row per MAC: a phone with both an IPv4 and an IPv6 link-local
+        # neighbour entry is one client, not two — the snapshot keeps both
+        # rows (the global-IPv6 row is what the unshaped-IPv6 check reads),
+        # but the count and the listing here show the device once. The IPv4
+        # row wins; a global IPv6 row is kept only when the MAC has no IPv4
+        # row, so an IPv6-only client still shows up.
+        deduped="${DISCOVERY_TMP}.dedup"
+        if "$SCGKEG_AWK" -F'|' '
+            { mac = tolower($2); fam = $5
+              if (!(mac in seen)) { order[++n] = mac; seen[mac] = 1 }
+              if (fam == "ipv4") { row[mac] = $0; has4[mac] = 1 }
+              else if (!has4[mac] && row[mac] == "") { row[mac] = $0 }
+            }
+            END { for (i = 1; i <= n; i++) print row[order[i]] }' \
+            "$DISCOVERY_TMP" > "$deduped" 2>/dev/null; then
+            printf 'Clients: %s\n' "$("$SCGKEG_WC" -l <"$deduped" 2>/dev/null | "$SCGKEG_TR" -d ' ')"
+            "$SCGKEG_CAT" "$deduped" 2>/dev/null || true
+            "$SCGKEG_RM" -f "$deduped" "$DISCOVERY_TMP" 2>/dev/null || true
+        else
+            printf 'Clients: %s\n' "$("$SCGKEG_WC" -l <"$DISCOVERY_TMP" 2>/dev/null | "$SCGKEG_TR" -d ' ')"
+            "$SCGKEG_CAT" "$DISCOVERY_TMP" 2>/dev/null || true
+            "$SCGKEG_RM" -f "$DISCOVERY_TMP" 2>/dev/null || true
+        fi
     fi
 }
 
@@ -497,11 +529,17 @@ case "${1:-reconcile}" in
     detect)
         select_iface || exit 1
         ;;
+    gateway)
+        upstream_gateway || exit 1
+        ;;
+    active)
+        active_iface || exit 1
+        ;;
     list)
         iface=$(select_iface) || exit 1
         collect_clients "$iface" "$DISCOVERY_TMP" || exit 1
         "$SCGKEG_CAT" "$DISCOVERY_TMP"
-        rm -f "$DISCOVERY_TMP" 2>/dev/null || true
+        "$SCGKEG_RM" -f "$DISCOVERY_TMP" 2>/dev/null || true
         ;;
     reconcile)
         reconcile
@@ -510,7 +548,7 @@ case "${1:-reconcile}" in
         show_status
         ;;
     *)
-        printf 'Usage: %s {detect|explain|list|reconcile|status}\n' "$0" >&2
+        printf 'Usage: %s {detect|gateway|active|explain|list|reconcile|status}\n' "$0" >&2
         exit 2
         ;;
 esac

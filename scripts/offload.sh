@@ -26,6 +26,14 @@
 # hotspot last started, and `restart-needed` only fires when an IPA enable
 # line appears in dmesg after the guard was set. The Measure verdict
 # (proof.sh) is the only confirmation that a limit holds.
+#
+# The guard is re-asserted by qos_engine.sh reconcile on every supervisor
+# cycle, so a hotspot restart (which switches the IPA path on before any
+# limit is applied) is covered within one cycle while limits exist.
+# `ensure` logs what the `settings` command actually said — the observed
+# value, the put exit status and output, and the read-back — because the
+# 2026-12-04 diag showed a bare "could not disable" warning that could not
+# say whether the read, the write or the read-back had failed.
 
 case "$0" in
     */*) MODDIR=${0%/*} ;;
@@ -63,9 +71,37 @@ fmt_epoch() {
 
 have_settings() { [ -x "$SETTINGS_CMD" ]; }
 
+# Collapse a possibly multi-line command output to one log-safe line.
+one_line() {
+    printf '%s' "${1:-}" | "$SCGKEG_TR" '\n' ' ' | "$SCGKEG_HEAD" -c 200
+}
+
+# Run `settings get` once and remember what it said: the value, the exit
+# status and the raw output. On success the command prints only the value;
+# on failure the raw output is the error text. The old code discarded stderr
+# (2>/dev/null), so a failed read looked exactly like "unset" — and the
+# 2026-12-04 diag showed a "could not disable" warning with no way to tell
+# whether the get had failed, the put had failed, or the read-back had lied.
+# Sets SETTINGS_VALUE / SETTINGS_GET_RC / SETTINGS_GET_RAW in this shell;
+# current_value() wraps it for callers that only need the printed value.
+settings_get() {
+    _settings_raw=$("$SETTINGS_CMD" get global "$KEY" 2>&1)
+    SETTINGS_GET_RC=$?
+    SETTINGS_GET_RAW=$_settings_raw
+    _settings_first=$(printf '%s\n' "$_settings_raw" | "$SCGKEG_SED" -n '1p')
+    if [ "$SETTINGS_GET_RC" -ne 0 ]; then
+        SETTINGS_VALUE="null"
+    else
+        case "$_settings_first" in
+            ''|null) SETTINGS_VALUE="null" ;;
+            *) SETTINGS_VALUE="$_settings_first" ;;
+        esac
+    fi
+}
+
 current_value() {
-    value=$("$SETTINGS_CMD" get global "$KEY" 2>/dev/null | "$SCGKEG_SED" -n '1p')
-    case "$value" in ''|null) printf 'null\n' ;; *) printf '%s\n' "$value" ;; esac
+    settings_get
+    printf '%s\n' "$SETTINGS_VALUE"
 }
 
 managed() {
@@ -150,29 +186,41 @@ status() {
     if limits_exist; then printf 'Limits installed: yes\n'; else printf 'Limits installed: no\n'; fi
 }
 
+# The change record: when the guard set the value, what it set it to, and
+# what the kernel log said at that moment, so later IPA lines can be told
+# apart from older ones. The 2026-12-04 diag had no record at all, so
+# nothing proved what the guard had set.
+write_changed_record() {
+    printf 'changed_epoch=%s\nipa_ts_at_set=%s\nvalue=1\n' "$(scgkeg_now)" "$(ipa_last_ts 2>/dev/null || printf 0)" > "$CHANGED_FILE" 2>/dev/null || true
+    "$SCGKEG_CHMOD" 0600 "$CHANGED_FILE" 2>/dev/null || true
+}
+
 ensure() {
     have_settings || return 0
     managed || return 0
-    cur=$(current_value)
+    settings_get
+    cur=$SETTINGS_VALUE
     if limits_exist; then
         if [ "$cur" = "1" ]; then
             # Guard already on. Backfill the change record on the first run
             # after the upgrade, so later IPA lines can be told apart from
             # the ones that were already in the log when the guard was set.
             if [ -f "$PREV_FILE" ] && [ ! -f "$CHANGED_FILE" ]; then
-                printf 'changed_epoch=%s\nipa_ts_at_set=%s\n' "$(scgkeg_now)" "$(ipa_last_ts 2>/dev/null || printf 0)" > "$CHANGED_FILE" 2>/dev/null || true
-                "$SCGKEG_CHMOD" 0600 "$CHANGED_FILE" 2>/dev/null || true
+                write_changed_record
             fi
             return 0
         fi
         # Remember the user's own value once, never the one we wrote.
         [ -f "$PREV_FILE" ] || printf '%s\n' "$cur" > "$PREV_FILE"
-        if "$SETTINGS_CMD" put global "$KEY" 1 >/dev/null 2>&1 && [ "$(current_value)" = "1" ]; then
-            printf 'changed_epoch=%s\nipa_ts_at_set=%s\n' "$(scgkeg_now)" "$(ipa_last_ts 2>/dev/null || printf 0)" > "$CHANGED_FILE" 2>/dev/null || true
-            "$SCGKEG_CHMOD" 0600 "$CHANGED_FILE" 2>/dev/null || true
-            scgkeg_log "tethering hardware offload disabled (was: $cur) so limits can act on the traffic; if a limit still does not hold, switch the hotspot off and on once"
+        put_out=$("$SETTINGS_CMD" put global "$KEY" 1 2>&1)
+        put_rc=$?
+        settings_get
+        after=$SETTINGS_VALUE
+        if [ "$put_rc" -eq 0 ] && [ "$after" = "1" ]; then
+            write_changed_record
+            scgkeg_log "tethering hardware offload disabled (was: $cur, now: $after) so limits can act on the traffic; if a limit still does not hold, switch the hotspot off and on once"
         else
-            scgkeg_warn "could not disable tethering hardware offload; limits may not affect offloaded traffic"
+            scgkeg_warn "could not disable tethering hardware offload (was: $cur; put rc=$put_rc out=$(one_line "$put_out"); read-back: $after get rc=$SETTINGS_GET_RC get out=$(one_line "$SETTINGS_GET_RAW")); limits may not affect offloaded traffic"
             "$SCGKEG_RM" -f "$PREV_FILE" "$CHANGED_FILE" 2>/dev/null || true
         fi
         return 0

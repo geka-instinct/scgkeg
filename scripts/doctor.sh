@@ -47,26 +47,106 @@ check_root() {
 
 check_files() {
     missing=""
-    for script in common.sh hotspot.sh qos_engine.sh device_manager.sh timers.sh proof.sh offload.sh analytics.sh database.sh doctor.sh discovery.sh; do
-        [ -f "$ROOTDIR/scripts/$script" ] || missing="$missing $script"
+    for script in common.sh hotspot.sh qos_engine.sh device_manager.sh timers.sh proof.sh offload.sh analytics.sh database.sh doctor.sh discovery.sh connectivity.sh quotas.sh webui_job.sh; do
+            [ -f "$ROOTDIR/scripts/$script" ] || missing="$missing $script"
     done
     if [ -z "$missing" ]; then ok scripts "all worker scripts present in $ROOTDIR/scripts"; else bad scripts "missing:$missing"; fi
     if [ -f "$ROOTDIR/module.prop" ]; then
-        ok module.prop "$(sed -n 's/^version=//p' "$ROOTDIR/module.prop" 2>/dev/null)"
+        ok module.prop "$("$SCGKEG_SED" -n 's/^version=//p' "$ROOTDIR/module.prop" 2>/dev/null)"
     else
         bad module.prop "module.prop not found in $ROOTDIR"
     fi
 }
 
+check_file_modes() {
+    # Modes are content, not presence: the connector stripped the exec bit
+    # from diag_export.sh (found at 644 on device 2026-12-04) and
+    # check_files still passed, because it only tests presence. A wrong
+    # mode is a failure naming the file and both modes; the boot repair in
+    # post-fs-data.sh is what puts it right again. Files that are not
+    # shipped in the module zip (build.sh, the test mocks) are checked only
+    # when present, so an installed module never fails on them.
+    [ "${SCGKEG_DOCTOR_CHECK_MODES:-1}" = "0" ] && return
+    mode_checked=0
+    mode_readable=0
+    mode_bad=0
+    for rel in post-fs-data.sh service.sh uninstall.sh action.sh build.sh \
+        bin/tc \
+        scripts/common.sh scripts/hotspot.sh scripts/qos_engine.sh \
+        scripts/device_manager.sh scripts/timers.sh scripts/proof.sh \
+        scripts/offload.sh scripts/analytics.sh scripts/database.sh \
+        scripts/doctor.sh scripts/diag_export.sh scripts/webui_job.sh \
+        scripts/quotas.sh scripts/connectivity.sh \
+        tests/mocks/ip tests/mocks/tc tests/mocks/iw tests/mocks/id \
+        tests/mocks/getprop tests/mocks/uname tests/mocks/logcat \
+        tests/mocks/dmesg tests/mocks/ksud tests/mocks/ping tests/mocks/settings; do
+        [ -f "$ROOTDIR/$rel" ] || continue
+        mode_checked=$((mode_checked + 1))
+        mode=$(scgkeg_file_mode "$ROOTDIR/$rel" 2>/dev/null || true)
+        if [ -z "$mode" ]; then continue; fi
+        mode_readable=$((mode_readable + 1))
+        if [ "$mode" = "755" ]; then continue; fi
+        mode_bad=$((mode_bad + 1))
+        bad file-modes "$rel is $mode, expected 0755 — run post-fs-data.sh (or reboot) to repair it"
+    done
+    if [ "$mode_checked" -gt 0 ] && [ "$mode_readable" -eq 0 ]; then
+        warn file-modes "file modes could not be read (no usable stat or ls); executable bits not checked"
+        return
+    fi
+    [ "$mode_checked" -eq 0 ] || [ "$mode_bad" -gt 0 ] || ok file-modes "$mode_checked executable(s) at 0755"
+}
+
+check_state_modes() {
+    # State is private: directories 0700, state files and the log 0600.
+    # Only the files the module itself guarantees at 0600 are checked
+    # (database.sh init/set, post-fs-data.sh, scgkeg_init_state); anything
+    # else the module writes is covered by the umask 077 in qos_engine.sh,
+    # timers.sh and offload.sh. A wrong mode here is a failure, same as for
+    # the executables; the boot repair fixes it.
+    [ "${SCGKEG_DOCTOR_CHECK_MODES:-1}" = "0" ] && return
+    state_checked=0
+    state_bad=0
+    for dir in "$SCGKEG_STATE_DIR" "$SCGKEG_CONFIG_DIR" "$SCGKEG_DATA_DIR" \
+        "$SCGKEG_RUN_DIR" "$SCGKEG_LOG_DIR" "$SCGKEG_STATE_DIR/backup"; do
+        [ -d "$dir" ] || continue
+        state_checked=$((state_checked + 1))
+        mode=$(scgkeg_file_mode "$dir" 2>/dev/null || true)
+        [ -n "$mode" ] || continue
+        if [ "$mode" != "700" ]; then
+            state_bad=$((state_bad + 1))
+            bad state-modes "directory $dir is $mode, expected 0700"
+        fi
+    done
+    for file in "$SCGKEG_CONFIG_DIR/schema.version" "$SCGKEG_CONFIG_DIR/settings.conf" \
+        "$SCGKEG_DATA_DIR/global.conf" "$SCGKEG_DATA_DIR/devices.conf" \
+        "$SCGKEG_DATA_DIR/qos.devices" "$SCGKEG_DATA_DIR/device.bind" \
+        "$SCGKEG_DATA_DIR/timers.conf" "$SCGKEG_DATA_DIR/global.up.conf" \
+        "$SCGKEG_DATA_DIR/qos.devices.up" "$SCGKEG_RUN_DIR/module_root" \
+        "$SCGKEG_LOG_FILE"; do
+        [ -f "$file" ] || continue
+        state_checked=$((state_checked + 1))
+        mode=$(scgkeg_file_mode "$file" 2>/dev/null || true)
+        [ -n "$mode" ] || continue
+        if [ "$mode" != "600" ]; then
+            state_bad=$((state_bad + 1))
+            bad state-modes "$file is $mode, expected 0600"
+        fi
+    done
+    [ "$state_checked" -eq 0 ] || [ "$state_bad" -gt 0 ] || ok state-modes "$state_checked state path(s) at 0700/0600"
+}
+
 check_tools() {
     if [ -x "$KSU_BUSYBOX" ]; then ok busybox "$KSU_BUSYBOX"; else warn busybox "not found at $KSU_BUSYBOX"; fi
     if scgkeg_cmd_usable "$SCGKEG_IP"; then ok ip "$SCGKEG_IP"; else bad ip "not executable: $SCGKEG_IP"; fi
-    # Every other command the module calls, with where it came from. The text
-    # tools fall back to KernelSU's BusyBox when the system lacks them, so a
-    # missing one is only a warning if even that fallback is absent.
-    for dep in awk sed grep cut cat mkdir mv rm sleep id tail wc chmod cmp kill date; do
-        dep_cmd=""
-        eval "dep_cmd=\${SCGKEG_$(printf '%s' "$dep" | tr 'a-z' 'A-Z'):-}"
+    # Every other command the module calls, from the real inventory
+    # (SCGKEG_DEP_INVENTORY in common.sh, audit §18) — not a hardcoded
+    # subset. A device missing `tr` used to pass doctor and then misbehave;
+    # a missing tool now fails the check instead. The text tools fall back
+    # to KernelSU's BusyBox when the system lacks them, so a missing one
+    # means even that fallback is absent.
+    # shellcheck disable=SC2086 # the inventory is a space-separated list
+    for dep in $SCGKEG_DEP_INVENTORY; do
+        dep_cmd=$(scgkeg_dep_cmd "$dep" 2>/dev/null || true)
         if scgkeg_cmd_usable "$dep_cmd"; then
             case "$dep_cmd" in
                 */shim/*) ok "dep-$dep" "KernelSU BusyBox applet (system has none)" ;;
@@ -85,10 +165,10 @@ check_tools() {
 
 check_tc() {
     if ! scgkeg_tc_resolve; then
-        bad tc "no tc binary: no bin/tc, no /system/bin/tc, no busybox tc applet"
+        bad tc "no tc binary: no /system/bin/tc, no bundled bin/tc, no busybox tc applet"
         return
     fi
-    ok tc "command=$SCGKEG_TC_CMD kind=$SCGKEG_TC_KIND"
+    ok tc "command=$SCGKEG_TC_CMD kind=$SCGKEG_TC_KIND source=$SCGKEG_TC_SOURCE"
     if ! scgkeg_tc qdisc show >/dev/null 2>&1; then
         bad tc-run "$SCGKEG_TC_CMD cannot read qdisc state (SELinux or broken binary?)"
         return
@@ -101,6 +181,27 @@ check_tc() {
     # Ingress policing is verified by check_ingress() below, which installs
     # a real probe filter on the hotspot interface: tc kind alone proves
     # nothing about the hook (see the probe).
+}
+
+check_bundled_tc() {
+    # The bundled binary is a fallback, not the default: the engine
+    # prefers /system/bin/tc when it is iproute2. This check only reports
+    # the slot's state (see bin/README.md); it never installs, downloads,
+    # or executes the bundled binary, and an absent binary is not a
+    # failure while the system tc works.
+    bundled_status=$(scgkeg_bundled_tc_status)
+    case "$bundled_status" in
+        absent)
+            ok bundled-tc "absent: no binary shipped in $ROOTDIR/bin (deferred); engine uses ${SCGKEG_TC_CMD:-no tc resolved}" ;;
+        verified*)
+            ok bundled-tc "present and verified: sha256 ${bundled_status#verified } matches $ROOTDIR/bin/tc.sha256" ;;
+        mismatch*)
+            bad bundled-tc "sha256 mismatch: $ROOTDIR/bin/tc does not match bin/tc.sha256 — the bundled binary is not trusted" ;;
+        unverified)
+            warn bundled-tc "present but no bin/tc.sha256 checksum on record: unverified binary" ;;
+        unchecked)
+            warn bundled-tc "present with a checksum record but no sha256sum tool here: cannot verify" ;;
+    esac
 }
 
 check_ingress() {
@@ -145,6 +246,23 @@ check_ingress() {
     ok tc-ingress "probe filter installed, verified and removed on $iface (ingress policing works)"
 }
 
+check_tc_ipv6() {
+    if [ -z "$iface" ]; then
+        ok tc-ipv6 "not probed: no hotspot interface detected"
+        return
+    fi
+    if scgkeg_tc_ipv6 "$iface"; then
+        ok tc-ipv6 "protocol ipv6 / match ip6 filters accepted (probe installed, verified and removed on $iface)"
+    else
+        rc=$?
+        if [ "$rc" = "1" ]; then
+            warn ipv6-unsupported "tc/kernel rejects protocol ipv6 filters: ${SCGKEG_TC_IPV6_ERROR:-(no detail)} — IPv4 limits still apply; IPv6 traffic is unshaped"
+        else
+            ok tc-ipv6 "not probed: no htb root or ingress hook on $iface to probe on"
+        fi
+    fi
+}
+
 check_filter_duplicates() {
     [ -n "$iface" ] || return
     scgkeg_tc_ready || return
@@ -152,37 +270,43 @@ check_filter_duplicates() {
     # reports the newest rate (diag 20261204-094003: three pref-999 nodes,
     # 256/256/1024, kernel enforcing 256). The doctor used to report 0
     # warnings on exactly that state; the count and the effective rate
-    # are what make the mismatch visible.
-    dups=$(scgkeg_ingress_duplicates "$iface" 2>/dev/null || true)
+    # are what make the mismatch visible. Both protocols: a v4 and a v6
+    # node may share one pref by design, so each protocol is counted on
+    # its own.
     # shellcheck disable=SC2086
-    for line in $dups; do
-        prio=${line%%|*}; rest=${line#*|}
-        count=${rest%%|*}; rest=${rest#*|}
-        effective=${rest%%|*}; rest=${rest#*|}
-        recorded=${rest%%|*}; rest=${rest#*|}
-        ip=${rest%%|*}
-        if [ -n "$ip" ]; then
-            warn upload-duplicates "pref $prio holds $count police nodes for $ip; effective ${effective:-unknown} kbit/s (recorded ${recorded:-unknown} kbit/s) — re-apply the limit to leave exactly one node"
-        else
-            warn upload-duplicates "pref $prio holds $count police nodes; effective ${effective:-unknown} kbit/s (recorded ${recorded:-unknown} kbit/s) — re-apply the limit to leave exactly one node"
-        fi
+    for dup_proto in ip ipv6; do
+        dups=$(scgkeg_ingress_duplicates "$iface" "$dup_proto" 2>/dev/null || true)
+        for line in $dups; do
+            prio=${line%%|*}; rest=${line#*|}
+            count=${rest%%|*}; rest=${rest#*|}
+            effective=${rest%%|*}; rest=${rest#*|}
+            recorded=${rest%%|*}; rest=${rest#*|}
+            ip=${rest%%|*}
+            if [ -n "$ip" ]; then
+                warn upload-duplicates "pref $prio holds $count police nodes for $ip; effective ${effective:-unknown} kbit/s (recorded ${recorded:-unknown} kbit/s) — re-apply the limit to leave exactly one node"
+            else
+                warn upload-duplicates "pref $prio holds $count police nodes; effective ${effective:-unknown} kbit/s (recorded ${recorded:-unknown} kbit/s) — re-apply the limit to leave exactly one node"
+            fi
+        done
     done
-    edups=$(scgkeg_egress_duplicates "$iface" 2>/dev/null || true)
     # shellcheck disable=SC2086
-    for line in $edups; do
-        prio=${line%%|*}; rest=${line#*|}
-        count=${rest%%|*}; rest=${rest#*|}
-        effective=${rest%%|*}; rest=${rest#*|}
-        recorded=${rest%%|*}; rest=${rest#*|}
-        ip=${rest%%|*}; rest=${rest#*|}
-        classid=${rest%%|*}
-        warn device-duplicates "pref $prio holds $count filter nodes for $ip (class $classid, ${recorded:-unknown} kbit/s) — re-apply the limit to leave exactly one node"
+    for dup_proto in ip ipv6; do
+        edups=$(scgkeg_egress_duplicates "$iface" "$dup_proto" 2>/dev/null || true)
+        for line in $edups; do
+            prio=${line%%|*}; rest=${line#*|}
+            count=${rest%%|*}; rest=${rest#*|}
+            effective=${rest%%|*}; rest=${rest#*|}
+            recorded=${rest%%|*}; rest=${rest#*|}
+            ip=${rest%%|*}; rest=${rest#*|}
+            classid=${rest%%|*}
+            warn device-duplicates "pref $prio holds $count filter nodes for $ip (class $classid, ${recorded:-unknown} kbit/s) — re-apply the limit to leave exactly one node"
+        done
     done
 }
 
 check_interface() {
     iface=$(scgkeg_run "$ROOTDIR/scripts/hotspot.sh" detect 2>/dev/null)
-    upstream=$(scgkeg_run "$ROOTDIR/scripts/hotspot.sh" status 2>/dev/null | "$SCGKEG_SED" -n 's/^Upstream (default route): //p' | head -1)
+    upstream=$(scgkeg_run "$ROOTDIR/scripts/hotspot.sh" status 2>/dev/null | "$SCGKEG_SED" -n 's/^Upstream (default route): //p' | "$SCGKEG_SED" -n '1p')
     [ "$upstream" = "<none>" ] && upstream=""
     if [ -n "$iface" ]; then
         ok hotspot-interface "$iface (upstream: ${upstream:-none})"
@@ -207,6 +331,30 @@ check_qdisc() {
     else
         ok ownership "no saved ownership record (nothing installed yet)"
     fi
+}
+
+check_fq_codel() {
+    [ -n "$iface" ] || return
+    [ "$(scgkeg_root_qdisc_kind "$iface" 2>/dev/null || true)" = "htb" ] || return
+    # The engine records what the last leaf install found; a kernel
+    # without fq_codel is a warning, not a failure — the classes still
+    # shape, they just queue without an AQM.
+    recorded=""
+    [ -f "$SCGKEG_DATA_DIR/qos.fq_codel" ] && recorded=$(scgkeg_get_config "$SCGKEG_DATA_DIR/qos.fq_codel" supported 2>/dev/null || true)
+    leaves=$(scgkeg_fq_codel_leaf_count "$iface" 2>/dev/null || true)
+    if [ "$recorded" = "0" ]; then
+        warn fq-codel "fq_codel is not supported by this kernel: HTB classes work without a leaf qdisc, but queues can grow under load (latency)"
+        return
+    fi
+    if [ "${leaves:-0}" -gt 0 ]; then
+        ok fq-codel "$leaves fq_codel leaf(s) under HTB classes"
+        return
+    fi
+    if [ "$recorded" = "1" ]; then
+        warn fq-codel "fq_codel is supported but no leaf qdisc is installed; the next reconcile restores it"
+        return
+    fi
+    ok fq-codel "availability not probed yet (no leaf install attempted)"
 }
 
 check_policy() {
@@ -243,8 +391,14 @@ check_policy() {
         fi
     fi
     if scgkeg_tc_ready && [ "$(scgkeg_root_qdisc_kind "$iface" 2>/dev/null || true)" = "htb" ]; then
+        # Only the IPv4 filters are counted here: each IPv6 sibling also
+        # carries a flowid, but it is recorded in qos.devices.v6, not in
+        # qos.devices, so counting it would report a drift that is not one.
+        # The protocol is tracked per filter block, so the count works
+        # whether the kernel prints `flowid` on the filter header line or
+        # on a continuation line.
         live=$(scgkeg_tc filter show dev "$iface" parent "$SCGKEG_ROOT_HANDLE" 2>/dev/null | \
-            scgkeg_strip_noise | "$SCGKEG_GREP" -c 'flowid' 2>/dev/null)
+            scgkeg_strip_noise | "$SCGKEG_AWK" '/filter/ && /protocol ip / { p = "ip" } /filter/ && /protocol ipv6/ { p = "ipv6" } /flowid/ && p == "ip" { n++ } END { print n + 0 }')
         [ -n "$live" ] || live=0
         if [ "$live" -eq "$recorded" ]; then
             ok devices "recorded and live: $recorded"
@@ -264,9 +418,9 @@ check_state() {
         ok last-error "no recorded QoS error"
     fi
     devices=0
-    [ -f "$SCGKEG_DATA_DIR/devices.conf" ] && devices=$("$SCGKEG_WC" -l < "$SCGKEG_DATA_DIR/devices.conf" 2>/dev/null | tr -d ' ')
+    [ -f "$SCGKEG_DATA_DIR/devices.conf" ] && devices=$("$SCGKEG_WC" -l < "$SCGKEG_DATA_DIR/devices.conf" 2>/dev/null | "$SCGKEG_TR" -d ' ')
     ok devices "${devices:-0} record(s)"
-    size=$("$SCGKEG_WC" -c < "$SCGKEG_LOG_FILE" 2>/dev/null | tr -d ' ')
+    size=$("$SCGKEG_WC" -c < "$SCGKEG_LOG_FILE" 2>/dev/null | "$SCGKEG_TR" -d ' ')
     ok log "service log ${size:-0} bytes"
     # Today's errors stay visible even after qos.error was cleared by a later success.
     today=$(scgkeg_epoch_ymd "$(scgkeg_now)" 2>/dev/null || true)
@@ -285,12 +439,132 @@ check_state() {
 }
 
 check_ipv6() {
+    # Coverage, not presence: for each device with a policy, every known
+    # global IPv6 address must have a verified filter at the policy rate.
+    # Three states, kept distinct: `ipv6-unsupported` (the capability
+    # probe failed — reported by check_tc_ipv6 above, not repeated here),
+    # `ipv6-unshaped` (an address exists with no filter), and `ipv6-shaped`
+    # (every known address covered). Under Strict Dual-Stack Enforcement
+    # an uncovered address on a limited device is a FAILURE, not a
+    # warning: the module must never claim a device is fully limited when
+    # one protocol is unshaped.
+    strict=0
+    scgkeg_strict_dual_stack && strict=1
+    reported=0
+    if [ -n "$iface" ] && [ -f "$SCGKEG_DATA_DIR/device.bind" ]; then
+        tmp="$SCGKEG_RUN_DIR/doctor-ipv6.$$"
+        : > "$tmp" 2>/dev/null || tmp=/dev/null
+        for cov_mac in $("$SCGKEG_AWK" -F'|' '!seen[tolower($2)]++ { print tolower($2) }' "$SCGKEG_DATA_DIR/device.bind" 2>/dev/null); do
+            cov_line=$(scgkeg_ipv6_coverage "$iface" "$cov_mac" 2>/dev/null || printf 'unknown|')
+            printf '%s|%s\n' "$cov_mac" "$cov_line" >> "$tmp" 2>/dev/null || true
+        done
+        covered=0; partial=0
+        while IFS='|' read -r cov_mac cov_state cov_addrs; do
+            [ -n "$cov_mac" ] || continue
+            case "$cov_state" in
+                full) covered=$((covered + 1)) ;;
+                partial-ipv6)
+                    partial=$((partial + 1))
+                    if [ "$strict" = "1" ]; then
+                        bad ipv6-unshaped "device $cov_mac is only partially limited: no IPv6 filter for $cov_addrs (Strict Dual-Stack Enforcement: a device is never reported as fully limited while one protocol is unshaped)"
+                    else
+                        warn ipv6-unshaped "device $cov_mac is only partially limited: no IPv6 filter for $cov_addrs"
+                    fi
+                    ;;
+            esac
+        done < "$tmp"
+        [ "$tmp" != "/dev/null" ] && "$SCGKEG_RM" -f "$tmp" 2>/dev/null
+        if [ "$partial" -eq 0 ] && [ "$covered" -gt 0 ]; then
+            ok ipv6-shaped "every known global IPv6 address of a limited device is shaped (download shares one class with IPv4; upload is policed per protocol)"
+            reported=1
+        fi
+        [ "$partial" -gt 0 ] && reported=1
+    fi
+    # Clients with no policy at all: their IPv6 traffic is unshaped, and
+    # the warning must name them. (A client whose policy covers its IPv6
+    # addresses is not listed here — it was counted above.)
     v6=$(scgkeg_ipv6_unshaped 2>/dev/null || true)
+    if [ -n "$v6" ] && [ -f "$SCGKEG_DATA_DIR/device.bind" ]; then
+        v6=$(printf '%s\n' "$v6" | "$SCGKEG_AWK" -F'|' -v bind="$SCGKEG_DATA_DIR/device.bind" '
+            BEGIN { while ((getline line < bind) > 0) { split(line, f, "|"); macs[tolower(f[2])] = 1 } close(bind) }
+            !(tolower($1) in macs) { print }' 2>/dev/null || true)
+    fi
     if [ -n "$v6" ]; then
-        warn ipv6-unshaped "IPv6 traffic is not shaped (limits are IPv4-only): $(printf '%s\n' "$v6" | "$SCGKEG_AWK" -F'|' '{ print $2 }' | tr '\n' ' ')"
+        warn ipv6-unshaped "IPv6 traffic is not shaped (limits are IPv4-only): $(printf '%s\n' "$v6" | "$SCGKEG_AWK" -F'|' '{ print $2 }' | "$SCGKEG_TR" '\n' ' ')"
+        reported=1
     else
         ok ipv6 "no client with a global IPv6 address seen (limits are IPv4-only)"
+        reported=1
     fi
+    [ "$reported" = "1" ] || ok ipv6 "no client with a global IPv6 address seen"
+}
+
+check_quotas() {
+    conf="$SCGKEG_DATA_DIR/quotas.conf"
+    state="$SCGKEG_DATA_DIR/quotas.state"
+    [ -f "$conf" ] || { ok quotas "no quotas configured"; return; }
+    today=$("$SCGKEG_DATE" '+%Y-%m-%d' 2>/dev/null || true)
+    # shellcheck disable=SC2034 # fields are positional; down/cycle are validated by shape
+    while IFS='|' read -r mac period down up action throttle cycle; do
+        [ -n "$mac" ] || continue
+        if ! scgkeg_valid_mac "$mac"; then
+            warn quota-config "malformed quota row for ${mac:-<empty>}"
+            continue
+        fi
+        case "$period" in daily|weekly|monthly) : ;; *) warn quota-config "quota for $mac has unknown period ${period:-<empty>}"; continue ;; esac
+        if [ -n "$up" ] && [ "$up" != "0" ]; then
+            ok quota-upload "upload allowance for $mac counts policed traffic only (lower bound, no action until the upload offload fix)"
+        fi
+        # The device's current address, if it is connected.
+        ip=""
+        if [ -f "$SCGKEG_DATA_DIR/clients.snapshot" ]; then
+            ip=$("$SCGKEG_AWK" -F'|' -v m="$mac" 'tolower($2) == m && ($5 == "" || $5 == "ipv4") && $3 == "REACHABLE" { print $1; exit }' "$SCGKEG_DATA_DIR/clients.snapshot" 2>/dev/null)
+        fi
+        [ -n "$ip" ] || continue
+        # Configured but no counters: no class, no upload filter, and no
+        # usage row for today. A device that is away has none of these
+        # either, so this only fires for a connected device.
+        has_class=0; has_filter=0; has_row=0
+        if [ -f "$SCGKEG_DATA_DIR/qos.devices" ]; then
+            "$SCGKEG_AWK" -F'|' -v ip="$ip" '$1 == ip { f = 1 } END { exit !f }' "$SCGKEG_DATA_DIR/qos.devices" 2>/dev/null && has_class=1
+        fi
+        if [ -f "$SCGKEG_DATA_DIR/qos.devices.up" ]; then
+            "$SCGKEG_AWK" -F'|' -v ip="$ip" '$1 == ip { f = 1 } END { exit !f }' "$SCGKEG_DATA_DIR/qos.devices.up" 2>/dev/null && has_filter=1
+        fi
+        if [ -f "$SCGKEG_DATA_DIR/analytics.devices" ] && [ -n "$today" ]; then
+            "$SCGKEG_AWK" -F'|' -v d="$today" -v m="$mac" '$1 == d && $2 == m { f = 1 } END { exit !f }' "$SCGKEG_DATA_DIR/analytics.devices" 2>/dev/null && has_row=1
+        fi
+        if [ "$has_class" = "0" ] && [ "$has_filter" = "0" ] && [ "$has_row" = "0" ]; then
+            warn quota-no-counters "quota for $mac ($ip) is configured but the device has no counting class/filter and no usage recorded — the quota cannot count"
+            continue
+        fi
+        # An active action whose live class does not carry the action rate.
+        # A running timer that is more restrictive owns the rate this
+        # cycle, so it is not a mismatch.
+        if [ -f "$state" ]; then
+            active=$("$SCGKEG_AWK" -F'|' -v m="$mac" '$1 == m { print $2; exit }' "$state" 2>/dev/null)
+            if [ "$active" = "1" ]; then
+                action_rate=""
+                case "$action" in throttle) action_rate=$throttle ;; soft-block) action_rate=1 ;; esac
+                live=""; classid=""; iface=""
+                if [ -f "$SCGKEG_DATA_DIR/qos.devices" ]; then
+                    rec=$("$SCGKEG_AWK" -F'|' -v ip="$ip" '$1 == ip { print $3 "|" $4; exit }' "$SCGKEG_DATA_DIR/qos.devices" 2>/dev/null)
+                    classid=${rec%%|*}; iface=${rec##*|}
+                fi
+                if [ -n "$classid" ] && [ -n "$iface" ]; then
+                    live=$("$SCGKEG_TC" class show dev "$iface" 2>/dev/null | "$SCGKEG_AWK" -v c="$classid" '$3 == c { for (i = 1; i <= NF; i++) if ($i == "rate") { sub(/Kbit$/, "", $(i + 1)); print $(i + 1); exit } }')
+                fi
+                timer_running=0
+                if [ -f "$SCGKEG_DATA_DIR/timers.conf" ]; then
+                    now=$(scgkeg_now)
+                    "$SCGKEG_AWK" -F'|' -v k="$ip" -v now="$now" '$1 == "device" && $2 == k && $3 + 0 > now + 0 { f = 1 } END { exit !f }' "$SCGKEG_DATA_DIR/timers.conf" 2>/dev/null && timer_running=1
+                fi
+                if [ "$timer_running" = "0" ] && [ -n "$action_rate" ] && [ "$live" != "$action_rate" ]; then
+                    warn quota-action-not-live "quota action for $mac ($ip) is recorded active at ${action_rate}kbit/s but the live class carries ${live:-none} — the next quota tick re-asserts it"
+                fi
+            fi
+        fi
+    done < "$conf"
 }
 
 check_offload() {
@@ -319,6 +593,60 @@ check_env() {
     ok tc "$(env_value tc_path) $(env_value tc_version_raw) (kind: $(env_value tc_kind))"
     ok pagesize "$(env_value pagesize)"
     if command -v getenforce >/dev/null 2>&1; then ok selinux "$(getenforce 2>/dev/null)"; fi
+    kernel_ver=$("$SCGKEG_UNAME" -r 2>/dev/null || true)
+    ok kernel "${kernel_ver:-<unknown>}"
+    if command -v getenforce >/dev/null 2>&1; then ok selinux "$(getenforce 2>/dev/null)"; fi
+    release=$("$SCGKEG_GETPROP" ro.build.version.release 2>/dev/null || true)
+    sdk=$("$SCGKEG_GETPROP" ro.build.version.sdk 2>/dev/null || true)
+    ok android "${release:-<unknown>} / sdk ${sdk:-<unknown>}"
+}
+
+# The connectivity test (V2-N4) is the rollback's second trigger. A phone
+# whose ping cannot run degrades to kernel-verification-only rollback,
+# which must be visible, not silent — so this is a FAIL, not a warning.
+check_connectivity() {
+    if probe_out=$(scgkeg_run "$ROOTDIR/scripts/connectivity.sh" probe 2>&1); then
+        ok connectivity-test "$probe_out"
+    else
+        bad connectivity-test "$probe_out — applies still work, but only kernel-verification rollback can fire; fix ping before relying on connectivity-triggered rollback"
+    fi
+}
+
+# A past rollback is information, not a fault: the module working as
+# designed. It is a warning so it stays visible without failing the run.
+check_rollback() {
+    rollback_log="$SCGKEG_DATA_DIR/qos.rollback.log"
+    if [ -s "$rollback_log" ]; then
+        last=$("$SCGKEG_TAIL" -n 1 "$rollback_log" 2>/dev/null | "$SCGKEG_CUT" -c1-200)
+        warn rollback-log "last rollback: ${last:-unreadable}"
+    else
+        ok rollback-log "no rollback recorded"
+    fi
+}
+
+# A snapshot older than the newest policy file means an apply happened
+# without snapshotting (old code ran, or the snapshot was never taken):
+# the next rollback would restore a stale policy. The grace window is
+# generous on purpose — one apply can span a few seconds, and the
+# snapshot is written at its start while the policy file is written at
+# its end — so only a real gap warns.
+check_snapshot() {
+    snap="$SCGKEG_DATA_DIR/qos.snapshot"
+    [ -f "$snap" ] || { ok snapshot "no pre-apply snapshot on disk"; return; }
+    epoch=$(scgkeg_get_config "$snap" epoch 2>/dev/null || true)
+    newest=0
+    for snap_file in global.conf global.up.conf; do
+        snap_ts=$(scgkeg_get_config "$SCGKEG_DATA_DIR/$snap_file" TS 2>/dev/null || true)
+        case "$snap_ts" in
+            ''|*[!0-9]*) ;;
+            *) [ "$snap_ts" -gt "$newest" ] 2>/dev/null && newest="$snap_ts" ;;
+        esac
+    done
+    if [ -n "$epoch" ] && [ "$newest" -gt "$((epoch + 300))" ] 2>/dev/null; then
+        warn snapshot "stale: a policy file is newer (TS $newest) than the snapshot (epoch $epoch); an apply ran without snapshotting"
+    else
+        ok snapshot "present, epoch ${epoch:-unknown}"
+    fi
 }
 
 # One recorded environment value (C-C1), or empty when there is no record.
@@ -328,16 +656,25 @@ printf 'SCGKEG doctor — module %s\n' "$ROOTDIR"
 printf 'State: %s\n\n' "$SCGKEG_STATE_DIR"
 check_root
 check_files
+check_file_modes
+check_state_modes
 check_tools
 check_tc
+check_bundled_tc
 check_interface
 check_ingress
+check_tc_ipv6
 check_filter_duplicates
 check_qdisc
+check_fq_codel
 check_policy
+check_quotas
 check_offload
 check_ipv6
 check_state
+check_connectivity
+check_rollback
+check_snapshot
 check_env
 
 printf '\nResult: %s failure(s), %s warning(s)\n' "$FAILS" "$WARNS"
