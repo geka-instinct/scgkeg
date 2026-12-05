@@ -12,11 +12,16 @@ FIXTURE="$TMP/fixture"
 NET="$TMP/net"
 
 mkdir -p "$BIN" "$FIXTURE" "$STATE" "$NET"
-for mock in ip tc iw id getprop uname logcat dmesg ksud; do
+for mock in ip tc iw id getprop uname logcat dmesg ksud ping; do
     [ -f "$PROJECT_ROOT/tests/mocks/$mock" ] || continue
     cp "$PROJECT_ROOT/tests/mocks/$mock" "$BIN/"
     chmod 0755 "$BIN/$mock"
 done
+# The connectivity test (V2-N4) pings real targets by default; the mock
+# answers for every target unless $PING_STATE scripts a verdict.
+mkdir -p "$TMP/pingstate"
+export PING_STATE="$TMP/pingstate"
+export SCGKEG_PING="$BIN/ping"
 
 export IP_FIXTURE="$FIXTURE"
 export TC_STATE="$TMP/tcstate"

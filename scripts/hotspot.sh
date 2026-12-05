@@ -529,6 +529,9 @@ case "${1:-reconcile}" in
     detect)
         select_iface || exit 1
         ;;
+    gateway)
+        upstream_gateway || exit 1
+        ;;
     active)
         active_iface || exit 1
         ;;
@@ -545,7 +548,7 @@ case "${1:-reconcile}" in
         show_status
         ;;
     *)
-        printf 'Usage: %s {detect|explain|list|reconcile|status}\n' "$0" >&2
+        printf 'Usage: %s {detect|gateway|active|explain|list|reconcile|status}\n' "$0" >&2
         exit 2
         ;;
 esac

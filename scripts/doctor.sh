@@ -47,7 +47,7 @@ check_root() {
 
 check_files() {
     missing=""
-    for script in common.sh hotspot.sh qos_engine.sh device_manager.sh timers.sh proof.sh offload.sh analytics.sh database.sh doctor.sh quotas.sh webui_job.sh; do
+    for script in common.sh hotspot.sh qos_engine.sh device_manager.sh timers.sh proof.sh offload.sh analytics.sh database.sh doctor.sh connectivity.sh quotas.sh webui_job.sh; do
         [ -f "$ROOTDIR/scripts/$script" ] || missing="$missing $script"
     done
     if [ -z "$missing" ]; then ok scripts "all worker scripts present in $ROOTDIR/scripts"; else bad scripts "missing:$missing"; fi
@@ -76,10 +76,10 @@ check_file_modes() {
         scripts/device_manager.sh scripts/timers.sh scripts/proof.sh \
         scripts/offload.sh scripts/analytics.sh scripts/database.sh \
         scripts/doctor.sh scripts/diag_export.sh scripts/webui_job.sh \
-        scripts/quotas.sh \
+        scripts/quotas.sh scripts/connectivity.sh \
         tests/mocks/ip tests/mocks/tc tests/mocks/iw tests/mocks/id \
         tests/mocks/getprop tests/mocks/uname tests/mocks/logcat \
-        tests/mocks/dmesg tests/mocks/ksud; do
+        tests/mocks/dmesg tests/mocks/ksud tests/mocks/ping; do
         [ -f "$ROOTDIR/$rel" ] || continue
         mode_checked=$((mode_checked + 1))
         mode=$(scgkeg_file_mode "$ROOTDIR/$rel" 2>/dev/null || true)
@@ -577,6 +577,54 @@ check_env() {
     ok android "$(getprop ro.build.version.release 2>/dev/null) / sdk $(getprop ro.build.version.sdk 2>/dev/null)"
 }
 
+# The connectivity test (V2-N4) is the rollback's second trigger. A phone
+# whose ping cannot run degrades to kernel-verification-only rollback,
+# which must be visible, not silent — so this is a FAIL, not a warning.
+check_connectivity() {
+    if probe_out=$(scgkeg_run "$ROOTDIR/scripts/connectivity.sh" probe 2>&1); then
+        ok connectivity-test "$probe_out"
+    else
+        bad connectivity-test "$probe_out — applies still work, but only kernel-verification rollback can fire; fix ping before relying on connectivity-triggered rollback"
+    fi
+}
+
+# A past rollback is information, not a fault: the module working as
+# designed. It is a warning so it stays visible without failing the run.
+check_rollback() {
+    rollback_log="$SCGKEG_DATA_DIR/qos.rollback.log"
+    if [ -s "$rollback_log" ]; then
+        last=$("$SCGKEG_TAIL" -n 1 "$rollback_log" 2>/dev/null | "$SCGKEG_CUT" -c1-200)
+        warn rollback-log "last rollback: ${last:-unreadable}"
+    else
+        ok rollback-log "no rollback recorded"
+    fi
+}
+
+# A snapshot older than the newest policy file means an apply happened
+# without snapshotting (old code ran, or the snapshot was never taken):
+# the next rollback would restore a stale policy. The grace window is
+# generous on purpose — one apply can span a few seconds, and the
+# snapshot is written at its start while the policy file is written at
+# its end — so only a real gap warns.
+check_snapshot() {
+    snap="$SCGKEG_DATA_DIR/qos.snapshot"
+    [ -f "$snap" ] || { ok snapshot "no pre-apply snapshot on disk"; return; }
+    epoch=$(scgkeg_get_config "$snap" epoch 2>/dev/null || true)
+    newest=0
+    for snap_file in global.conf global.up.conf; do
+        snap_ts=$(scgkeg_get_config "$SCGKEG_DATA_DIR/$snap_file" TS 2>/dev/null || true)
+        case "$snap_ts" in
+            ''|*[!0-9]*) ;;
+            *) [ "$snap_ts" -gt "$newest" ] 2>/dev/null && newest="$snap_ts" ;;
+        esac
+    done
+    if [ -n "$epoch" ] && [ "$newest" -gt "$((epoch + 300))" ] 2>/dev/null; then
+        warn snapshot "stale: a policy file is newer (TS $newest) than the snapshot (epoch $epoch); an apply ran without snapshotting"
+    else
+        ok snapshot "present, epoch ${epoch:-unknown}"
+    fi
+}
+
 printf 'SCGKEG doctor — module %s\n' "$ROOTDIR"
 printf 'State: %s\n\n' "$SCGKEG_STATE_DIR"
 check_root
@@ -597,6 +645,9 @@ check_quotas
 check_offload
 check_ipv6
 check_state
+check_connectivity
+check_rollback
+check_snapshot
 check_env
 
 printf '\nResult: %s failure(s), %s warning(s)\n' "$FAILS" "$WARNS"

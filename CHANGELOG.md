@@ -4,6 +4,86 @@
 
 ### Added
 
+- **Connection protection & automatic rollback (V2-N4).** Every
+  user- or timer-initiated apply now snapshots the policy in force
+  (`data/qos.snapshot`: epoch, trigger, interface, requested rate,
+  verbatim copies of the seven policy files, a capped live kernel
+  capture) before any `tc` mutation, runs a connectivity test
+  (`scripts/connectivity.sh`: upstream gateway ping + one reachable
+  client ping), applies the policy, verifies the kernel rules by
+  read-back (unchanged), and runs the connectivity test again. A
+  kernel-verification failure, or a connectivity failure when the
+  identical baseline passed, rolls the previous policy back — policy
+  files and kernel state together, under the same lock, through the
+  normal apply/clear functions with `SCGKEG_TIMER_INTERNAL=1` — and
+  logs the reason to `data/qos.rollback.log` (last 50 lines,
+  `epoch|trigger|iface|requested_kbps|previous_kbps|reason|baseline|after|restore_ok`),
+  `data/qos.error` and `data/scgkeg.log`. A failed baseline or an
+  inconclusive test (no usable ping, no gateway, no reachable client,
+  a usage error, a hung ping) never rolls back: the test cannot tell a
+  broken apply from a broken upstream, so the new policy stays and the
+  warning is logged. The test proves local reachability only — never
+  "the client has internet" and never whether a limit holds (that stays
+  `proof.sh`); a limit bypassed by IPA offload passes it, correctly.
+  `settings.conf: rollback_auto=0` disables automatic rollback
+  (warnings only, default 1). Reconcile's own repairs are not guarded.
+  `qos_engine.sh status` prints the last rollback line; `doctor.sh`
+  reports it as WARN, checks the connectivity test itself (FAIL when
+  ping cannot run, so the degradation is visible, not silent), and
+  warns on a stale snapshot; the diagnostic bundle includes the
+  snapshot, the rollback log and one run of the connectivity test.
+- **Emergency cleanup (`qos_engine.sh emergency-cleanup`, manual only).**
+  Removes the module's own rules and the policy files that describe
+  them, then verifies nothing owned remains — `cleanup()` exposed as a
+  command, not a new removal mechanism. Foreign qdiscs and filters are
+  never touched, a shared clsact hook stays in place, and on failure the
+  state files are kept so a later run can retry. A police filter at a
+  module prio that survives is reported as foreign, not deleted. The
+  WebUI API exposes it (`api.emergencyCleanup()`); the dashboard button
+  waits for PR #4's async job runner.
+
+### Changed
+
+- If restoring the previous policy itself fails verification, the
+  fallback is fail open to no-limit, loudly (owned rules cleared and
+  verified gone, ERROR log + `qos.error`, policy files keep describing
+  the previous policy so the next supervisor tick retries the restore).
+  This fallback is **provisional** — a safety trade-off, pending the
+  user's explicit call.
+- `hotspot.sh` gains a `gateway` subcommand (the upstream gateway, for
+  the connectivity test).
+
+### Tests
+
+- New `tests/test_rollback.sh` (mock tests M0–M13): a successful apply
+  does not roll back; kernel-verification failure restores the previous
+  policy; baseline-pass → after-fail rolls back; baseline-fail commits
+  with a warning and no rollback; inconclusive (no reachable client)
+  commits with a warning; emergency cleanup removes only owned rules
+  and leaves foreign qdiscs/filters alone (second run is a no-op);
+  rollback never rewrites `timers.conf` and the timer still restores at
+  expiry; after a rollback, reconcile reports no drift and installs
+  nothing; repeated applies leave exactly one node at the latest rate
+  and the snapshot describes the previous policy; a failed restore
+  fails open to no-limit, loudly, with the policy files kept for the
+  next tick; the snapshot predates the previous-interface cleanup; no
+  usable ping degrades to kernel-verification-only rollback and doctor
+  reports it as FAIL; `rollback_auto=0` disables rollback and leaves
+  the half-installed state in place; a refusal before any mutation
+  (foreign qdisc) does not roll back. The `tc` mock models install
+  failure and verification mismatch for the new failure modes, and a
+  new `ping` mock scripts pass/fail/inconclusive per invocation.
+
+### Still open / needs a real device (Xiaomi 2209116AG)
+
+- **On-device verification is pending (device testing is paused).**
+  Nothing in this change has run on a phone: whether hotspot clients
+  answer ping (T2's core assumption), which `ping` binary and flags
+  the phone has, whether an upstream outage leaves a good policy in
+  place, and whether emergency cleanup leaves the hotspot usable all
+  still need the on-device checks (D-1–D-9 in the feasibility review).
+### Added
+
 - **Weekly per-device history (`analytics.sh history devices-weekly [mac]`, V2-C).**
   Aggregates the retained per-device daily rows (`data/analytics.devices`,
   `day|mac|down|up|drops`, written by the V2-A accounting in PR #5) into one
