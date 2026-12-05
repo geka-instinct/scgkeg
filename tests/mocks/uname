@@ -1,8 +1,19 @@
 #!/bin/sh
 # Test double for uname.
+#
+# Fixture-driven: $IP_FIXTURE/uname.a holds the `uname -a` line and
+# $IP_FIXTURE/uname.r the `uname -r` line. Without them the mock answers
+# the legacy kernel, 5.10.0-test.
+fixture="${IP_FIXTURE:-}"
 case "${1:-}" in
-  -a) echo "Linux localhost 5.10.0-test #1 SMP PREEMPT aarch64 Toybox" ;;
-  -r) echo "5.10.0-test" ;;
+  -a)
+    if [ -n "$fixture" ] && [ -f "$fixture/uname.a" ]; then cat "$fixture/uname.a"; exit 0; fi
+    echo "Linux localhost 5.10.0-test #1 SMP PREEMPT aarch64 Toybox"
+    ;;
+  -r)
+    if [ -n "$fixture" ] && [ -f "$fixture/uname.r" ]; then cat "$fixture/uname.r"; exit 0; fi
+    echo "5.10.0-test"
+    ;;
   *) echo "Linux" ;;
 esac
 exit 0

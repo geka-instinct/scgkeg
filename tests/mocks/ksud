@@ -1,4 +1,17 @@
 #!/bin/sh
 # Test double for ksud.
+#
+# Fixture-driven: $IP_FIXTURE/ksud holds the `--version` line; a
+# $IP_FIXTURE/ksud.absent marker makes the command fail, modelling a device
+# with no KernelSU (Magisk-only, or no root manager at all — audit 17.8).
+# Without either, the legacy KernelSU version is printed.
+fixture="${IP_FIXTURE:-}"
+if [ -n "$fixture" ] && [ -f "$fixture/ksud.absent" ]; then
+    exit 1
+fi
+if [ -n "$fixture" ] && [ -f "$fixture/ksud" ]; then
+    cat "$fixture/ksud"
+    exit 0
+fi
 echo "KernelSU v1.0.0-test"
 exit 0

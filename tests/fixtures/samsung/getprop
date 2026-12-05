@@ -1,0 +1,15 @@
+ro.product.manufacturer=samsung
+ro.product.model=Galaxy S24
+ro.product.device=e1s
+ro.product.brand=samsung
+ro.build.version.release=15
+ro.build.version.sdk=35
+ro.build.display.id=S921BXXU3AXE3
+ro.build.type=user
+ro.boot.verifiedbootstate=green
+ro.hardware=s5e9945
+ro.soc.model=s5e9945
+ro.board.platform=s5e9945
+ro.vendor.build.version.sdk=34
+ro.build.version.incremental=S921BXXU3AXE3
+ro.build.flavor=e1s-user

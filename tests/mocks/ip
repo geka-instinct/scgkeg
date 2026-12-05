@@ -2,8 +2,16 @@
 # Test double for Android's ip command. Controlled by IP_FIXTURE.
 fixture="${IP_FIXTURE:?IP_FIXTURE not set}"
 case "$*" in
+  "-V")
+    printf 'ip utility, iproute2-ss171113\n'
+    exit 0
+    ;;
   "-o -4 addr show")
     cat "$fixture/addrs" 2>/dev/null
+    exit 0
+    ;;
+  "-o -6 addr show")
+    cat "$fixture/addrs6" 2>/dev/null
     exit 0
     ;;
   "route show default")
@@ -31,6 +39,7 @@ case "$*" in
   "-s link show dev "*)
     iface=${5:-}
     stats_file="$fixture/linkstats.$iface"
+    if grep -q 'RX:' "$stats_file" 2>/dev/null; then cat "$stats_file"; exit 0; fi
     if [ -f "$stats_file" ]; then
         set -- $(cat "$stats_file" 2>/dev/null)
         tx=${1:-0}; rx=${2:-0}

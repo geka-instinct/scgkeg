@@ -1,0 +1,266 @@
+#!/bin/sh
+# V2-N4 — connection protection & automatic rollback.
+#
+# The wrapper around the four applies (qos_guarded_apply) snapshots the
+# previous policy, verifies the kernel rules by read-back, runs a real
+# connectivity test, and rolls back to the previous policy on failure.
+# The differential rule is the point: roll back only on baseline-pass
+# -> after-fail; an inconclusive test NEVER rolls back, and a failed
+# baseline commits with a warning (the test cannot tell a broken apply
+# from a broken upstream). Emergency cleanup is manual only and removes
+# just the module's own rules.
+#
+# The ping mock (tests/mocks/ping) answers for every target unless
+# $PING_STATE/sequence scripts a verdict per invocation; the tc mock
+# (tests/mocks/tc) fails class installs at the rate in
+# $TC_STATE/fail-rate, or installs them at 1kbit when the rate is in
+# $TC_STATE/wrong-rate, so a read-back verification fails.
+. "$(dirname "$0")/lib.sh"
+
+write_fixtures
+
+# scgkeg_log / scgkeg_warn write to SCGKEG_LOG_FILE (tests/lib.sh sets it
+# to $STATE/log/test.log); only timers.sh expire_log also mirrors into
+# $STATE/log/scgkeg.log. Log assertions below read LOG.
+LOG="$STATE/log/test.log"
+
+# Fresh kernel + policy state for one case: no leftover tc state, no
+# policy files, no settings, no scripted ping verdicts, a gateway the
+# connectivity test can resolve, and one REACHABLE client whose row
+# names no interface, so the T2 check runs for any trigger interface.
+# The log is truncated too, so "log contains X" assertions are per-case.
+reset_env() {
+    rm -rf "$TC_STATE" "$STATE/data" "$STATE/config/settings.conf"
+    mkdir -p "$TC_STATE" "$STATE/data" "$STATE/config" "$STATE/log"
+    rm -f "$PING_STATE/sequence" "$PING_STATE/usage-error" "$PING_STATE/hang"
+    rm -f "$TC_STATE/wrong-rate" "$TC_STATE/fail-rate"
+    : > "$STATE/log/scgkeg.log" 2>/dev/null || true
+    : > "$LOG" 2>/dev/null || true
+    printf 'default via 192.168.1.1 dev wlan0 proto dhcp metric 600\n' > "$FIXTURE/routes.all"
+    printf '192.168.43.5|aa:bb:cc:dd:ee:01|REACHABLE||\n' > "$STATE/data/clients.snapshot"
+}
+
+# One verdict per line (pass|fail|inconclusive); each ping invocation
+# consumes the first line. A failing check costs two lines (the attempt
+# plus its one retry); a passing check costs one.
+ping_seq() {
+    : > "$PING_STATE/sequence"
+    for verdict in "$@"; do printf '%s\n' "$verdict" >> "$PING_STATE/sequence"; done
+}
+
+# Mutating tc calls only (replace/add/del): what reconcile must not do
+# after a rollback, and what proves a rollback restored the kernel.
+calls() {
+    grep -cE ' (replace|add|del) ' "$TC_STATE/calls" 2>/dev/null || true
+}
+
+# One --- section of data/qos.snapshot, without its marker line.
+snap_section() {
+    awk -v sec="--- $1" '$0 == sec { on = 1; next } /^--- / { if (on) exit; on = 0 } on { print }' \
+        "$STATE/data/qos.snapshot" 2>/dev/null
+}
+
+rollback_lines() {
+    grep -c '' "$STATE/data/qos.rollback.log" 2>/dev/null || true
+}
+
+# --- M0: a successful apply does not roll back ---------------------------
+reset_env
+run_script qos_engine.sh apply-global 512 wlan1 >/dev/null 2>&1 && pass "M0 first apply succeeds" || fail "M0 first apply failed"
+run_script qos_engine.sh apply-global 1024 wlan1 >/dev/null 2>&1 && pass "M0 second apply succeeds" || fail "M0 second apply failed"
+[ ! -f "$STATE/data/qos.rollback.log" ] && pass "M0 no rollback log after successful applies" || fail "M0 rollback log exists after successful applies"
+assert_contains "$(snap_section global.conf)" "LIMIT_KPS=512" "M0 snapshot holds the first policy (512), not the new one"
+assert_contains "$(cat "$TC_STATE/classes.wlan1")" "rate 1024Kbit" "M0 live classes carry the new rate"
+
+# --- M1: kernel-verification failure restores the previous policy --------
+reset_env
+run_script qos_engine.sh apply-global 512 wlan1 >/dev/null 2>&1 || fail "M1 setup apply failed"
+cp "$STATE/data/global.conf" "$TMP/saved-global.conf"
+cp "$STATE/data/qos.owner" "$TMP/saved-owner" 2>/dev/null || true
+printf '1024' > "$TC_STATE/wrong-rate"
+run_script qos_engine.sh apply-global 1024 wlan1 >/dev/null 2>&1 && fail "M1 apply with the wrong rate succeeded" || pass "M1 apply with the wrong rate fails"
+assert_contains "$(cat "$TC_STATE/classes.wlan1")" "rate 512Kbit" "M1 live classes still carry 512"
+assert_contains "$(cat "$STATE/data/global.conf")" "LIMIT_KPS=512" "M1 global.conf restored to 512"
+# The restore's internal apply re-stamps TS (the "last written" time), so
+# byte-identical is the wrong bar: the policy content must match the saved
+# copy exactly, TS line aside.
+grep -v '^TS=' "$STATE/data/global.conf" > "$TMP/restored-no-ts"
+grep -v '^TS=' "$TMP/saved-global.conf" > "$TMP/saved-no-ts"
+cmp -s "$TMP/restored-no-ts" "$TMP/saved-no-ts" && pass "M1 global.conf content identical to the saved copy (TS aside)" || fail "M1 global.conf content differs from the saved copy"
+cmp -s "$STATE/data/qos.owner" "$TMP/saved-owner" && pass "M1 owner record byte-identical to the saved copy" || fail "M1 owner record differs from the saved copy"
+assert_eq "$(rollback_lines)" "1" "M1 exactly one rollback log line"
+assert_contains "$(cat "$STATE/data/qos.rollback.log")" "kernel verification failed" "M1 rollback log names the trigger"
+tail -n 1 "$STATE/data/qos.rollback.log" | grep -q '|1$' && pass "M1 rollback log records restore_ok=1" || fail "M1 rollback log does not record restore_ok=1"
+assert_contains "$(cat "$STATE/data/qos.error")" "rolled back" "M1 qos.error records the rollback"
+
+# --- M2: baseline-pass -> after-fail rolls back ---------------------------
+reset_env
+run_script qos_engine.sh apply-global 512 wlan1 >/dev/null 2>&1 || fail "M2 setup apply failed"
+# Baseline T1 pass, T2 pass; after T1 fail + retry fail, T2 pass.
+ping_seq pass pass fail fail pass
+run_script qos_engine.sh apply-global 1024 wlan1 >/dev/null 2>&1 && fail "M2 apply succeeded despite the post-apply connectivity failure" || pass "M2 apply fails when connectivity breaks after it"
+assert_contains "$(cat "$TC_STATE/classes.wlan1")" "rate 512Kbit" "M2 live classes still carry 512"
+assert_contains "$(cat "$STATE/data/global.conf")" "LIMIT_KPS=512" "M2 global.conf restored to 512"
+assert_contains "$(cat "$LOG")" "baseline=pass after=fail restore_ok=1" "M2 rollback log line records baseline pass, after fail"
+grep -q '|pass|fail|1$' "$STATE/data/qos.rollback.log" && pass "M2 structured log line has baseline pass, after fail, restore_ok 1" || fail "M2 structured log line is wrong: $(cat "$STATE/data/qos.rollback.log" 2>/dev/null)"
+assert_contains "$(cat "$STATE/data/qos.error")" "connectivity" "M2 qos.error names the connectivity failure"
+
+# --- M3: baseline-fail commits with a warning, no rollback ----------------
+reset_env
+run_script qos_engine.sh apply-global 512 wlan1 >/dev/null 2>&1 || fail "M3 setup apply failed"
+# Baseline T1 fail + retry fail, T2 pass; after the same: the test cannot
+# tell a broken apply from a broken upstream, so the policy stays.
+ping_seq fail fail pass fail fail pass
+run_script qos_engine.sh apply-global 1024 wlan1 >/dev/null 2>&1 && pass "M3 apply succeeds when the baseline also fails" || fail "M3 apply failed though the baseline also failed"
+assert_contains "$(cat "$TC_STATE/classes.wlan1")" "rate 1024Kbit" "M3 live classes carry the new rate"
+assert_contains "$(cat "$STATE/data/global.conf")" "LIMIT_KPS=1024" "M3 global.conf carries the new rate"
+[ ! -f "$STATE/data/qos.rollback.log" ] && pass "M3 no rollback when the baseline also fails" || fail "M3 rolled back though the baseline also failed"
+assert_contains "$(cat "$LOG")" "baseline also failed" "M3 warning explains why the new policy stays"
+
+# --- M4: inconclusive test (no REACHABLE client) never rolls back ---------
+reset_env
+run_script qos_engine.sh apply-global 512 wlan1 >/dev/null 2>&1 || fail "M4 setup apply failed"
+rm -f "$STATE/data/clients.snapshot"
+ping_seq pass pass
+run_script qos_engine.sh apply-global 1024 wlan1 >/dev/null 2>&1 && pass "M4 apply succeeds when the test is inconclusive" || fail "M4 apply failed on an inconclusive test"
+assert_contains "$(cat "$TC_STATE/classes.wlan1")" "rate 1024Kbit" "M4 live classes carry the new rate"
+[ ! -f "$STATE/data/qos.rollback.log" ] && pass "M4 no rollback on an inconclusive test" || fail "M4 rolled back on an inconclusive test"
+assert_contains "$(cat "$LOG")" "inconclusive" "M4 warning records the inconclusive test"
+
+# --- M5: emergency cleanup removes only the module's own rules -----------
+reset_env
+printf 'qdisc clsact ffff: parent ffff:fff1\n' > "$TC_STATE/ingress.wlan1"
+run_script qos_engine.sh apply-global 512 wlan1 >/dev/null 2>&1 || fail "M5 global apply failed"
+run_script qos_engine.sh apply-device 192.168.43.5 256 wlan1 >/dev/null 2>&1 || fail "M5 device apply failed"
+run_script qos_engine.sh apply-device-up 192.168.43.6 128 wlan1 >/dev/null 2>&1 || fail "M5 device upload apply failed"
+# Foreign rules the cleanup must never touch: a netem root on the other
+# interface, and a police filter at the module's global prio 999 that the
+# module never installed (no apply-global-up ran here).
+printf 'qdisc netem 8001: root refcnt 2 limit 1000 delay 100ms\n' > "$TC_STATE/qdisc.wlan0"
+printf 'filter parent ffff: protocol ip pref 999 u32 match u32 0x0 0x0 police rate 100Kbit burst 3000b drop flowid :1\n' >> "$TC_STATE/ingressfilters.wlan1"
+out=$(run_script qos_engine.sh emergency-cleanup 2>&1) && pass "M5 emergency cleanup succeeds" || fail "M5 emergency cleanup failed"
+[ ! -f "$TC_STATE/qdisc.wlan1" ] && pass "M5 owned root removed" || fail "M5 owned root survived cleanup"
+[ ! -f "$TC_STATE/classes.wlan1" ] && pass "M5 owned classes removed" || fail "M5 owned classes survived cleanup"
+for gone in global.conf qos.devices qos.devices.up qos.owner qos.owner.up; do
+    [ ! -f "$STATE/data/$gone" ] && pass "M5 policy file $gone removed" || fail "M5 policy file $gone survived cleanup"
+done
+up_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && up_count=$(grep -c police "$TC_STATE/ingressfilters.wlan1" || true)
+assert_eq "$up_count" "1" "M5 exactly one police filter remains: the foreign one"
+assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "100Kbit" "M5 foreign filter at prio 999 left untouched"
+assert_contains "$(cat "$TC_STATE/qdisc.wlan0")" "netem" "M5 foreign netem root left untouched"
+assert_contains "$(cat "$TC_STATE/ingress.wlan1")" "clsact" "M5 shared clsact qdisc still present"
+assert_contains "$out" "Left in place" "M5 output reports the foreign filter left in place"
+grep -q 'emergency-cleanup' "$STATE/data/qos.rollback.log" && pass "M5 cleanup recorded in the rollback log" || fail "M5 cleanup not recorded in the rollback log"
+tail -n 1 "$STATE/data/qos.rollback.log" | grep -q '|1$' && pass "M5 cleanup log line records restore_ok=1" || fail "M5 cleanup log line does not record restore_ok=1"
+run_script qos_engine.sh emergency-cleanup >/dev/null 2>&1 && pass "M5 second cleanup is a no-op success" || fail "M5 second cleanup failed"
+
+# --- M6: rollback does not corrupt the timer's previous -------------------
+reset_env
+run_script qos_engine.sh apply-global 512 wlan1 >/dev/null 2>&1 || fail "M6 setup apply failed"
+now=$(date +%s)
+printf 'global|global|%s|restore|512\n' "$((now + 3600))" > "$STATE/data/timers.conf"
+cp "$STATE/data/timers.conf" "$TMP/saved-timers.conf"
+printf '1024' > "$TC_STATE/wrong-rate"
+run_script qos_engine.sh apply-global 1024 wlan1 >/dev/null 2>&1 && fail "M6 phase 1 apply succeeded" || pass "M6 phase 1 apply fails"
+cmp -s "$STATE/data/timers.conf" "$TMP/saved-timers.conf" && pass "M6 phase 1 timer record untouched by the rollback" || fail "M6 phase 1 timer record changed by the rollback"
+assert_contains "$(cat "$TC_STATE/classes.wlan1")" "rate 512Kbit" "M6 phase 1 live classes still carry 512"
+# Phase 2: a timer set while the first runs carries a divergent previous
+# (256). The rollback still restores the snapshot's live previous (512);
+# the timer record keeps its own previous for when it expires.
+printf 'global|global|%s|restore|256\n' "$((now + 3600))" > "$STATE/data/timers.conf"
+run_script qos_engine.sh apply-global 1024 wlan1 >/dev/null 2>&1 && fail "M6 phase 2 apply succeeded" || pass "M6 phase 2 apply fails"
+assert_contains "$(cat "$TC_STATE/classes.wlan1")" "rate 512Kbit" "M6 phase 2 rollback restores the snapshot rate, not the timer previous"
+assert_contains "$(cat "$STATE/data/timers.conf")" "|restore|256" "M6 phase 2 timer previous stays 256"
+# Phase 3: the timer still expires normally afterwards.
+printf 'global|global|%s|restore|512\n' "$((now - 10))" > "$STATE/data/timers.conf"
+run_script timers.sh tick >/dev/null 2>&1 && pass "M6 phase 3 tick succeeds" || fail "M6 phase 3 tick failed"
+grep -q '^global|global|' "$STATE/data/timers.conf" 2>/dev/null && fail "M6 phase 3 timer record survived expiry" || pass "M6 phase 3 timer record dropped after expiry"
+assert_contains "$(cat "$STATE/data/global.conf")" "LIMIT_KPS=512" "M6 phase 3 global still 512 after expiry"
+assert_contains "$(cat "$STATE/log/scgkeg.log")" "timer expired: global limit restored to 512kbit/s" "M6 phase 3 expiry logged the restore"
+
+# --- M7: rollback does not fight the supervisor ---------------------------
+reset_env
+run_script qos_engine.sh apply-global 512 wlan1 >/dev/null 2>&1 || fail "M7 setup apply failed"
+ping_seq pass pass fail fail pass
+run_script qos_engine.sh apply-global 1024 wlan1 >/dev/null 2>&1 && fail "M7 apply succeeded" || pass "M7 apply fails and rolls back"
+before=$(calls)
+: > "$LOG"
+run_script qos_engine.sh reconcile >/dev/null 2>&1 && pass "M7 reconcile succeeds" || fail "M7 reconcile failed"
+assert_eq "$(calls)" "$before" "M7 reconcile issues no mutating tc call after a rollback"
+assert_not_contains "$(cat "$LOG")" "qos repaired" "M7 reconcile reports no repair after a rollback"
+
+# --- M8: ten repeated applies leave exactly one node at the latest rate ---
+reset_env
+rate=100
+while [ "$rate" -le 1000 ]; do
+    run_script qos_engine.sh apply-global "$rate" wlan1 >/dev/null 2>&1 || fail "M8 apply $rate failed"
+    rate=$((rate + 100))
+done
+assert_eq "$(grep -c 'rate 1000Kbit' "$TC_STATE/classes.wlan1" 2>/dev/null || true)" "2" "M8 exactly two classes at the latest rate"
+assert_eq "$(grep -c '' "$TC_STATE/classes.wlan1" 2>/dev/null || true)" "2" "M8 exactly two class lines, no duplicates"
+assert_contains "$(snap_section global.conf)" "LIMIT_KPS=900" "M8 snapshot holds the 9th policy (900), not the first"
+[ ! -f "$STATE/data/qos.rollback.log" ] && pass "M8 no rollback across ten clean applies" || fail "M8 rolled back during clean applies"
+
+# --- M9: a failed restore fails open, loudly, and the next tick retries ---
+reset_env
+run_script qos_engine.sh apply-global 512 wlan1 >/dev/null 2>&1 || fail "M9 setup apply failed"
+printf '1024' > "$TC_STATE/wrong-rate"
+printf '512' > "$TC_STATE/fail-rate"
+run_script qos_engine.sh apply-global 1024 wlan1 >/dev/null 2>&1 && fail "M9 apply succeeded" || pass "M9 apply fails"
+[ ! -f "$TC_STATE/qdisc.wlan1" ] && pass "M9 owned root is gone after fail-open" || fail "M9 owned root survived fail-open"
+assert_contains "$(cat "$STATE/data/qos.error")" "rollback failed" "M9 qos.error records the failed rollback"
+assert_contains "$(cat "$STATE/data/qos.error")" "cleared" "M9 qos.error says the owned rules were cleared"
+tail -n 1 "$STATE/data/qos.rollback.log" | grep -q '|0$' && pass "M9 rollback log records restore_ok=0" || fail "M9 rollback log does not record restore_ok=0"
+assert_contains "$(cat "$STATE/data/global.conf")" "LIMIT_KPS=512" "M9 policy files keep describing the previous policy"
+rm -f "$TC_STATE/wrong-rate" "$TC_STATE/fail-rate"
+run_script qos_engine.sh reconcile >/dev/null 2>&1 && pass "M9 reconcile succeeds" || fail "M9 reconcile failed"
+assert_contains "$(cat "$TC_STATE/qdisc.wlan1")" "htb" "M9 next tick re-installs the htb root"
+assert_contains "$(cat "$TC_STATE/classes.wlan1")" "rate 512Kbit" "M9 next tick restores the 512 classes"
+
+# --- M10: the snapshot predates the previous-interface cleanup ------------
+reset_env
+printf '32: wlan2: <BROADCAST,UP>\n' >> "$FIXTURE/links"
+run_script qos_engine.sh apply-global 256 wlan0 >/dev/null 2>&1 || fail "M10 first apply on wlan0 failed"
+assert_contains "$(cat "$TC_STATE/qdisc.wlan0")" "htb" "M10 htb root installed on wlan0"
+printf '512' > "$TC_STATE/wrong-rate"
+run_script qos_engine.sh apply-global 512 wlan2 >/dev/null 2>&1 && fail "M10 apply on wlan2 succeeded" || pass "M10 apply on wlan2 fails"
+assert_contains "$(snap_section global.conf)" "IFACE=wlan0" "M10 snapshot names the previous interface wlan0"
+assert_contains "$(snap_section global.conf)" "LIMIT_KPS=256" "M10 snapshot holds the previous rate 256"
+assert_contains "$(cat "$TC_STATE/qdisc.wlan0")" "htb" "M10 htb root restored on wlan0"
+assert_contains "$(cat "$TC_STATE/classes.wlan0")" "rate 256Kbit" "M10 classes restored to 256 on wlan0"
+assert_contains "$(cat "$STATE/data/global.conf")" "IFACE=wlan0" "M10 global.conf back on wlan0"
+[ ! -f "$TC_STATE/qdisc.wlan2" ] && pass "M10 the new root on wlan2 is swept away" || fail "M10 a root remains on wlan2"
+tail -n 1 "$STATE/data/qos.rollback.log" | grep -q '|1$' && pass "M10 rollback log records restore_ok=1" || fail "M10 rollback log does not record restore_ok=1"
+
+# --- M11: no ping degrades to kernel-verification-only rollback -----------
+reset_env
+out=$(export SCGKEG_PING=/nonexistent/ping; run_script qos_engine.sh apply-global 512 wlan1 2>&1) && pass "M11 apply succeeds without ping" || fail "M11 apply failed without ping"
+assert_contains "$(cat "$LOG")" "inconclusive" "M11 log records the inconclusive connectivity test"
+doc=$(export SCGKEG_PING=/nonexistent/ping; run_script doctor.sh 2>&1 || true)
+assert_contains "$doc" "FAIL connectivity-test" "M11 doctor reports the connectivity test as failed"
+printf '1024' > "$TC_STATE/wrong-rate"
+out=$(export SCGKEG_PING=/nonexistent/ping; run_script qos_engine.sh apply-global 1024 wlan1 2>&1) && fail "M11 apply with the wrong rate succeeded" || pass "M11 kernel failure still fails without ping"
+assert_contains "$(cat "$TC_STATE/classes.wlan1")" "rate 512Kbit" "M11 kernel-verification rollback still restores 512 without ping"
+tail -n 1 "$STATE/data/qos.rollback.log" | grep -q '|1$' && pass "M11 rollback log records restore_ok=1" || fail "M11 rollback log does not record restore_ok=1"
+
+# --- M12: rollback_auto=0 disables rollback -------------------------------
+reset_env
+mkdir -p "$STATE/config"
+printf 'rollback_auto=0\n' > "$STATE/config/settings.conf"
+run_script qos_engine.sh apply-global 512 wlan1 >/dev/null 2>&1 || fail "M12 setup apply failed"
+printf '1024' > "$TC_STATE/wrong-rate"
+run_script qos_engine.sh apply-global 1024 wlan1 >/dev/null 2>&1 && fail "M12 apply with the wrong rate succeeded" || pass "M12 apply with the wrong rate fails"
+assert_contains "$(cat "$TC_STATE/classes.wlan1")" "rate 1Kbit" "M12 half-installed 1Kbit classes stay: no rollback ran"
+[ ! -f "$STATE/data/qos.rollback.log" ] && pass "M12 no rollback log when rollback_auto=0" || fail "M12 rolled back despite rollback_auto=0"
+assert_contains "$(cat "$STATE/data/qos.error")" "verification failed" "M12 qos.error keeps the verification failure"
+
+# --- M13: a refusal before any mutation does not roll back ----------------
+reset_env
+printf 'qdisc netem 8001: root refcnt 2 limit 1000 delay 100ms\n' > "$TC_STATE/qdisc.wlan1"
+rm -f "$STATE/data/qos.owner"
+out=$(run_script qos_engine.sh apply-global 512 wlan1 2>&1) && fail "M13 foreign qdisc was replaced" || pass "M13 foreign qdisc refused"
+assert_contains "$out" "foreign" "M13 refusal names the reason"
+assert_contains "$(cat "$TC_STATE/qdisc.wlan1")" "netem" "M13 foreign qdisc left untouched"
+[ ! -f "$STATE/data/qos.rollback.log" ] && pass "M13 no rollback for a refusal before any mutation" || fail "M13 rolled back though nothing changed"
+
+finish
