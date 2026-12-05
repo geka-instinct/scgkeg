@@ -76,6 +76,7 @@ check_file_modes() {
         scripts/device_manager.sh scripts/timers.sh scripts/proof.sh \
         scripts/offload.sh scripts/analytics.sh scripts/database.sh \
         scripts/doctor.sh scripts/diag_export.sh scripts/webui_job.sh \
+        scripts/quotas.sh \
         tests/mocks/ip tests/mocks/tc tests/mocks/iw tests/mocks/id \
         tests/mocks/getprop tests/mocks/uname tests/mocks/logcat \
         tests/mocks/dmesg tests/mocks/ksud; do
