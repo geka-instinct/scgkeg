@@ -1,0 +1,15 @@
+#!/bin/sh
+# Test double for dumpsys.
+case "$*" in
+  "package com.android.tethering")
+    cat <<'EOF'
+Packages:
+  Package [com.android.tethering] (1234567):
+    userId=1068
+    versionCode=34
+    versionName=2025.06.01
+EOF
+    ;;
+  *) exit 1 ;;
+esac
+exit 0
