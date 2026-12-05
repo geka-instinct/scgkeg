@@ -196,6 +196,24 @@
   bytes, an impossible day such as Feb 30) are skipped, never counted.
   Merges after PR #5 (V2-A). On-device verification is pending (device
   testing is paused).
+
+### Changed
+
+
+- *All timestamps are UTC; all day boundaries are UTC (C-C12).** Log lines
+    (`scgkeg_log`, the lifecycle scripts' `log()`, the timer expiry log) now
+    use `date -u` instead of local time, and `analytics.sh today()` now
+      derives the day from `scgkeg_epoch_ymd()` (UTC by arithmetic) instead of
+  local `date '+%Y-%m-%d'`, so the log timestamp, the epoch day and the
+    analytics day can no longer disagree near midnight (an event at 00🕥:30
+    local, UTC+2, used to be logged under the local date while belonging to
+  the previous UTC day). The doctor's log-error check already used the UTC
+    day and needed no change. Documented in `docs/ARCHITECTURE.md`
+    ("Time base"). No retention change (30 → 62 days stays V2-B's decision),
+    no timezone option, no change to timer expiry semantics. Visible change
+    on the reference device: log timestamps now read two hours earlier
+    (UTC instead of EET) — that is the fix itself.
+  
 ## v1.4.1 (2026-12-05)
 
 ### Added
@@ -559,22 +577,6 @@
     survives). No WebUI change in this chunk; the WebUI reads the new
     commands later.
     
-    ### Changed
-
-- **All timestamps are UTC; all day boundaries are UTC (C-C12).** Log lines
-  (`scgkeg_log`, the lifecycle scripts' `log()`, the timer expiry log) now
-  use `date -u` instead of local time, and `analytics.sh today()` now
-  derives the day from `scgkeg_epoch_ymd()` (UTC by arithmetic) instead of
-  local `date '+%Y-%m-%d'`, so the log timestamp, the epoch day and the
-  analytics day can no longer disagree near midnight (an event at 00:30
-  local, UTC+2, used to be logged under the local date while belonging to
-  the previous UTC day). The doctor's log-error check already used the UTC
-  day and needed no change. Documented in `docs/ARCHITECTURE.md`
-  ("Time base"). No retention change (30 → 62 days stays V2-B's decision),
-  no timezone option, no change to timer expiry semantics. Visible change
-  on the reference device: log timestamps now read two hours earlier
-  (UTC instead of EET) — that is the fix itself.
-
 ## v1.3.5 — duplicate u32 nodes, timer previous, update.json automation
 
 ### Fixed
