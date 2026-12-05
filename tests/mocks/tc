@@ -190,6 +190,33 @@ case "$obj:$action" in
         ;;
     filter:show)
         if ingress_parent "$parent" || [ "$ingress" = "1" ]; then
+            if [ "$stats" = "1" ] && [ -f "$state/ingressfilters.$dev" ]; then
+                # -s prints one multi-line block per filter, like real tc:
+                # the match as hex (no -p) and a Sent line from
+                # ingressstats.$dev ("prio bytes drops"). A filter with no
+                # stats entry prints no Sent line, so it yields no counter.
+                while IFS= read -r line; do
+                    pref=$(printf '%s' "$line" | awk '{ for (i=1;i<=NF;i++) if ($i=="pref") print $(i+1) }')
+                    src=$(printf '%s' "$line" | awk '{ for (i=1;i<=NF;i++) if ($i=="src") print $(i+1) }')
+                    rate=$(printf '%s' "$line" | awk '{ for (i=1;i<=NF;i++) if ($i=="rate") print $(i+1) }')
+                    burst=$(printf '%s' "$line" | awk '{ for (i=1;i<=NF;i++) if ($i=="burst") print $(i+1) }')
+                      bytes=$(awk -v p="$pref" '{ gsub("[|]", " "); if ($1 == p) print $2 }' "$state/ingressstats.$dev" 2>/dev/null)
+                      pkts=$(awk -v p="$pref" '{ gsub("[|]", " "); if ($1 == p) print (NF >= 4 ? $3 : 10) }' "$state/ingressstats.$dev" 2>/dev/null)
+                    drops=$(awk -v p="$pref" '{ gsub("[|]", " "); if ($1 == p) print (NF >= 4 ? $4 : $3) }' "$state/ingressstats.$dev" 2>/dev/null)
+                    printf 'filter protocol ip pref %s u32 chain 0\n' "$pref"
+                    printf 'filter protocol ip pref %s u32 chain 0 fh 800::800 order 2048 key ht 800 bkt 0 terminal flowid ??? not_in_hw\n' "$pref"
+                    if [ -n "$src" ]; then
+                        addr=${src%%/*}
+                        printf '  match %s/ffffffff at 0\n' "$(printf '%02x%02x%02x%02x' $(printf '%s' "$addr" | tr '.' ' '))"
+                    else
+                        printf '  match 00000000/00000000 at 0\n'
+                    fi
+                    printf ' police 0x1 rate %s burst %s mtu 2Kb action drop overhead 0b\n' "$rate" "$burst"
+                    printf '\tref 1 bind 1\n'
+                    [ -n "$bytes" ] && printf ' Sent %s bytes %s pkt (dropped %s, overlimits 0 requeues 0)\n' "$bytes" "${pkts:-10}" "${drops:-0}"
+                done < "$state/ingressfilters.$dev"
+                exit 0
+            fi
             [ -f "$state/ingressfilters.$dev" ] && cat "$state/ingressfilters.$dev"
             exit 0
         fi

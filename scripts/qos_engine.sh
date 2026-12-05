@@ -16,6 +16,9 @@
 #   reconcile                  re-apply saved policy only when it drifted
 #   cleanup                    remove recorded SCGKEG-owned rules
 #   status                     show verified qdisc/class state
+#   device-counters [IFACE]    per-device byte counters (V2-A), one row
+#                              per MAC: mac|dl_class|dl_bytes|up_prio|
+#                              up_bytes|up_drops (read-only, no lock)
 #
 # Hierarchy (iproute2 tc):
 #   root 1: htb default 10
@@ -1351,6 +1354,12 @@ reconcile() (
             scgkeg_log "WARNING: upload limit repair failed on $active: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
         fi
     fi
+    # The IPA offload path is switched on when the hotspot starts, before
+    # any limit is applied — so a restart can leave the setting lost while
+    # limits still exist. Re-assert the guard every cycle: ensure() is
+    # silent while the setting is already 1, and only logs when it has to
+    # set, restore or report a failure.
+    offload_guard
     return 0
 )
 
@@ -1494,6 +1503,86 @@ status() (
 # Every command that changes tc state or the state files takes the shared
 # lock first: the supervisor, the WebUI bridge and a hand-run command can
 # otherwise read-modify-write the same files at once.
+# Per-device byte counters (V2-A): read the kernel counters the module
+# owns and resolve them to MACs, one row per device:
+#   mac|dl_class|dl_bytes|up_prio|up_bytes|up_drops
+# dl_class is the HTB class (1:100..1:999, "-" when the device has no
+# download class) and dl_bytes its Sent bytes; up_prio is the ingress
+# police slot (10..99, "-" when there is no upload filter), up_bytes the
+# bytes the police let through and up_drops the packets it dropped. One
+# `tc -s` call per direction, never one per device. Resolution is
+# class -> IP via qos.devices, prio -> IP via qos.devices.up, then
+# IP -> MAC via device.bind with clients.snapshot as fallback, so a device
+# that moved to a new address (hotspot subnet change) keeps its identity.
+# Rows that cannot be resolved to a MAC are skipped and counted on stderr:
+# a class the module did not record is not a device. Read-only: no state
+# lock, no writes. With only BusyBox tc there are no class counters, so
+# this prints a warning and no rows instead of pretending.
+device_counters() (
+    iface="${1:-$(iface_from_state 2>/dev/null || true)}"
+    [ -n "$iface" ] || { printf 'device-counters: no hotspot interface\n' >&2; return 1; }
+    scgkeg_iface_exists "$iface" || { printf 'device-counters: interface does not exist: %s\n' "$iface" >&2; return 1; }
+    scgkeg_tc_resolve || { printf 'device-counters: no traffic-control binary found\n' >&2; return 1; }
+    if [ "$SCGKEG_TC_HTB" != "1" ]; then
+        printf 'device-counters: per-device counters need iproute2 tc with htb support\n' >&2
+        return 0
+    fi
+
+    # Download: one `tc -s class show`, parsed by scgkeg_class_counters.
+    dl_rows=$(scgkeg_tc -s class show dev "$iface" 2>/dev/null | scgkeg_strip_noise | scgkeg_class_counters)
+    # Upload: one `tc -s filter show` on the ingress hook, parsed by
+    # scgkeg_ingress_counters. The parent selector is resolved per call:
+    # the hook can change (netd re-attaches clsact) between commands.
+    scgkeg_set_ingress_parent "$iface" 2>/dev/null
+    # shellcheck disable=SC2086 # SCGKEG_INGRESS_PARENT is one selector
+    # word ("ingress") or two ("parent ffff:").
+    up_rows=$(scgkeg_tc -s filter show dev "$iface" $SCGKEG_INGRESS_PARENT 2>/dev/null | scgkeg_strip_noise | scgkeg_ingress_counters)
+
+    tmp="$SCGKEG_RUN_DIR/device-counters.$$.tmp"
+    : > "$tmp" 2>/dev/null || { printf 'device-counters: cannot write %s\n' "$tmp" >&2; return 1; }
+    skipped=0
+    while IFS='|' read -r class bytes; do
+        [ -n "$class" ] || continue
+        ip=$("$SCGKEG_AWK" -F'|' -v c="$class" -v ifc="$iface" '$3 == c && $4 == ifc { print $1; exit }' "$DEVICE_FILE" 2>/dev/null)
+        [ -n "$ip" ] || { skipped=$((skipped + 1)); continue; }
+        mac=$("$SCGKEG_AWK" -F'|' -v ip="$ip" '$4 == ip { print tolower($2); exit }' "$BIND_FILE" 2>/dev/null)
+        [ -n "$mac" ] || mac=$(bind_mac_for_ip "$ip" 2>/dev/null || true)
+        [ -n "$mac" ] || { skipped=$((skipped + 1)); continue; }
+        printf '%s|%s|%s|-|0|0\n' "$mac" "$class" "$bytes" >> "$tmp"
+    done <<EOF
+$dl_rows
+EOF
+    while IFS='|' read -r prio src bytes drops; do
+        [ -n "$prio" ] || continue
+        ip=$("$SCGKEG_AWK" -F'|' -v p="$prio" -v ifc="$iface" '$3 == p && $4 == ifc { print $1; exit }' "$DEVICE_UP_FILE" 2>/dev/null)
+        # The filter's own match is the address being policed: trust it
+        # over the record (a stale record must not steal another device's
+        # bytes). The record is only a cross-check.
+        [ -n "$ip" ] && [ "$ip" = "$src" ] || ip="$src"
+        mac=$("$SCGKEG_AWK" -F'|' -v ip="$ip" '$4 == ip { print tolower($2); exit }' "$BIND_FILE" 2>/dev/null)
+        [ -n "$mac" ] || mac=$(bind_mac_for_ip "$ip" 2>/dev/null || true)
+        [ -n "$mac" ] || { skipped=$((skipped + 1)); continue; }
+        printf '%s|-|0|%s|%s|%s\n' "$mac" "$prio" "$bytes" "$drops" >> "$tmp"
+    done <<EOF
+$up_rows
+EOF
+    [ "$skipped" -gt 0 ] && printf 'device-counters: skipped %s unresolvable counter row(s) on %s\n' "$skipped" "$iface" >&2
+    "$SCGKEG_AWK" -F'|' '
+        { mac = $1
+          dlb[mac] += $3; upb[mac] += $5; drp[mac] += $6
+          if (dlc[mac] == "" && $2 != "-") dlc[mac] = $2
+          if (upp[mac] == "" && $4 != "-") upp[mac] = $4
+          if (!(mac in seen)) { seen[mac] = 1; order[++n] = mac }
+        }
+        END {
+            # Insertion sort of the MAC list: few devices, deterministic output.
+            for (i = 2; i <= n; i++) { k = order[i]; j = i - 1; while (j >= 1 && order[j] > k) { order[j + 1] = order[j]; j-- } order[j + 1] = k }
+            for (i = 1; i <= n; i++) { m = order[i]; printf "%s|%s|%s|%s|%s|%s\n", m, (dlc[m] == "" ? "-" : dlc[m]), dlb[m] + 0, (upp[m] == "" ? "-" : upp[m]), upb[m] + 0, drp[m] + 0 }
+        }' "$tmp"
+    "$SCGKEG_RM" -f "$tmp" 2>/dev/null || true
+    return 0
+)
+
 case "${1:-status}" in
     apply-global|clear-global|apply-device|remove-device|apply-global-up|clear-global-up|apply-device-up|remove-device-up|cleanup|reconcile)
         if ! scgkeg_lock_take; then
@@ -1525,8 +1614,9 @@ case "${1:-status}" in
     remove-device-up) remove_device_up "${2:-}"; rc=$?; bind_drop up "${2:-}"; offload_guard; exit "$rc" ;;
     cleanup) cleanup; offload_guard ;;
     status) status ;;
+    device-counters) device_counters "${2:-}" ;;
     *)
-        printf 'Usage: %s {capabilities|apply-global RATE [IFACE]|clear-global|apply-global-up RATE [IFACE]|clear-global-up|apply-device IP RATE [IFACE]|remove-device IP|apply-device-up IP RATE [IFACE]|remove-device-up IP|reconcile|cleanup|status}\n' "$0" >&2
+        printf 'Usage: %s {capabilities|apply-global RATE [IFACE]|clear-global|apply-global-up RATE [IFACE]|clear-global-up|apply-device IP RATE [IFACE]|remove-device IP|apply-device-up IP RATE [IFACE]|remove-device-up IP|reconcile|cleanup|status|device-counters [IFACE]}\n' "$0" >&2
         exit 2
         ;;
 esac
