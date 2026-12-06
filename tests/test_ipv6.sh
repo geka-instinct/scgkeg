@@ -283,4 +283,21 @@ assert_not_contains "$doc" 'ipv6-unshaped' "and stops warning"
 proof_out=$(run_script proof.sh 5 2>/dev/null)
 assert_contains "$proof_out" 'protocol ipv6' "proof lists the installed IPv6 download filters"
 
+# (g2) The reason an IPv6 upload catch-all could not be installed is kept:
+# tc's stderr is in the log line and in data/qos.upload-ipv6.error (it
+# survives clear_error), and a later successful install removes it.
+UPV6="$STATE/data/qos.upload-ipv6.error"
+rm -f "$UPV6"
+: > "$TC_STATE/fail-ipv6"
+run_script qos_engine.sh apply-global-up 512 wlan1 >/dev/null 2>&1
+assert_contains "$(cat "$SCGKEG_LOG_FILE" 2>/dev/null)" 'IPv4-only (tc: ' "the IPv6 upload warning carries tc's error"
+assert_contains "$(cat "$SCGKEG_LOG_FILE" 2>/dev/null)" 'Invalid argument' "the warning names the kernel's reason"
+assert_contains "$(cat "$UPV6" 2>/dev/null)" 'tc_error=' "the failure reason is written to the data file"
+assert_contains "$(cat "$UPV6" 2>/dev/null)" 'rate_kbps=512' "the data file records the rate"
+assert_contains "$(cat "$UPV6" 2>/dev/null)" 'ingress_filters_at_failure:' "the data file carries the ingress filter list"
+assert_eq "$([ -f "$STATE/data/qos.error" ] && echo present || echo absent)" "absent" "the apply still succeeds and clears qos.error"
+rm -f "$TC_STATE/fail-ipv6"
+run_script qos_engine.sh apply-global-up 512 wlan1 >/dev/null 2>&1
+assert_eq "$([ -f "$UPV6" ] && echo present || echo absent)" "absent" "a successful IPv6 install removes the failure record"
+
 finish
