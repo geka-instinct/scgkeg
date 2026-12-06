@@ -191,6 +191,21 @@ assert_eq "$hasf" 'yes' "filter_has_ip finds the IPv6 download filter in a prett
 cntf=$(SCGKEG_STATE_DIR="$STATE" "$TEST_SH" -c '. "$PROJECT_ROOT/scripts/common.sh" >/dev/null 2>&1; scgkeg_egress_filter_count_for_ip wlan1 100 2001:0db8:0000:0000:0000:0000:0000:0005/128 ipv6' _)
 assert_eq "$cntf" '1' "egress_filter_count_for_ip counts one node per address in a pretty listing"
 rm -f "$TC_STATE/tc-ip6-pretty"
+# Compressed pretty form: what real modern iproute2 prints for an ip6
+# match (`2001:db8::5/128`). Verification must expand the printed token,
+# not just the expected value, or every address reads as uncovered.
+: > "$TC_STATE/tc-ip6-compressed"
+out=$(run_script qos_engine.sh apply-device 192.168.43.5 256 wlan1)
+assert_contains "$out" 'full' "compressed listing: applying a device limit still reports full coverage"
+has6=$(SCGKEG_STATE_DIR="$STATE" "$TEST_SH" -c '. "$PROJECT_ROOT/scripts/common.sh" >/dev/null 2>&1; if scgkeg_ingress_has_ip6 wlan1 10 2001:0db8:0000:0000:0000:0000:0000:0005; then echo yes; else echo no; fi' _)
+assert_eq "$has6" 'yes' "ingress_has_ip6 reads a compressed pretty listing"
+cnt6=$(SCGKEG_STATE_DIR="$STATE" "$TEST_SH" -c '. "$PROJECT_ROOT/scripts/common.sh" >/dev/null 2>&1; scgkeg_ingress_police_count_for_ip wlan1 10 2001:0db8:0000:0000:0000:0000:0000:0005/128 ipv6' _)
+assert_eq "$cnt6" '1' "ingress_police_count_for_ip reads a compressed pretty listing"
+hasf=$(SCGKEG_STATE_DIR="$STATE" "$TEST_SH" -c '. "$PROJECT_ROOT/scripts/common.sh" >/dev/null 2>&1; if scgkeg_filter_has_ip wlan1 1: 2001:0db8:0000:0000:0000:0000:0000:0005 1:100 ipv6; then echo yes; else echo no; fi' _)
+assert_eq "$hasf" 'yes' "filter_has_ip reads a compressed pretty listing"
+cntf=$(SCGKEG_STATE_DIR="$STATE" "$TEST_SH" -c '. "$PROJECT_ROOT/scripts/common.sh" >/dev/null 2>&1; scgkeg_egress_filter_count_for_ip wlan1 100 2001:0db8:0000:0000:0000:0000:0000:0005/128 ipv6' _)
+assert_eq "$cntf" '1' "egress_filter_count_for_ip reads a compressed pretty listing"
+rm -f "$TC_STATE/tc-ip6-compressed"
 # Duplicate detection: two identical IPv6 nodes for one address (the
 # kernel's append behaviour) must be reported, not silently counted once.
 dup=$(grep 'match ip6 src 2001:0db8:0000:0000:0000:0000:0000:0005' "$TC_STATE/ingressfilters.wlan1")
