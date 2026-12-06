@@ -277,11 +277,11 @@ while [ ! -e "$STOP_FILE" ]; do
                 # background so the supervisor loop never waits for its
                 # 30 s window. It only records a verdict; it never
                 # blocks or changes an apply.
-                (exec "${SCGKEG_SH:-/system/bin/sh}" "$PROBE" auto >> "$LOG_FILE" 2>&1 &)
+                (exec "${SCGKEG_SH:-/system/bin/sh}" "$PROBE" auto >> "$LOG_FILE" 2>&1) &
                                 probe_pid=$!
                 fi
             # Quotas run last: they evaluate the fresh counters the sample
-            # just folded, after timers and the QoS reconcile have settled.
+            # just folded, after timers and the QoS reconcile have settl
             if [ -f "$QUOTAS" ]; then
                 run_sh "$QUOTAS" tick >> "$LOG_FILE" 2>&1 || true
             fi
