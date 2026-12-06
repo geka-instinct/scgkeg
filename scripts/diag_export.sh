@@ -37,7 +37,7 @@ fi
 
 DIAG_LINES_MAX="${SCGKEG_DIAG_LINES:-400}"
 OUT_DIR="${1:-${SCGKEG_DIAG_DIR:-/sdcard/Download}}"
-STAMP="${SCGKEG_DIAG_STAMP:-$("$SCGKEG_DATE" '+%Y%m%d-%H%M%S' 2>/dev/null)}"
+STAMP="${SCGKEG_DIAG_STAMP:-$("$SCGKEG_DATE" -u '+%Y%m%d-%H%M%S' 2>/dev/null)}"
 [ -n "$STAMP" ] || STAMP=unknown
 
 SCGKEG_TC="${SCGKEG_TC:-$(find_cmd tc /system/bin/tc)}"
@@ -139,7 +139,7 @@ DIAG_TMP="$OUT_FILE.part"
 # ---------------------------------------------------------------------------
 {
     printf 'SCGKEG diagnostic bundle\n'
-    printf 'Generated: %s\n' "$("$SCGKEG_DATE" '+%Y-%m-%d %H:%M:%S %z' 2>/dev/null)"
+    printf 'Generated: %s\n' "$("$SCGKEG_DATE" -u '+%Y-%m-%d %H:%M:%S UTC' 2>/dev/null)"
     printf 'Module version: %s (versionCode %s)\n' "$(diag_module_prop version)" "$(diag_module_prop versionCode)"
     printf 'Run ID: %s\n' "$STAMP"
     printf 'Module root: %s\n' "$SCGKEG_ROOT"

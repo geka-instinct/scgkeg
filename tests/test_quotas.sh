@@ -11,7 +11,7 @@ write_fixtures
 D="$STATE/data"
 LOG="$STATE/log/scgkeg.log"
 mkdir -p "$D"
-TODAY=$(date +%Y-%m-%d)
+TODAY=$(date -u +%Y-%m-%d)   # the module files the quota day in UTC
 MAC1=aa:bb:cc:dd:ee:01
 MAC2=aa:bb:cc:dd:ee:02
 IP1=192.168.43.5
