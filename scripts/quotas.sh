@@ -107,8 +107,12 @@ quota_log() {
         printf '[%s] %s\n' "$("$SCGKEG_DATE" -u '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" "$*" >> "$data_log" 2>/dev/null || true
 }
 
+# The quota day is the UTC day: the same day the log lines and the
+# analytics rows are stamped with (C-C12). A local '+%Y-%m-%d' on UTC+2
+# flipped the window at 00:00 local, which is 22:00 UTC, so the rows filed
+# under the UTC day fell out of it for two hours every night.
 quota_today() {
-    "$SCGKEG_DATE" '+%Y-%m-%d' 2>/dev/null || printf 'unknown'
+    "$SCGKEG_DATE" -u '+%Y-%m-%d' 2>/dev/null || printf 'unknown'
 }
 
 quota_norm_mac() {
@@ -116,11 +120,12 @@ quota_norm_mac() {
 }
 
 # --- Calendar arithmetic ---------------------------------------------------
-# Period windows are compared as calendar dates in local time. The day
-# number counts proleptic Gregorian days since 1970-01-01 (Howard
-# Hinnant's civil algorithms, the inverse of scgkeg_epoch_ymd, which
-# counts the same days in UTC). No GNU date parsing: Android's date has
-# no portable epoch-to-day option.
+# Period windows are compared as calendar dates in UTC, the day the daily
+# rows are filed under, so a boundary cannot move with the phone's
+# timezone. The day number counts proleptic Gregorian days since
+# 1970-01-01 (Howard Hinnant's civil algorithms, the inverse of
+# scgkeg_epoch_ymd). No GNU date parsing: Android's date has no portable
+# epoch-to-day option.
 
 # Civil day number of a YYYY-MM-DD date.
 quota_ymd_days() {
@@ -203,13 +208,14 @@ quota_period_start() {
     return 1
 }
 
-# Seconds since local midnight, for the on-time/catch-up judgement at a
+# Seconds since UTC midnight, for the on-time/catch-up judgement at a
 # period boundary: the tick is on time when it runs within one supervisor
-# interval of the boundary.
+# interval of the boundary. UTC, so the number matches the boundary the
+# window actually uses.
 quota_seconds_since_midnight() {
-    h=$("$SCGKEG_DATE" '+%H' 2>/dev/null || printf 0)
-    mi=$("$SCGKEG_DATE" '+%M' 2>/dev/null || printf 0)
-    s=$("$SCGKEG_DATE" '+%S' 2>/dev/null || printf 0)
+    h=$("$SCGKEG_DATE" -u '+%H' 2>/dev/null || printf 0)
+    mi=$("$SCGKEG_DATE" -u '+%M' 2>/dev/null || printf 0)
+    s=$("$SCGKEG_DATE" -u '+%S' 2>/dev/null || printf 0)
     case "$h" in 0*) h=${h#0} ;; esac
     case "$mi" in 0*) mi=${mi#0} ;; esac
     case "$s" in 0*) s=${s#0} ;; esac

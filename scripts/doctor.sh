@@ -605,7 +605,9 @@ check_quotas() {
     conf="$SCGKEG_DATA_DIR/quotas.conf"
     state="$SCGKEG_DATA_DIR/quotas.state"
     [ -f "$conf" ] || { ok quotas "no quotas configured"; return; }
-    today=$("$SCGKEG_DATE" '+%Y-%m-%d' 2>/dev/null || true)
+    # UTC, like quotas.sh: the check asks whether today's usage row exists,
+    # and "today" there is the UTC day the row is filed under.
+    today=$("$SCGKEG_DATE" -u '+%Y-%m-%d' 2>/dev/null || true)
     # shellcheck disable=SC2034 # fields are positional; down/cycle are validated by shape
     while IFS='|' read -r mac period down up action throttle cycle; do
         [ -n "$mac" ] || continue
