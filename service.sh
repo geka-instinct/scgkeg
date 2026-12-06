@@ -281,7 +281,7 @@ while [ ! -e "$STOP_FILE" ]; do
                                 probe_pid=$!
                 fi
             # Quotas run last: they evaluate the fresh counters the sample
-            # just folded, after timers and the QoS reconcile have settl
+            # just folded, after timers and the QoS reconcile have settled.
             if [ -f "$QUOTAS" ]; then
                 run_sh "$QUOTAS" tick >> "$LOG_FILE" 2>&1 || true
             fi
