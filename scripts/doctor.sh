@@ -135,7 +135,7 @@ check_state_modes() {
         "$SCGKEG_DATA_DIR/qos.devices" "$SCGKEG_DATA_DIR/device.bind" \
         "$SCGKEG_DATA_DIR/timers.conf" "$SCGKEG_DATA_DIR/global.up.conf" \
         "$SCGKEG_DATA_DIR/qos.devices.up" "$SCGKEG_RUN_DIR/module_root" \
-    "$SCGKEG_RUN_DIR/service.pid" "$SCGKEG_RUN_DIR/service.heartbeat" \        
+    "$SCGKEG_RUN_DIR/service.pid" "$SCGKEG_RUN_DIR/service.heartbeat" \
         "$SCGKEG_LOG_FILE"; do
         [ -f "$file" ] || continue
         state_checked=$((state_checked + 1))
