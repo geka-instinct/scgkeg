@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- **Per-device download limit precedence (HTB total ceiling): a device limit above the global limit now applies in full.** Every device class hangs off the total class (`1:1`), whose rate was the global rate — and HTB never lets a child exceed its parent's ceil, so a device at 1024 kbit/s under a 512 kbit/s global was silently capped at 512 while the module reported success (it verified only the leaf's own rate). The total is now the global rate plus the sum of all per-device download rates, capped at the unlimited value (100000 kbit/s); the global cap lives on the default class (`1:10`), not on `1:1`. The total is recomputed on every global apply, device apply (before the class is created), device removal and reconcile cycle (`apply_total_class()`), `global_state_ok()` checks `1:1` against the computed total (so the fix does not self-revert), and `device_state_ok()` adds a parent-ceiling check. Status, proof and doctor now report each device's *effective* rate — the recorded rate capped by the total class — with a WARNING when the two differ, so a capped device is visible without a speed test. The upload side is unchanged (per-device police filters already take precedence there). Regression test in `tests/test_qos.sh` (both apply orders, removal, reconcile no-churn and no self-revert); the `tc` mock's `class show` now reports the effective rate, as the kernel does.
+
 ## v1.4.2 (2026-12-06)
 
 ### Added

@@ -83,6 +83,49 @@ assert_eq "$(sed -n 's/^MODE=//p' "$STATE/data/global.conf")" "devices-only" "ba
 run_script qos_engine.sh remove-device 192.168.43.5 >/dev/null 2>&1
 [ -f "$TC_STATE/qdisc.wlan1" ] && fail "the tree was left installed with no limits" || pass "removing the last device limit removes the tree"
 [ -f "$STATE/data/qos.owner" ] && fail "ownership record left behind" || pass "ownership record removed with the tree"
+# --- per-device download precedence (HTB total ceiling) -------------------
+# A device limit above the global used to be silently capped at the
+# global: every device class hangs off the total class (1:1), whose rate
+# was the global rate, and HTB never lets a child exceed its parent's
+# ceil. The total is now the global rate plus the sum of the device
+# rates, so a device above the global applies in full. The mock reports
+# the configured rate like real tc (the capping is invisible in `tc
+# class show` — that is why the bug was silent), so the total is
+# asserted from the 1:1 ceil and the effective rate from the status
+# output, which is where the module computes it.
+run_script qos_engine.sh apply-global 512 wlan1 >/dev/null 2>&1 && pass "global limit applied for the precedence test" || fail "global limit failed in the precedence test"
+run_script qos_engine.sh apply-device 192.168.43.5 1024 wlan1 >/dev/null 2>&1 && pass "device limit above the global applied" || fail "device limit above the global failed"
+assert_eq "$(awk '$3 == "1:1" { for (i=1;i<=NF;i++) if ($i == "ceil") print $(i+1) }' "$TC_STATE/classes.wlan1")" "1536Kbit" "total class 1:1 is global + device (512+1024)"
+assert_eq "$(awk '$3 == "1:100" { for (i=1;i<=NF;i++) if ($i == "ceil") print $(i+1) }' "$TC_STATE/classes.wlan1")" "1024Kbit" "device class 1:100 holds its own rate"
+assert_contains "$("$SCGKEG_TC" class show dev wlan1)" "class htb 1:1 root rate 1536Kbit ceil 1536Kbit" "class show reports the total at global + device"
+st=$(run_script qos_engine.sh status 2>&1)
+assert_contains "$st" "Device 192.168.43.5 (1:100): 1024 kbit/s (effective 1024 kbit/s)" "status reports the device effective rate"
+# The reverse order (device first, then the global below it) must give
+# the same result: the total follows the device records, not the order.
+run_script qos_engine.sh remove-device 192.168.43.5 >/dev/null 2>&1
+run_script qos_engine.sh clear-global >/dev/null 2>&1
+run_script qos_engine.sh apply-device 192.168.43.5 1024 wlan1 >/dev/null 2>&1 && pass "device limit applied before the global" || fail "device limit before the global failed"
+run_script qos_engine.sh apply-global 512 wlan1 >/dev/null 2>&1 && pass "global limit applied after the device" || fail "global limit after the device failed"
+assert_eq "$(awk '$3 == "1:1" { for (i=1;i<=NF;i++) if ($i == "ceil") print $(i+1) }' "$TC_STATE/classes.wlan1")" "1536Kbit" "total class 1:1 is global + device after the reverse order"
+assert_contains "$("$SCGKEG_TC" class show dev wlan1)" "class htb 1:1 root rate 1536Kbit ceil 1536Kbit" "class show reports the total at global + device in the reverse order"
+st=$(run_script qos_engine.sh status 2>&1)
+assert_contains "$st" "Device 192.168.43.5 (1:100): 1024 kbit/s (effective 1024 kbit/s)" "status reports the device effective rate in the reverse order"
+# Removing the device shrinks the total back to the global rate.
+run_script qos_engine.sh remove-device 192.168.43.5 >/dev/null 2>&1 && pass "device removed for the precedence test" || fail "device removal failed in the precedence test"
+assert_eq "$(awk '$3 == "1:1" { for (i=1;i<=NF;i++) if ($i == "ceil") print $(i+1) }' "$TC_STATE/classes.wlan1")" "512Kbit" "total class 1:1 is back to the global rate after removing the device"
+# Re-apply the device above the global, then force a reconcile: the
+# total must survive the cycle (no self-revert) and the device must
+# stay live.
+run_script qos_engine.sh apply-device 192.168.43.5 1024 wlan1 >/dev/null 2>&1
+before=$(calls)
+run_script qos_engine.sh reconcile >/dev/null 2>&1
+after=$(calls)
+assert_eq "$after" "$before" "reconcile does not touch tc when the total is already correct"
+assert_eq "$(awk '$3 == "1:1" { for (i=1;i<=NF;i++) if ($i == "ceil") print $(i+1) }' "$TC_STATE/classes.wlan1")" "1536Kbit" "reconcile keeps the total at global + device (no self-revert)"
+assert_contains "$("$SCGKEG_TC" class show dev wlan1)" "class htb 1:1 root rate 1536Kbit ceil 1536Kbit" "the total survives a reconcile cycle"
+# Clean up so the tests below start from a clean tree.
+run_script qos_engine.sh remove-device 192.168.43.5 >/dev/null 2>&1
+run_script qos_engine.sh clear-global >/dev/null 2>&1
 # Clear all (device_manager) tears down too.
 run_script qos_engine.sh apply-device 192.168.43.5 256 wlan1 >/dev/null 2>&1
 run_script qos_engine.sh apply-device 192.168.43.6 128 wlan1 >/dev/null 2>&1

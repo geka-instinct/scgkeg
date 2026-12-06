@@ -60,11 +60,30 @@ class_label() {
     cid="$1"
     if [ -f "$DEVICE_FILE" ]; then
         found=$("$SCGKEG_AWK" -F'|' -v c="$cid" '$3 == c { print $1 "|" $2; exit }' "$DEVICE_FILE" 2>/dev/null)
-        [ -n "$found" ] && { printf '%s\n' "$found"; return 0; }
+        if [ -n "$found" ]; then
+            # The limit a device actually gets is its recorded rate
+            # capped by the total class: a device above a too-small
+            # total is silently capped by HTB, so the proof must
+            # compare against the effective rate, not the record.
+            _cl_ip=${found%%"|"*}; _cl_rate=${found#*"|"}
+            _cl_eff=$(scgkeg_effective_device_rate_kbit "$iface" "$_cl_rate" 2>/dev/null || true)
+            scgkeg_valid_uint "$_cl_eff" || _cl_eff="$_cl_rate"
+            printf '%s|%s\n' "$_cl_ip" "$_cl_eff"
+            return 0
+        fi
     fi
     case "$cid" in
-        "1:$SCGKEG_TOTAL_CLASS") printf 'total|%s\n' "$(scgkeg_get_config "$POLICY_FILE" LIMIT_KPS 2>/dev/null)" ;;
-        "1:$SCGKEG_GLOBAL_CLASS") printf 'default (everyone else)|%s\n' "$(scgkeg_get_config "$POLICY_FILE" LIMIT_KPS 2>/dev/null)" ;;
+        "1:$SCGKEG_TOTAL_CLASS")
+            # The total is the global rate plus every device rate; the
+            # kernel's ceil is the ground truth for what it holds.
+            _cl_total=$(scgkeg_class_ceil_kbit "$iface" "1:$SCGKEG_TOTAL_CLASS" 2>/dev/null || true)
+            scgkeg_valid_uint "$_cl_total" || _cl_total=$(scgkeg_get_config "$POLICY_FILE" LIMIT_KPS 2>/dev/null)
+            printf 'total|%s\n' "$_cl_total" ;;
+        "1:$SCGKEG_GLOBAL_CLASS")
+            _cl_global=$(scgkeg_get_config "$POLICY_FILE" LIMIT_KPS 2>/dev/null)
+            _cl_eff=$(scgkeg_effective_device_rate_kbit "$iface" "$_cl_global" 2>/dev/null || true)
+            scgkeg_valid_uint "$_cl_eff" || _cl_eff="$_cl_global"
+            printf 'default (everyone else)|%s\n' "$_cl_eff" ;;
         *) printf '%s|\n' "$cid" ;;
     esac
 }
