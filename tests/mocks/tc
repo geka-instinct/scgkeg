@@ -179,6 +179,17 @@ print_ingress_block() {
   _i_proto=$(printf '%s' "$_m_line" | awk '{ for (i=1;i<=NF;i++) if ($i=="protocol") print $(i+1) }')
   _i_rate=$(printf '%s' "$_m_line" | awk '{ for (i=1;i<=NF;i++) if ($i=="rate") print $(i+1) }')
   _i_burst=$(printf '%s' "$_m_line" | awk '{ for (i=1;i<=NF;i++) if ($i=="burst") print $(i+1) }')
+  case "$_m_line" in
+    *' bpf '*)
+      # Android netd BPF tethering filter: no u32 match or police action.
+      # Print the header with the real kind and the handle/program line.
+      _i_handle=$(printf '%s' "$_m_line" | awk '{ for (i=1;i<=NF;i++) if ($i=="handle") print $(i+1) }')
+      _i_prog=$(printf '%s' "$_m_line" | awk '{ for (i=1;i<=NF;i++) if ($i=="handle") print $(i+2) }')
+      printf 'filter protocol %s pref %s bpf chain 0\n' "$_i_proto" "$_i_pref"
+      printf 'filter protocol %s pref %s bpf chain 0 handle %s %s\n' "$_i_proto" "$_i_pref" "$_i_handle" "$_i_prog"
+      return 0
+      ;;
+  esac
   printf 'filter protocol %s pref %s u32 chain 0\n' "$_i_proto" "$_i_pref"
   printf 'filter protocol %s pref %s u32 chain 0 fh 800: ht divisor 1\n' "$_i_proto" "$_i_pref"
   printf 'filter protocol %s pref %s u32 chain 0 fh 800::800 order 2048 key ht 800 bkt 0 terminal flowid ??? not_in_hw\n' "$_i_proto" "$_i_pref"
@@ -205,6 +216,16 @@ print_egress_block() {
   _e_pref=$(printf '%s' "$_m_line" | awk '{ for (i=1;i<=NF;i++) if ($i=="pref") print $(i+1) }')
   _e_proto=$(printf '%s' "$_m_line" | awk '{ for (i=1;i<=NF;i++) if ($i=="protocol") print $(i+1) }')
   _e_flowid=$(printf '%s' "$_m_line" | awk '{ for (i=1;i<=NF;i++) if ($i=="flowid") print $(i+1) }')
+  case "$_m_line" in
+    *' bpf '*)
+      # Android netd BPF tethering filter: no u32 match or police action.
+      _e_handle=$(printf '%s' "$_m_line" | awk '{ for (i=1;i<=NF;i++) if ($i=="handle") print $(i+1) }')
+      _e_prog=$(printf '%s' "$_m_line" | awk '{ for (i=1;i<=NF;i++) if ($i=="handle") print $(i+2) }')
+      printf 'filter parent %s protocol %s pref %s bpf chain 0\n' "$_e_parent" "$_e_proto" "$_e_pref"
+      printf 'filter parent %s protocol %s pref %s bpf chain 0 handle %s %s\n' "$_e_parent" "$_e_proto" "$_e_pref" "$_e_handle" "$_e_prog"
+      return 0
+      ;;
+  esac
   printf 'filter parent %s protocol %s pref %s u32 chain 0\n' "$_e_parent" "$_e_proto" "$_e_pref"
   printf 'filter parent %s protocol %s pref %s u32 chain 0 fh 800: ht divisor 1\n' "$_e_parent" "$_e_proto" "$_e_pref"
   printf 'filter parent %s protocol %s pref %s u32 chain 0 fh 800::800 order 2048 key ht 800 bkt 0 flowid %s not_in_hw\n' "$_e_parent" "$_e_proto" "$_e_pref" "$_e_flowid"
