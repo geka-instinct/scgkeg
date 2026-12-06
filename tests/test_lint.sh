@@ -42,6 +42,11 @@ fi
 local_date=$(grep -R -n -E "(SCGKEG_DATE\"?|BOOT_DATE|date)[[:space:]]+'\+%[YymdHMSjzZ]" \
         "$PROJECT_ROOT/scripts" "$PROJECT_ROOT"/*.sh 2>/dev/null \
     | grep -v -- ' -u ' | grep -v -E '^[^:]*:[0-9]+:[[:space:]]*#' || true)
+# `-u` and the format glued into ONE quoted argument is not a UTC flag.
+glued=$(grep -R -n -E "(SCGKEG_DATE\"?|BOOT_DATE|date)[[:space:]]+'-u[[:space:]]*\+%" \
+        "$PROJECT_ROOT/scripts" "$PROJECT_ROOT"/*.sh 2>/dev/null \
+    | grep -v -E '^[^:]*:[0-9]+:[[:space:]]*#' || true)
+[ -z "$glued" ] || local_date="${local_date}${glued}"
 if [ -n "$local_date" ]; then
     fail "a date call reads the local clock (use date -u): $(printf '%s' "$local_date" | head -n 3)"
 else
