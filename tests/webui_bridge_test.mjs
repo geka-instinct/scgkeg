@@ -7,7 +7,7 @@
 // Each fixture installs a fake globalThis.ksu that emulates one manager's
 // exec() return shape; a tiny shell emulator answers exactly the command
 // shapes the WebUI issues.
-import { copyFileSync, mkdtempSync, rmSync } from "node:fs";
+import { copyFileSync, mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -297,6 +297,57 @@ try {
     "no bridge: execRaw throws a clear message");
 } finally {
   rmSync(work, { recursive: true, force: true });
+}
+
+// --- 9. Dashboard health gating (supervisor liveness) ---
+// serviceHealthState is pure: it only reads the QoS status text, so it can
+// be tested without a bridge. ui.js ends in a top-level init() call, so it
+// is imported from a scratch copy with its imports rewritten and a stubbed
+// document; init() then runs against the stub and its bridge calls fail
+// quietly into the "Bridge error" path.
+resetBridgeState();
+{
+  const uiWork = mkdtempSync(join(tmpdir(), "scgkeg-ui-"));
+  try {
+    writeFileSync(join(uiWork, "api.mjs"), readFileSync(join(projectRoot, "webroot/js/api.js"), "utf8"));
+    writeFileSync(join(uiWork, "charts.mjs"), readFileSync(join(projectRoot, "webroot/js/charts.js"), "utf8"));
+    const uiSource = readFileSync(join(projectRoot, "webroot/js/ui.js"), "utf8")
+      .replace('"./api.js"', '"./api.mjs"')
+      .replace('"./charts.js"', '"./charts.mjs"');
+    writeFileSync(join(uiWork, "ui.mjs"), uiSource);
+    globalThis.document = { getElementById: () => null, querySelectorAll: () => [], querySelector: () => null };
+    const uiModule = await import(pathToFileURL(join(uiWork, "ui.mjs")).href);
+    // Let init()'s async bridge calls settle against the stub.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const { serviceHealthState } = uiModule;
+    check(typeof serviceHealthState === "function", "ui.js exports serviceHealthState");
+    const running = "Interface: wlan0\nMode: devices-only\nSupervisor: running (heartbeat 3s ago)\n";
+    const unknown = "Interface: wlan0\nMode: devices-only\nSupervisor: running (heartbeat unknown)\n";
+    const justStarted = "Interface: wlan0\nMode: devices-only\nSupervisor: running (heartbeat 0s ago)\n";
+    const midText = "Interface: wlan0\nMode: none\nSaved policy: 512\nSupervisor: running (heartbeat 12s ago)\n";
+    const stale = "Interface: wlan0\nMode: devices-only\nSupervisor: stale (heartbeat 999s ago)\n";
+    const stopped = "Interface: wlan0\nMode: devices-only\nSupervisor: not running\n";
+    const noLine = "Interface: wlan0\nMode: devices-only\n";
+    const tc1 = { tc_available: "1" };
+    const tc0 = { tc_available: "0" };
+    eq(serviceHealthState("wlan0", tc1, running), "Active", "healthy when the supervisor is running");
+    eq(serviceHealthState("wlan0", tc1, unknown), "Active", "healthy when the heartbeat is unknown but running");
+    eq(serviceHealthState("wlan0", tc1, justStarted), "Active", "healthy with a 0s-old heartbeat");
+    eq(serviceHealthState("wlan0", tc1, midText), "Active", "supervisor line is found mid-status");
+    eq(serviceHealthState("wlan0", tc1, stale), "Supervisor not running", "stale heartbeat is not healthy");
+    eq(serviceHealthState("wlan0", tc1, stopped), "Supervisor not running", "stopped supervisor is labelled");
+    eq(serviceHealthState("wlan0", tc1, noLine), "Supervisor not running", "missing supervisor line is not healthy");
+    eq(serviceHealthState("wlan0", tc1, ""), "Supervisor not running", "empty status is not healthy");
+    eq(serviceHealthState("", tc1, running), "Needs attention", "no interface needs attention");
+    eq(serviceHealthState(null, tc1, running), "Needs attention", "null interface needs attention");
+    eq(serviceHealthState("wlan0", tc0, running), "Needs attention", "tc unavailable needs attention");
+    eq(serviceHealthState("wlan0", {}, running), "Needs attention", "missing tc flag needs attention");
+    eq(serviceHealthState("wlan0", { tc_available: 1 }, running), "Needs attention", "numeric tc flag is not strictly 1");
+    eq(serviceHealthState("wlan0", tc0, stopped), "Needs attention", "tc beats supervisor when both are bad");
+    eq(serviceHealthState("", tc1, stopped), "Needs attention", "no interface beats supervisor");
+  } finally {
+    rmSync(uiWork, { recursive: true, force: true });
+  }
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

@@ -1794,6 +1794,59 @@ scgkeg_lock_release() {
     return 0
 }
 
+# --- Supervisor liveness --------------------------------------------------
+# The supervisor (service.sh) records its PID and a heartbeat epoch in the
+# run dir. These helpers let doctor.sh and qos_engine.sh tell a live
+# supervisor from a dead one without signalling anything themselves.
+scgkeg_service_pid() {
+    _svc_pid=$("${SCGKEG_CAT:-cat}" "$SCGKEG_RUN_DIR/service.pid" 2>/dev/null | "${SCGKEG_SED:-sed}" -n '1p')
+    case "$_svc_pid" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    "${SCGKEG_KILL:-kill}" -0 "$_svc_pid" 2>/dev/null || return 1
+    [ -r "/proc/$_svc_pid/cmdline" ] || return 1
+    _svc_cmdline=$("${SCGKEG_CAT:-cat}" "/proc/$_svc_pid/cmdline" 2>/dev/null || true)
+    case "$_svc_cmdline" in
+        *service.sh*) printf '%s\n' "$_svc_pid" ;;
+        *) return 1 ;;
+    esac
+}
+
+scgkeg_service_heartbeat_age() {
+    [ -f "$SCGKEG_RUN_DIR/service.heartbeat" ] || return 1
+    _svc_hb=$("${SCGKEG_CAT:-cat}" "$SCGKEG_RUN_DIR/service.heartbeat" 2>/dev/null | "${SCGKEG_SED:-sed}" -n '1p')
+    case "$_svc_hb" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    _svc_now=$(scgkeg_now 2>/dev/null || true)
+    case "$_svc_now" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ "$_svc_now" -ge "$_svc_hb" ] || return 1
+    printf '%s\n' "$((_svc_now - _svc_hb))"
+}
+
+scgkeg_service_interval() {
+    _svc_interval=30
+    if [ -f "$SCGKEG_CONFIG_DIR/settings.conf" ]; then
+        _svc_configured=$("${SCGKEG_SED:-sed}" -n 's/^interval=//p' "$SCGKEG_CONFIG_DIR/settings.conf" 2>/dev/null | "${SCGKEG_SED:-sed}" -n '1p')
+        case "$_svc_configured" in
+            ''|*[!0-9]*) : ;;
+            *)
+                if [ "$_svc_configured" -ge 10 ] && [ "$_svc_configured" -le 3600 ]; then
+                    _svc_interval="$_svc_configured"
+                fi
+            ;;
+        esac
+    fi
+    printf '%s\n' "$_svc_interval"
+}
+
+scgkeg_service_stale_threshold() {
+    _svc_interval=$(scgkeg_service_interval)
+    printf '%s\n' "$((_svc_interval * 2 + 120))"
+}
+
 # Runtime environment detection (C-C1, scripts/discovery.sh): functions
 # only — sourcing it never runs detection. Every worker that sources
 # common.sh gets the recorded-environment helpers and the resolved

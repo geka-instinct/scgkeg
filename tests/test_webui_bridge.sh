@@ -38,7 +38,17 @@ grep -q 'unknownBridge' "$PROJECT_ROOT/webroot/js/api.js" \
     && pass "api.js treats a missing exit marker as an unknown bridge" \
     || fail "api.js does not verify the exit marker"
 
-if command -v node >/dev/null 2>&1; then
+grep -q 'serviceHealthState' "$PROJECT_ROOT/webroot/js/ui.js" \
+    && pass "ui.js defines serviceHealthState" \
+    || fail "ui.js has no serviceHealthState"    
+grep -q 'Supervisor not running' "$PROJECT_ROOT/webroot/js/ui.js" \
+    && pass "ui.js labels a stopped supervisor" \
+    || fail "ui.js has no Supervisor not running label"
+grep -q 'tc_available === "1"' "$PROJECT_ROOT/webroot/js/ui.js" \
+    && pass "ui.js gates health on tc_available === \"1\"" \
+    || fail "ui.js has no tc_available === \"1\" health gate"
+    
+    if command -v node >/dev/null 2>&1; then
     # node --check only parses (it does not resolve imports), so copy the
     # .js files to .mjs first: the tree has no "type": "module".
     js_tmp="$TMP/jscheck"
