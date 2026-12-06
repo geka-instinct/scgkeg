@@ -149,6 +149,61 @@ assert_eq "$counts" '1 2' "per-protocol upload counters at one prio are each rea
 total=$(grep -c 'pref 10 ' "$TC_STATE/ingressfilters.wlan1")
 assert_eq "$total" '3' "the per-protocol counters sum to the total nodes at the prio"
 
+# (j) Multi-line tc output (audit 3.3): verification must read the
+# real ss171113 block shape, not the mock's old one-line records.
+# Each assertion below FAILS on the pre-fix code (0/1 mismatches) and
+# PASSES after the block-tracking rewrite.
+out=$(run_script qos_engine.sh apply-device 192.168.43.5 256 wlan1)
+assert_contains "$out" 'full' "multi-line listing: applying a device limit still reports full coverage"
+out=$(run_script qos_engine.sh apply-device-up 192.168.43.5 256 wlan1)
+assert_contains "$out" 'full' "multi-line listing: applying a device upload limit still reports full coverage"
+# Direct helper checks against the multi-line listing (addresses from the
+# fixture: stable 2001:0db8:…:0005, temporary 2001:0db8:0:1::9):
+has6=$(SCGKEG_STATE_DIR="$STATE" "$TEST_SH" -c '. "$PROJECT_ROOT/scripts/common.sh" >/dev/null 2>&1; if scgkeg_ingress_has_ip6 wlan1 10 2001:0db8:0000:0000:0000:0000:0000:0005; then echo yes; else echo no; fi' _)
+assert_eq "$has6" 'yes' "ingress_has_ip6 finds the IPv6 police node in a multi-line listing"
+cnt6=$(SCGKEG_STATE_DIR="$STATE" "$TEST_SH" -c '. "$PROJECT_ROOT/scripts/common.sh" >/dev/null 2>&1; scgkeg_ingress_police_count_for_ip wlan1 10 2001:0db8:0000:0000:0000:0000:0000:0005/128 ipv6' _)
+assert_eq "$cnt6" '1' "ingress_police_count_for_ip counts one node per address in a multi-line listing"
+hasf=$(SCGKEG_STATE_DIR="$STATE" "$TEST_SH" -c '. "$PROJECT_ROOT/scripts/common.sh" >/dev/null 2>&1; if scgkeg_filter_has_ip wlan1 1: 2001:0db8:0000:0000:0000:0000:0000:0005 1:100 ipv6; then echo yes; else echo no; fi' _)
+assert_eq "$hasf" 'yes' "filter_has_ip finds the IPv6 download filter in a multi-line listing"
+cntf=$(SCGKEG_STATE_DIR="$STATE" "$TEST_SH" -c '. "$PROJECT_ROOT/scripts/common.sh" >/dev/null 2>&1; scgkeg_egress_filter_count_for_ip wlan1 100 2001:0db8:0000:0000:0000:0000:0000:0005/128 ipv6' _)
+assert_eq "$cntf" '1' "egress_filter_count_for_ip counts one node per address in a multi-line listing"
+# No churn: reconcile must leave an installed-and-verified filter alone.
+before=$(grep -c 'filter add.*match ip6 src 2001:0db8:0000:0000:0000:0000:0000:0005' "$TC_STATE/calls")
+run_script qos_engine.sh reconcile >/dev/null 2>&1
+after=$(grep -c 'filter add.*match ip6 src 2001:0db8:0000:0000:0000:0000:0000:0005' "$TC_STATE/calls")
+assert_eq "$after" "$before" "reconcile does not reinstall a verified IPv6 upload filter"
+st=$(run_script qos_engine.sh status)
+assert_contains "$st" 'IPv6 coverage 192.168.43.5 (aa:bb:cc:dd:ee:01): full' "status still reports full coverage after a reconcile on multi-line output"
+# Pretty form (tc-ip6-pretty marker): the same checks against the
+# `match ip6 src|dst <addr>/128` listing. A pretty-only implementation
+# would pass these and fail the hex checks above.
+: > "$TC_STATE/tc-ip6-pretty"
+out=$(run_script qos_engine.sh apply-device 192.168.43.5 256 wlan1)
+assert_contains "$out" 'full' "pretty listing: applying a device limit still reports full coverage"
+out=$(run_script qos_engine.sh apply-device-up 192.168.43.5 256 wlan1)
+assert_contains "$out" 'full' "pretty listing: applying a device upload limit still reports full coverage"
+has6=$(SCGKEG_STATE_DIR="$STATE" "$TEST_SH" -c '. "$PROJECT_ROOT/scripts/common.sh" >/dev/null 2>&1; if scgkeg_ingress_has_ip6 wlan1 10 2001:0db8:0000:0000:0000:0000:0000:0005; then echo yes; else echo no; fi' _)
+assert_eq "$has6" 'yes' "ingress_has_ip6 finds the IPv6 police node in a pretty listing"
+cnt6=$(SCGKEG_STATE_DIR="$STATE" "$TEST_SH" -c '. "$PROJECT_ROOT/scripts/common.sh" >/dev/null 2>&1; scgkeg_ingress_police_count_for_ip wlan1 10 2001:0db8:0000:0000:0000:0000:0000:0005/128 ipv6' _)
+assert_eq "$cnt6" '1' "ingress_police_count_for_ip counts one node per address in a pretty listing"
+hasf=$(SCGKEG_STATE_DIR="$STATE" "$TEST_SH" -c '. "$PROJECT_ROOT/scripts/common.sh" >/dev/null 2>&1; if scgkeg_filter_has_ip wlan1 1: 2001:0db8:0000:0000:0000:0000:0000:0005 1:100 ipv6; then echo yes; else echo no; fi' _)
+assert_eq "$hasf" 'yes' "filter_has_ip finds the IPv6 download filter in a pretty listing"
+cntf=$(SCGKEG_STATE_DIR="$STATE" "$TEST_SH" -c '. "$PROJECT_ROOT/scripts/common.sh" >/dev/null 2>&1; scgkeg_egress_filter_count_for_ip wlan1 100 2001:0db8:0000:0000:0000:0000:0000:0005/128 ipv6' _)
+assert_eq "$cntf" '1' "egress_filter_count_for_ip counts one node per address in a pretty listing"
+rm -f "$TC_STATE/tc-ip6-pretty"
+# Duplicate detection: two identical IPv6 nodes for one address (the
+# kernel's append behaviour) must be reported, not silently counted once.
+dup=$(grep 'match ip6 src 2001:0db8:0000:0000:0000:0000:0000:0005' "$TC_STATE/ingressfilters.wlan1")
+printf '%s\n' "$dup" >> "$TC_STATE/ingressfilters.wlan1"
+dup=$(grep 'match ip6 dst 2001:0db8:0000:0000:0000:0000:0000:0005' "$TC_STATE/filters.wlan1")
+printf '%s\n' "$dup" >> "$TC_STATE/filters.wlan1"
+dups=$(SCGKEG_STATE_DIR="$STATE" "$TEST_SH" -c '. "$PROJECT_ROOT/scripts/common.sh" >/dev/null 2>&1; scgkeg_ingress_duplicates wlan1 ipv6' _)
+assert_contains "$dups" '10' "ingress_duplicates reports the duplicated IPv6 node at prio 10"
+assert_contains "$dups" '2' "ingress_duplicates counts two nodes at prio 10"
+dups=$(SCGKEG_STATE_DIR="$STATE" "$TEST_SH" -c '. "$PROJECT_ROOT/scripts/common.sh" >/dev/null 2>&1; scgkeg_egress_duplicates wlan1 ipv6' _)
+assert_contains "$dups" '100' "egress_duplicates reports the duplicated IPv6 node at minor 100"
+assert_contains "$dups" '2' "egress_duplicates counts two nodes at minor 100"
+
 # --------------------------------------------------------------------------
 # (f) Address-set following: rotate the temporary address, reconcile.
 # --------------------------------------------------------------------------
