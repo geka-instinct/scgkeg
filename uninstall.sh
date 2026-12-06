@@ -16,12 +16,14 @@ ROOTDIR=$MODDIR
 [ -n "$ROOTDIR" ] || ROOTDIR=.
 SCRIPTDIR="$ROOTDIR/scripts"
 
-STATE_DIR="/data/adb/ksu/scgkeg"
+STATE_DIR="${SCGKEG_STATE_DIR:-/data/adb/ksu/scgkeg}"
 RUN_DIR="$STATE_DIR/run"
 LOG_DIR="$STATE_DIR/log"
 LOG_FILE="$LOG_DIR/uninstall.log"
 STOP_FILE="$RUN_DIR/stop"
 LOCK_DIR="$RUN_DIR/service.lock"
+PID_FILE="$RUN_DIR/service.pid"
+HEARTBEAT_FILE="$RUN_DIR/service.heartbeat"
 QOS="$SCRIPTDIR/qos_engine.sh"
 
 KSU_BUSYBOX="/data/adb/ksu/bin/busybox"
@@ -73,24 +75,110 @@ run_sh() {
     if [ -x "$KSU_BUSYBOX" ]; then
         ASH_STANDALONE=1 "$KSU_BUSYBOX" sh "$script" "$@"
     else
-        /system/bin/sh "$script" "$@"
+        "${SCGKEG_SH:-/system/bin/sh}" "$script" "$@"
     fi
 }
 
+# Supervisor interval, from settings.conf with the same [10, 3600]
+# clamp as service.sh; the uninstall deadline is INTERVAL + 30 s.
+INTERVAL=30
+if [ -f "$STATE_DIR/config/settings.conf" ]; then
+    configured=$(sed -n 's/^interval=//p' "$STATE_DIR/config/settings.conf" 2>/dev/null | sed -n '1p')
+    case "$configured" in
+        ''|*[!0-9]*) : ;;
+        *) [ "$configured" -ge 10 ] && [ "$configured" -le 3600 ] && INTERVAL="$configured" ;;
+    esac
+fi
+
+# Test-only deadline override (unset in production).
+DEADLINE=$((INTERVAL + 30))
+case "$SCGKEG_UNINSTALL_DEADLINE_SECS" in
+    ''|*[!0-9]*) : ;;
+    *) DEADLINE="$SCGKEG_UNINSTALL_DEADLINE_SECS" ;;
+esac
+
+# Resolve kill to a real executable when one exists on PATH: dash's
+# command -v kill only finds the builtin, so a mock kill earlier in
+# PATH would never be found. Fall back to the builtin name.
+KILL_CMD=""
+_old_ifs="$IFS"
+IFS=:
+for _kill_dir in $PATH; do
+    if [ -x "$_kill_dir/kill" ]; then
+        KILL_CMD="$_kill_dir/kill"
+        break
+    fi
+done
+IFS="$_old_ifs"
+if [ -z "$KILL_CMD" ]; then
+    # shellcheck disable=SC2209 # fall back to the shell builtin kill
+    KILL_CMD=kill
+fi
 log "uninstall cleanup started; module=$ROOTDIR"
 
+# Stop the supervisor and verify it is actually dead before touching
+# state (audit 3.6): the old code only waited for the lock dir and
+# then proceeded even with a live supervisor.
 : > "$STOP_FILE" 2>/dev/null || log "WARNING: could not create stop marker"
 
-waited=0
-while [ -d "$LOCK_DIR" ] && [ "$waited" -lt 10 ]; do
-    sleep 1
-    waited=$((waited + 1))
-done
+_sup_pid=""
+if [ -f "$PID_FILE" ]; then
+    _sup_pid=$(sed -n '1p' "$PID_FILE" 2>/dev/null || true)
+fi
+_sup_alive=0
+case "$_sup_pid" in
+    ''|*[!0-9]*) _sup_pid="" ;;
+    *)
+        if "$KILL_CMD" -0 "$_sup_pid" 2>/dev/null; then
+            if [ -r "/proc/$_sup_pid/cmdline" ]; then
+                if tr '\0' ' ' < "/proc/$_sup_pid/cmdline" 2>/dev/null | grep -q 'service.sh'; then
+                    _sup_alive=1
+                fi
+            fi
+        fi
+        ;;
+esac
 
-if [ -d "$LOCK_DIR" ]; then
-    log "WARNING: service lock remained after ${waited}s; continuing conservatively"
-else
+if [ "$_sup_alive" = "1" ]; then
+    log "stopping service supervisor (pid $_sup_pid)"
+    "$KILL_CMD" -TERM "$_sup_pid" 2>/dev/null || true
+    _waited=0
+    while [ "$_waited" -lt "$DEADLINE" ]; do
+        if ! "$KILL_CMD" -0 "$_sup_pid" 2>/dev/null && [ ! -d "$LOCK_DIR" ]; then
+            break
+        fi
+        sleep 1
+        _waited=$((_waited + 1))
+    done
+    if "$KILL_CMD" -0 "$_sup_pid" 2>/dev/null || [ -d "$LOCK_DIR" ]; then
+        log "service supervisor (pid $_sup_pid) did not stop within ${DEADLINE}s; sending KILL"
+        "$KILL_CMD" -KILL "$_sup_pid" 2>/dev/null || true
+        _waited=0
+        while [ "$_waited" -lt 10 ]; do
+            if ! "$KILL_CMD" -0 "$_sup_pid" 2>/dev/null && [ ! -d "$LOCK_DIR" ]; then
+                break
+            fi
+            sleep 1
+            _waited=$((_waited + 1))
+        done
+    fi
+    if "$KILL_CMD" -0 "$_sup_pid" 2>/dev/null || [ -d "$LOCK_DIR" ]; then
+        log "ERROR: service supervisor (pid $_sup_pid) is still running; refusing to remove state"
+        exit 1
+    fi
     log "service supervisor stopped"
+elif [ -d "$LOCK_DIR" ]; then
+    # No PID file (old supervisor): wait on the lock dir alone.
+    _waited=0
+    while [ -d "$LOCK_DIR" ] && [ "$_waited" -lt "$DEADLINE" ]; do
+        sleep 1
+        _waited=$((_waited + 1))
+    done
+    if [ -d "$LOCK_DIR" ]; then
+        log "WARNING: service lock remained after ${DEADLINE}s; continuing conservatively"
+        else
+        log "service supervisor stopped"
+    fi
 fi
 
 CLEANUP_OK=0
@@ -105,9 +193,16 @@ else
     log "WARNING: qos_engine.sh is missing; leaving traffic-control state untouched"
 fi
 
-rm -f "$STOP_FILE" "$RUN_DIR/module_root" 2>/dev/null || true
+# The supervisor is verified dead: remove the stop file, the PID and
+# heartbeat files and any lock leftovers (re-check the PID first).
+if [ -n "$_sup_pid" ]; then
+    if "$KILL_CMD" -0 "$_sup_pid" 2>/dev/null; then
+        log "ERROR: service supervisor (pid $_sup_pid) is alive again; refusing to remove state"
+        exit 1
+    fi
+fi
+rm -f "$STOP_FILE" "$RUN_DIR/module_root" "$PID_FILE" "$HEARTBEAT_FILE" 2>/dev/null || true
 rm -rf "$LOCK_DIR" 2>/dev/null || true
-
 # The recorded policy is the only way to remove rules later. If cleanup did not
 # succeed, keep it: a stale qdisc with no record is worse than a small leftover
 # folder, and the user can reinstall and run cleanup again.
