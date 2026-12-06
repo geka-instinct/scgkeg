@@ -652,6 +652,25 @@ scgkeg_ingress_del() (
     fi
 )
 
+# Delete every police node at PRIO on IFACE (both protocols) and verify
+# none remains. Loops because one pref-scoped delete may remove only one
+# node on some kernels; bounded so a stuck delete cannot spin forever.
+# Returns 0 when the pref is empty, 1 otherwise. Used when an apply has
+# to undo its own install (3.5) — never for foreign filters: callers only
+# pass a pref this apply just installed.
+scgkeg_ingress_del_pref() (
+    iface="$1"; prio="$2"
+    attempts=0
+    while [ "$attempts" -lt 3 ]; do
+        scgkeg_ingress_del "$iface" "$prio" 2>/dev/null || true
+        scgkeg_ingress_del "$iface" "$prio" ipv6 2>/dev/null || true
+        [ "$(scgkeg_ingress_police_count "$iface" "$prio" ip 2>/dev/null || echo 1)" = "0" ] && \
+        [ "$(scgkeg_ingress_police_count "$iface" "$prio" ipv6 2>/dev/null || echo 1)" = "0" ] && return 0
+        attempts=$((attempts + 1))
+    done
+    return 1
+)
+
 # Delete one IPv6 filter by address. The delete names the protocol and the
 # match, never just the pref: a device with two IPv6 addresses has two nodes
 # at one pref, and a pref-scoped delete would remove the sibling too.
