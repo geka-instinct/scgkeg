@@ -135,6 +135,7 @@ check_state_modes() {
         "$SCGKEG_DATA_DIR/qos.devices" "$SCGKEG_DATA_DIR/device.bind" \
         "$SCGKEG_DATA_DIR/timers.conf" "$SCGKEG_DATA_DIR/global.up.conf" \
         "$SCGKEG_DATA_DIR/qos.devices.up" "$SCGKEG_RUN_DIR/module_root" \
+    "$SCGKEG_RUN_DIR/service.pid" "$SCGKEG_RUN_DIR/service.heartbeat \        
         "$SCGKEG_LOG_FILE"; do
         [ -f "$file" ] || continue
         state_checked=$((state_checked + 1))
@@ -434,6 +435,81 @@ check_policy() {
     else
         warn devices "$recorded recorded, no SCGKEG htb root on $iface yet"
     fi
+}
+
+check_service() {
+    # A missing supervisor is a warning, never a failure: no PID file, no
+    # heartbeat and no lock is ambiguous: the supervisor may never have
+    # started, or it may have died cleanly (its EXIT trap removes all
+    # three), and a fresh install has no supervisor before first boot.
+    svc_pid=$(scgkeg_service_pid 2>/dev/null || true)
+    if [ -n "$svc_pid" ]; then
+        svc_threshold=$(scgkeg_service_stale_threshold 2>/dev/null || true)
+        [ -n "$svc_threshold" ] || svc_threshold=180
+        if [ -f "$SCGKEG_RUN_DIR/service.heartbeat" ]; then
+            svc_age=$(scgkeg_service_heartbeat_age 2>/dev/null || true)
+            if [ -n "$svc_age" ]; then
+                if [ "$svc_age" -le "$svc_threshold" ] 2>/dev/null; then
+                    ok service "running (pid $svc_pid, heartbeat ${svc_age}s ago)"
+                    else
+                    bad service "pid $svc_pid alive but heartbeat stale (${svc_age}s old)"
+                fi
+            elif [ -z "$(scgkeg_now 2>/dev/null || true)" ]; then
+                warn service "cannot read clock; liveness unknown"
+            else
+                warn service "running but heartbeat unreadable (pid $svc_pid)"
+            fi
+        else
+            warn service "running but no heartbeat yet (pid $svc_pid)"
+        fi
+    return
+    fi
+    if [ -f "$SCGKEG_RUN_DIR/service.pid" ]; then
+        svc_dead_pid=$("${SCGKEG_CAT:-cat}" "$SCGKEG_RUN_DIR/service.pid" 2>/dev/null | "${SCGKEG_SED:-sed}" -n '1p')
+        case "$svc_dead_pid" in
+            ''|*[!0-9]*) bad service "stale pid file (unreadable pid)" ;;
+            *)
+                if "${SCGKEG_KILL:-kill}" -0 "$svc_dead_pid" 2>/dev/null; then
+                    bad service "pid $svc_dead_pid is not the supervisor (stale pid file)"
+                    else
+                    bad service "pid $svc_dead_pid is dead (stale pid file)"
+                fi
+            ;;
+        esac
+    return
+    fi
+    if [ -f "$SCGKEG_RUN_DIR/service.heartbeat" ]; then
+        svc_threshold=$(scgkeg_service_stale_threshold 2>/dev/null || true)
+        [ -n "$svc_threshold" ] || svc_threshold=180
+        svc_age=$(scgkeg_service_heartbeat_age 2>/dev/null || true)
+        if [ -n "$svc_age" ] && [ "$svc_age" -le "$svc_threshold" ] 2>/dev/null; then
+            warn service "heartbeat is fresh but no pid file; cannot verify which process is the supervisor"
+            return
+        fi
+        if [ -z "$svc_age" ] && [ -z "$(scgkeg_now 2>/dev/null || true)" ]; then
+            warn service "cannot read clock; liveness unknown"
+            return
+        fi
+    fi
+    if [ -d "$SCGKEG_LOCK_DIR" ]; then
+        svc_threshold=$(scgkeg_service_stale_threshold 2>/dev/null || true)
+        [ -n "$svc_threshold" ] || svc_threshold=180
+        svc_minutes=$((svc_threshold / 60))
+        [ "$svc_minutes" -lt 2 ] && svc_minutes=2
+        svc_log_recent=0
+        if [ -f "$SCGKEG_LOG_FILE" ] && command -v find >/dev/null 2>&1; then
+            if find "$SCGKEG_LOG_FILE" -maxdepth 0 -mmin "-$svc_minutes" >/dev/null 2>&1; then
+                svc_log_recent=1
+            fi
+        fi
+        if [ "$svc_log_recent" = "1" ]; then
+            warn service "may be running (pre-heartbeat build)"
+            else
+            warn service "lock present but no supervisor pid file; state unclear"
+        fi
+        return
+    fi
+    warn service "not running (no pid file, no lock)"
 }
 
 check_state() {
@@ -744,6 +820,7 @@ check_quotas
 check_offload
 check_probe
 check_ipv6
+check_service
 check_state
 check_connectivity
 check_rollback
