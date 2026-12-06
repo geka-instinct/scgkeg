@@ -2977,6 +2977,23 @@ status() (
         fi
     fi
     printf 'Mode: %s\n' "$live_mode"
+    if scgkeg_service_pid >/dev/null 2>&1; then
+        svc_age=$(scgkeg_service_heartbeat_age 2>/dev/null || true)
+        if [ -n "$svc_age" ]; then
+            svc_threshold=$(scgkeg_service_stale_threshold 2>/dev/null || true)
+            [ -n "$svc_threshold" ] || svc_threshold=180
+            if [ "$svc_age" -le "$svc_threshold" ] 2>/dev/null; then
+                printf 'Supervisor: running (heartbeat %ss ago)\n' "$svc_age"
+            else
+                printf 'Supervisor: stale (heartbeat %ss ago)\n' "$svc_age"
+            fi
+        else
+            printf 'Supervisor: running (heartbeat unknown)\n'
+        fi
+    else
+        printf 'Supervisor: not running\n'
+    fi
+    
     if [ -n "$active" ] && scgkeg_iface_exists "$active" && scgkeg_tc_ready; then
         printf 'Root qdisc: %s\n' "$(scgkeg_root_qdisc_kind "$active" 2>/dev/null || printf unknown)"
         if is_owned_root "$active"; then printf 'Owned: yes\n'; else printf 'Owned: no\n'; fi
