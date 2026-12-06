@@ -29,12 +29,23 @@ fi
 
 # C-C12: log timestamps must be UTC. A log call without -u would reintroduce
 # the midnight disagreement between logs (local) and day boundaries (UTC).
-# (diag_export.sh is exempt: its stamp carries an explicit %z offset.)
 if grep -R -n -e "SCGKEG_DATE\" '+%Y-%m-%d %H:%M:%S'" -e "date '+%Y-%m-%d %H:%M:%S'" \
         "$PROJECT_ROOT/scripts" "$PROJECT_ROOT"/*.sh >/dev/null 2>&1; then
     fail "local-time log format found (log timestamps must use date -u)"
 else
     pass "all log timestamps use UTC"
+fi
+
+# The same rule for every calendar-field date call (day, hour, minute,
+# second, offset): nothing may read the local clock. `+%s` (an epoch) is
+# timezone-free and allowed; comment lines are ignored.
+local_date=$(grep -R -n -E "(SCGKEG_DATE\"?|BOOT_DATE|date)[[:space:]]+'\+%[YymdHMSjzZ]" \
+        "$PROJECT_ROOT/scripts" "$PROJECT_ROOT"/*.sh 2>/dev/null \
+    | grep -v -- ' -u ' | grep -v -E '^[^:]*:[0-9]+:[[:space:]]*#' || true)
+if [ -n "$local_date" ]; then
+    fail "a date call reads the local clock (use date -u): $(printf '%s' "$local_date" | head -n 3)"
+else
+    pass "no date call reads the local clock"
 fi
 
 if grep -R -n 'innerHTML *= *`[^`]*\${' "$PROJECT_ROOT"/webroot/js >/dev/null 2>&1; then

@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Changed
+
+- **Quota days, the doctor's quota check and the diagnostic bundle stamps are
+  UTC.** `quota_today`, the seconds-since-midnight used for the reset
+  verdict, the doctor's quota usage-row check, the bundle file name and the
+  bundle's "Generated:" line used local time while analytics rows, logs and
+  epochs were already UTC, so the quota window and the rows it reads could
+  disagree around midnight. They all use `date -u` now (the module reads no
+  timezone, so UTC is the only day it can know on every device). Effect on
+  the day of the upgrade: a daily quota resets once at UTC midnight, which
+  is 02:00 local on a UTC+2 phone, instead of at local midnight. Weekly and
+  monthly periods start at 00:00 UTC. Not verified on hardware.
+
 ### Fixed
 
 - **Supervisor lifecycle (PID/heartbeat, verified uninstall death):**

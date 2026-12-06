@@ -357,6 +357,15 @@ day-of-week option.
 
 All timestamps are UTC; all day boundaries are UTC.
 
+Quota periods follow the same UTC day: `quotas.sh quota_today()`, the
+seconds-since-midnight used for the on-time/catch-up verdict, and the
+doctor's quota usage-row check all use `date -u`, so the day a quota window
+is computed over is the day its analytics rows are filed under. A daily
+quota therefore resets at UTC midnight (02:00 on a UTC+2 phone). The
+module has no timezone handling, so local time cannot be read reliably on
+every device; the diagnostic bundle's file stamp and "Generated:" line are
+UTC as well.
+
 Log lines (`scgkeg_log`, the lifecycle scripts' `log()`, the timer expiry
 log), `analytics.sh today()`, the doctor's log-error check and `fmt_epoch`
 all use the same UTC day, defined once by `scgkeg_epoch_ymd()` (UTC by

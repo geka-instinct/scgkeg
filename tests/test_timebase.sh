@@ -75,4 +75,18 @@ assert_contains "$log_errors" "1 error line(s)" "doctor counts exactly one of to
 assert_contains "$log_errors" "2026-01-15 22:30:00" "doctor reports the UTC-stamped error"
 assert_not_contains "$log_errors" "2026-01-16" "doctor does not count the local-labelled line as today"
 
+# 4. The quota window is the UTC day too. At 00:30 local it is still the 15th
+#    in UTC, so a row filed under the 15th (what analytics writes) must count
+#    toward a daily quota. With a local day the window would be the 16th and
+#    the row would fall out of it.
+MAC_Q=aa:bb:cc:dd:ee:07
+mkdir -p "$STATE/data"
+run_script quotas.sh set "$MAC_Q" daily 1000000 0 throttle 128 1 >/dev/null 2>&1
+printf '%s|%s|900000|0|0\n' "2026-01-15" "$MAC_Q" > "$STATE/data/analytics.devices"
+q_usage=$(run_script quotas.sh usage "$MAC_Q" 2>&1)
+assert_contains "$q_usage" "$MAC_Q|daily|900000|1000000|90|" "quota counts the row filed under the UTC day at 00:30 local"
+printf '%s|%s|900000|0|0\n' "2026-01-16" "$MAC_Q" > "$STATE/data/analytics.devices"
+q_usage=$(run_script quotas.sh usage "$MAC_Q" 2>&1)
+assert_contains "$q_usage" "$MAC_Q|daily|0|1000000|0|" "a row under the local date does not count: the quota day is UTC"
+
 finish

@@ -40,8 +40,11 @@
 # no primitive in this engine, so `block` is refused; V2-B ships
 # throttle + soft-block only.
 #
-# Periods are calendar periods in local time: daily resets at local
-# midnight, weekly on Monday 00:00, monthly on cycle_start_day 00:00.
+# Periods are calendar periods in UTC, the same day the analytics rows are
+# keyed by and the logs are stamped with: daily resets at UTC midnight,
+# weekly on Monday 00:00 UTC, monthly on cycle_start_day 00:00 UTC (02:00
+# on a UTC+2 phone). The module reads no timezone, so UTC is the only day
+# it can know on every device.
 # There is no wake mechanism: the reset happens on the first tick after
 # the boundary, and the log says whether it was on time or a catch-up.
 # The more restrictive of a quota action and a timed limit wins, and each
