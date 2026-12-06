@@ -12,50 +12,54 @@ inside KernelSU Manager.
 
 ## Status
 
-v1.4.2 fixes the per-device upload check that made the reconcile loop
-reinstall a filter it had already installed: `ingress_device_single()` looked
-for the plain-text `src <address>` form in `tc filter show`, but `tc` prints a
-u32 match as hex unless pretty mode (`-p`) is on, so the check never matched
-on a device and every 30 s cycle deleted and re-added the filter (a warning
-plus a brief upload flicker) for any client with an upload limit. The check
-now accepts both forms and compares them as exact fields, so 10.0.0.1 cannot
-match 10.0.0.10 and a hex fragment cannot match a longer hex.
+v1.4.2 is the current release. This section is the module's state as a whole: everything it does today, what is planned next, and the limits it still has.
 
-v1.4.2 also adds connection protection and automatic rollback. Every apply
-snapshots the policy in force (`data/qos.snapshot`), pings the upstream
-gateway and one reachable client, applies, verifies the kernel rules by
-read-back, and pings again; a verification failure, or a connectivity failure
-after a baseline that passed, restores the previous policy, files and kernel
-state together, and logs the reason to `data/qos.rollback.log`. A failed or
-inconclusive baseline never rolls back, because the test cannot tell a broken
-apply from a broken upstream, and `rollback_auto=0` in `settings.conf` turns
-it off. An upload capability probe compares police Sent bytes with the hotspot
-interface RX bytes over 30 s and records `enforced`, `bypassed`, `partial` or
-`inconclusive` in `data/offload.probe`; the status line, the doctor and the
-WebUI then show a bypassed upload limit as `NOT enforced` instead of claiming
-it. Runtime environment detection records the device once (SDK, SoC, kernel
-and GKI, root manager, `tc`/`ip` versions, state root) in `data/environment`
-without gating anything, `analytics.sh history devices-weekly` folds the
-retained daily per-device rows into Monday-start weeks, and the WebUI bridge
-normalises every root manager's exec shape (KernelSU, APatch/MMRL, a bare
-stdout string), probes it on first load, refuses an unverifiable bridge loudly
-instead of silently using it, and reports which manager it found.
+**What it does today.**
 
-It shapes download and polices upload: a global limit, a per-device limit, and
-an upload cap for the hotspot or for one client. Every change is read back
-from kernel state before it is reported as applied. One tap on the KernelSU
-Action button (or one button in the WebUI) writes a full diagnostic bundle to
-`/sdcard/Download`.
+- Download is shaped: one HTB root, the global rate on the default class, one class per device at its own rate, an `fq_codel` leaf under every class, and a total class recomputed from the global rate plus the device rates, so a device limit above the global one still applies in full.
+- Upload is policed on the ingress hook: a hotspot-wide catch-all cap, a per-device cap matched on source address, and the IPv6 siblings of both. Policing drops the excess instead of queueing it.
+- Device limits are dual-stack: one filter per global IPv6 address, followed from the neighbour table, so a rotated privacy address gets a filter and the old one loses it. Download shares the device class across both protocols; upload is policed per protocol.
+- Timed limits and soft-blocks (`timers.sh`): a rate, or a 1 kbit/s block, that expires after 90 s to 30 days, restores whatever was in force before it, and is never extended by a reboot.
+- Per-device quotas (`quotas.sh`): daily, weekly or monthly byte windows per MAC, download throttled or soft-blocked with warnings at 80/90/100% and a reset at the cycle boundary, upload counted but reported only as a labelled lower bound.
+- Every change is read back from kernel state before it is reported as applied. A change that cannot be verified is a failure written to `data/qos.error`, never a success.
+- Ownership: the engine records the interface, root handle and qdisc kind it installed, replaces only kernel/Android default qdiscs, refuses a foreign one, and attaches to Android's existing `clsact` rather than adding a second ingress hook.
+- Connection protection and rollback: snapshot, connectivity test, apply, kernel read-back, connectivity test again. A verification failure, or a post-apply failure after a passing baseline, restores policy files and kernel state together; a failed baseline never rolls back.
+- The upload capability probe (`datapath_probe.sh`): police Sent bytes against the hotspot interface RX bytes over 30 s, recorded as `enforced`, `bypassed`, `partial` or `inconclusive`, so a limit the kernel never sees reads `NOT enforced` in status, doctor and the WebUI.
+- The offload guard (`offload.sh`): turns Android's tethering hardware offload off while a limit exists, logs the observed value, the put result and the read-back, and gives the setting back when the last limit goes.
+- Runtime environment detection: SDK, SoC, kernel and GKI, root manager, `tc` and `ip` versions and the state root, recorded once in `data/environment` for reporting, gating nothing.
+- A device database (`device_manager.sh`): neighbour and DHCP-lease discovery, MAC as identity, names from the lease, and a refresh every cycle that only logs a real change.
+- Analytics (`analytics.sh`): interface totals plus per-device byte counts from the class and police counters, keyed by MAC, as daily rows with 30-day retention, and `history devices-weekly` folding them into Monday-start weeks.
+- Reporting: `doctor.sh` prints OK/WARN/FAIL per check, `proof.sh` measures whether a limit actually holds, and `status` gives each device's effective rate and its IPv6 coverage as `full`, `PARTIAL` or `unsupported`.
+- One diagnostic bundle, from the KernelSU Action button, a WebUI button or the shell: interfaces and routes, qdisc/class/filter state in both directions, counters, capabilities, status, doctor output, analytics, the log and filtered `logcat`/`dmesg`.
+- A WebUI inside KernelSU Manager that normalises every root manager's exec shape, refuses an unverifiable bridge loudly, names the manager it found, and never accepts a free-form command from the browser.
+- `update.json` is regenerated by the release workflow from `module.prop` and the tag's download URL and committed back to main, so the version, the versionCode and the URL cannot drift apart.
 
-It has run on one real phone so far: a Xiaomi 2209116AG (Redmi Note 12 Pro
-4G), Android 17, kernel 4.14.357-reforge. The v1.2.2 fixes came from that
-phone's diagnostic bundle, and the v1.3.4 ingress commands were verified
-on-device. Everything since has been exercised off-device only, against mocked
-`ip`/`tc`/`getprop`/`logcat` and eight device fixtures: connection protection
-and rollback, per-device quotas, the upload probe's verdicts, weekly history,
-emergency cleanup, and the WebUI on root managers other than KernelSU. Vendor
-kernels, SELinux contexts and Android's own tethering qdiscs can still
-surprise you. Run `doctor` first.
+**What is next.**
+
+- Repair per-device IPv6 verification, the first item under limits.
+- Get the IPv6 upload catch-all installing on the device, and keep `tc`'s stderr when it does not.
+- One time base for day boundaries: the quota day moves to the user's local day, while timestamps and analytics rows stay UTC.
+- Stamp the diagnostic export in UTC, like every log line it contains.
+- The log and status defects below: a once-per-episode "no hotspot interface" warning, a police node count that counts nodes, and a restart warning that can clear itself.
+- A real connectivity baseline, instead of one ping per target.
+- Release the per-device download ceiling that is already on main as PR #27.
+
+**Limits today, and what we are trying to fix.**
+
+- Per-device IPv6 verification does not work against real `tc` output. The four checks in `scripts/common.sh` (`scgkeg_ingress_has_ip6`, `scgkeg_filter_has_ip`, `scgkeg_ingress_police_count_for_ip`, `scgkeg_egress_filter_count_for_ip`) look for the address in its pretty form on the police or flowid line, which is what the `tc` test double prints. iproute2 prints a u32 match as hex on its own `match ... at N` line unless pretty mode is on, the same rendering that broke the IPv4 check fixed in v1.4.2. On a dual-stack client the download filter installs, the read-back does not find it, and reconcile adds another node every cycle, because `filter add` without a handle appends instead of replacing; the upload sibling is deleted and re-added each cycle with a warning. IPv4 is unaffected.
+- The IPv6 upload catch-all is a second police node at prio 999. When it does not install, the apply carries on IPv4-only, the `tc` error lands in `data/qos.error`, and the same apply clears that file at the end, so the bundle never says why it failed.
+- The doctor's `OK tc-ipv6` proves that `tc` accepted `protocol ipv6` and the probe pref. It does not prove that an `ip6` match filters a single packet.
+- The quota day is local while `analytics.devices` rows are keyed by UTC day, so a daily quota reads zero between local midnight and 02:00.
+- The diagnostic bundle carries two time bases: the file name and the `Generated:` line are local, every log line inside it is UTC.
+- After the three grace cycles, "no hotspot interface detected" repeats every 30 s for as long as the hotspot stays down.
+- The offload restart warning compares the newest IPA enable line with a timestamp that is only written when the guard is first set, so once it fires it cannot clear itself.
+- The probe's `police_nodes` counts the three header lines `tc` prints for one u32 node, so a healthy single node reads as 3 in `data/offload.probe`.
+- Upload is policed per protocol, so a dual-stack device can upload up to twice its rate in total. Download has no such asymmetry.
+- Tethering hardware offload can bypass upload policing on some Qualcomm devices entirely, which is why the probe exists and why a `bypassed` verdict is shown rather than hidden.
+- With only BusyBox `tc` there is a global limit and no per-device control at all.
+- Unproven on hardware: whether an `ip6` match actually filters packets, whether any cap holds under real load, and what vendor kernels, SELinux contexts and Android's own tethering qdiscs do to either.
+
+It has run on one real phone: a Xiaomi 2209116AG (Redmi Note 12 Pro 4G), Android 17, kernel 4.14.357-reforge. That phone established the shape of its hotspot (`wlan2` as the hotspot interface, `wlan0` as upstream, an `mq` root to replace, Android's `clsact` already on the interface), produced the diagnostic bundle behind the v1.2.2 fixes, and ran the v1.3.4 IPv4 ingress commands, which installed and read back. It did not establish IPv6, quota accuracy, or that any limit holds under load; everything since has been exercised off-device against mocked `ip`/`tc`/`getprop`/`logcat` and eight device fixtures. Run `doctor` first.
 
 ## Requirements
 
