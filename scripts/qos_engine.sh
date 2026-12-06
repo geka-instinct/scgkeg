@@ -1293,7 +1293,8 @@ apply_root_htb() (
         fi
         installed=$(scgkeg_root_qdisc_kind "$iface" 2>/dev/null || true)
         if [ "$installed" != "htb" ]; then
-            write_error "verification failed: root qdisc on $iface is ${installed:-unknown}, expected htb"
+            write_error "verification failed: root qdisc on $iface is ${installed:-unknown}, expected htb
+            scgkeg_tc qdisc del dev "$iface" root 2>/dev/null || true
             return 1
         fi
     fi
@@ -1304,12 +1305,13 @@ apply_root_htb() (
     # capped by HTB at the parent's ceil, so 1:1 must hold the sum of
     # all configured caps.
     total=$(scgkeg_total_ceiling_kbps "$iface" "$kbps" 2>/dev/null || true)
-    scgkeg_valid_uint "$total" || { write_error "cannot compute the total ceiling on $iface"; return 1; }
+    scgkeg_valid_uint "$total" || { write_error "cannot compute the total ceiling on $iface"; scgkeg_tc qdisc del dev "$iface" root 2>/dev/null || true; return 1; }
     scgkeg_tc class replace dev "$iface" parent "$SCGKEG_ROOT_HANDLE" \
         classid "1:$SCGKEG_TOTAL_CLASS" htb rate "${total}kbit" ceil "${total}kbit" \
         quantum "$SCGKEG_HTB_QUANTUM_BYTES" \
         2>"$ERROR_FILE" || {
         write_error "failed to install the total htb class on $iface: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
+        scgkeg_tc qdisc del dev "$iface" root 2>/dev/null || true
         return 1
     }
     scgkeg_tc class replace dev "$iface" parent "1:$SCGKEG_TOTAL_CLASS" \
@@ -1317,14 +1319,17 @@ apply_root_htb() (
         quantum "$SCGKEG_HTB_QUANTUM_BYTES" \
         2>"$ERROR_FILE" || {
         write_error "failed to install global htb class on $iface: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
+        scgkeg_tc qdisc del dev "$iface" root 2>/dev/null || true
         return 1
     }
     if ! scgkeg_class_rate_ok "$iface" "1:$SCGKEG_TOTAL_CLASS" "$total"; then
-        write_error "verification failed: total class 1:$SCGKEG_TOTAL_CLASS on $iface is not ${total}kbit"
+        write_error "verification failed: total class 1:$SCGKEG_TOTAL_CLASS on $iface is not ${total}kbit
+        scgkeg_tc qdisc del dev "$iface" root 2>/dev/null || true
         return 1
     fi
     if ! scgkeg_class_rate_ok "$iface" "1:$SCGKEG_GLOBAL_CLASS" "$kbps"; then
-        write_error "verification failed: default class 1:$SCGKEG_GLOBAL_CLASS on $iface is not ${kbps}kbit"
+        write_error "verification failed: default class 1:$SCGKEG_GLOBAL_CLASS on $iface is not ${kbps}kbit
+        scgkeg_tc qdisc del dev "$iface" root 2>/dev/null || true
         return 1
     fi
     # The default class carries the leaf too: unmatched traffic gets the
@@ -1345,7 +1350,8 @@ apply_root_tbf() (
         return 1
     }
     if ! scgkeg_qdisc_rate_ok "$iface" "$kbps"; then
-        write_error "verification failed: tbf root on $iface does not carry ${kbps}kbit"
+        write_error "verification failed: tbf root on $iface does not carry ${kbps}kbit
+        scgkeg_tc qdisc del dev "$iface" root 2>/dev/null || true
         return 1
     fi
     return 0
