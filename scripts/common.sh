@@ -1138,16 +1138,33 @@ scgkeg_tc_ipv6() {
 }
 
 # True when the ingress listing for IFACE holds a `protocol ipv6` police
-# node at PRIO matching ADDRESS (a `match ip6 src` line).
+# node at PRIO matching ADDRESS. The match is tracked across the
+# multi-line filter block: the `match` line(s) record the address
+# (pretty `match ip6 src <addr>/128` or the hex four-word form) and the
+# `police` line judges it, so a match and its action on different lines
+# still count as one node.
 scgkeg_ingress_has_ip6() {
     has_iface="$1"
     has_prio="$2"
     has_addr="$3"
     scgkeg_valid_iface "$has_iface" || return 1
     scgkeg_valid_uint "$has_prio" || return 1
+    has_addr=$(scgkeg_ipv6_expand "$has_addr" 2>/dev/null) || return 1
     scgkeg_ingress_listing "$has_iface" 2>/dev/null | "$SCGKEG_AWK" -v want="$has_prio" -v addr="$has_addr" '
-        /^filter / { cur = ""; pr = ""; for (i = 1; i <= NF; i++) { if ($i == "pref" || $i == "prio") cur = $(i + 1); if ($i == "protocol") pr = $(i + 1) } }
-        /police/ && cur == want && pr == "ipv6" && index($0, "src " addr) { found = 1 }
+        BEGIN { split(addr, g, ":"); w1 = g[1] g[2]; w2 = g[3] g[4]; w3 = g[5] g[6]; w4 = g[7] g[8] }
+        /^filter / { cur = ""; pr = ""; matched = 0; h8 = 0; h12 = 0; h16 = 0; h20 = 0
+            for (i = 1; i <= NF; i++) { if ($i == "pref" || $i == "prio") cur = $(i + 1); if ($i == "protocol") pr = $(i + 1) } }
+        # Pretty form: `  match ip6 src <addr>/128 at 8`
+        $1 == "match" && $2 == "ip6" && $3 == "src" && $4 == addr "/128" { matched = 1 }
+        # Hex form: four `  match <word>/ffffffff at <off>` lines, src offsets 8/12/16/20
+        $1 == "match" && $3 == "at" && ($4 == 8 || $4 == 12 || $4 == 16 || $4 == 20) {
+            w = tolower($2); sub(/\/.*$/, "", w)
+            if ($4 == 8 && w == w1) h8 = 1
+            if ($4 == 12 && w == w2) h12 = 1
+            if ($4 == 16 && w == w3) h16 = 1
+            if ($4 == 20 && w == w4) h20 = 1
+        }
+        /police/ && cur == want && pr == "ipv6" && (matched || (h8 && h12 && h16 && h20)) { found = 1 }
         END { exit found ? 0 : 1 }'
 }
 
@@ -1332,10 +1349,9 @@ scgkeg_qdisc_rate_ok() {
 
 # A filter for ADDRESS exists under PARENT, in hex or dotted form. With a
 # CLASSID the matching filter must also point at that class. The optional
-# fifth argument names the protocol (default `ip`): an IPv6 filter matches
-# `address/128` in its pretty form — the real ss171113 print form for an
-# ip6 match is unestablished (feasibility Q2), so there is no hex form for
-# IPv6 here, and the mock prints the pretty form.
+# fifth argument names the protocol (default `ip`): an IPv6 filter accepts
+# both the pretty `match ip6 .../128` form and the hex four-word form;
+# see Q2 in the fix-3 design doc.
 scgkeg_filter_has_ip() {
     filter_iface="$1"
     filter_parent="$2"
@@ -1345,22 +1361,43 @@ scgkeg_filter_has_ip() {
     scgkeg_valid_iface "$filter_iface" || return 1
     listing=$(scgkeg_tc filter show dev "$filter_iface" parent "$filter_parent" 2>/dev/null | scgkeg_strip_noise)
     [ -n "$listing" ] || return 1
-    found=0
     if [ "$filter_proto" = "ipv6" ]; then
-        if printf '%s\n' "$listing" | "$SCGKEG_GREP" -F "$filter_address/128" | "$SCGKEG_GREP" -q "protocol ipv6"; then
-            found=1
-        fi
-    elif printf '%s\n' "$listing" | "$SCGKEG_GREP" -qF "$filter_address/32"; then
-        found=1
-    else
-        hex=$(scgkeg_ipv4_hex "$filter_address" 2>/dev/null) || return 1
-        printf '%s\n' "$listing" | "$SCGKEG_GREP" -qi "match $hex/ffffffff" && found=1
+        filter_address=$(scgkeg_ipv6_expand "$filter_address" 2>/dev/null) || return 1
+        printf '%s\n' "$listing" | "$SCGKEG_AWK" -v proto="ipv6" -v addr="$filter_address" -v class="$filter_class" '
+            BEGIN { split(addr, g, ":"); w1 = g[1] g[2]; w2 = g[3] g[4]; w3 = g[5] g[6]; w4 = g[7] g[8] }
+            /^filter / { cur = ""; pr = ""; flow = ""; matched = 0
+                hs8 = 0; hs12 = 0; hs16 = 0; hs20 = 0; hd24 = 0; hd28 = 0; hd32 = 0; hd36 = 0
+                for (i = 1; i <= NF; i++) { if ($i == "protocol") pr = $(i + 1); if ($i == "flowid") flow = $(i + 1) } }
+            $1 == "match" && $2 == "ip6" && ($3 == "dst" || $3 == "src") && $4 == addr "/128" { matched = 1 }
+            $1 == "match" && $3 == "at" {
+                w = tolower($2); sub(/\/.*$/, "", w)
+                if ($4 == 8 && w == w1) hs8 = 1
+                if ($4 == 12 && w == w2) hs12 = 1
+                if ($4 == 16 && w == w3) hs16 = 1
+                if ($4 == 20 && w == w4) hs20 = 1
+                if ($4 == 24 && w == w1) hd24 = 1
+                if ($4 == 28 && w == w2) hd28 = 1
+                if ($4 == 32 && w == w3) hd32 = 1
+                if ($4 == 36 && w == w4) hd36 = 1
+            }
+            $1 == "match" && pr == proto && (class == "" || flow == class) && \
+                (matched || (hs8 && hs12 && hs16 && hs20) || (hd24 && hd28 && hd32 && hd36)) { found = 1 }
+            END { exit found ? 0 : 1 }'
+        return $?
     fi
-    [ "$found" = "1" ] || return 1
-    if [ -n "$filter_class" ]; then
-        printf '%s\n' "$listing" | "$SCGKEG_GREP" -qi "flowid $filter_class" || return 1
-    fi
-    return 0
+    hex=$(scgkeg_ipv4_hex "$filter_address" 2>/dev/null) || return 1
+    printf '%s\n' "$listing" | "$SCGKEG_AWK" -v addr="$filter_address" -v hex="$hex" -v class="$filter_class" '
+        /^filter / { pr = ""; flow = ""; matched = 0
+            for (i = 1; i <= NF; i++) { if ($i == "protocol") pr = $(i + 1); if ($i == "flowid") flow = $(i + 1) } }
+        $1 == "match" {
+            for (i = 1; i < NF; i++) {
+                if (($i == "src" || $i == "dst") && $(i+1) == addr "/32") matched = 1
+                if ($i == "match" && tolower($(i+1)) == hex "/ffffffff") matched = 1
+            }
+        }
+        $1 == "match" && pr == "ip" && (class == "" || flow == class) && matched { found = 1 }
+        END { exit found ? 0 : 1 }'
+    return $?
 }
 
 # --- Duplicate u32 node detection -----------------------------------------
@@ -1421,7 +1458,8 @@ scgkeg_ingress_first_rate_kbit() {
 # match ADDRESS under PROTOCOL. A device with two IPv6 addresses has two
 # police nodes at one prio by design, so the per-pref count cannot be 1
 # there — the per-address count is the single-node assertion for IPv6.
-# ADDRESS is the full match text, e.g. `2001:0db8:...:0005/128`.
+# ADDRESS is the full match text, e.g. `2001:0db8:...:0005/128`; a /128
+# suffix is accepted and stripped.
 scgkeg_ingress_police_count_for_ip() {
     count_iface="$1"
     count_prio="$2"
@@ -1429,9 +1467,21 @@ scgkeg_ingress_police_count_for_ip() {
     count_proto="${4:-ipv6}"
     scgkeg_valid_iface "$count_iface" || return 1
     scgkeg_valid_uint "$count_prio" || return 1
+    count_address=${count_address%/128}
+    count_address=$(scgkeg_ipv6_expand "$count_address" 2>/dev/null) || return 1
     scgkeg_ingress_listing "$count_iface" 2>/dev/null | "$SCGKEG_AWK" -v want="$count_prio" -v proto="$count_proto" -v addr="$count_address" '
-        /^filter / { cur = ""; pr = ""; for (i = 1; i <= NF; i++) { if ($i == "pref" || $i == "prio") cur = $(i + 1); if ($i == "protocol") pr = $(i + 1) } }
-        /police/ && /rate/ && cur == want && pr == proto && index($0, "src " addr) { n++ }
+        BEGIN { split(addr, g, ":"); w1 = g[1] g[2]; w2 = g[3] g[4]; w3 = g[5] g[6]; w4 = g[7] g[8] }
+        /^filter / { cur = ""; pr = ""; matched = 0; h8 = 0; h12 = 0; h16 = 0; h20 = 0
+            for (i = 1; i <= NF; i++) { if ($i == "pref" || $i == "prio") cur = $(i + 1); if ($i == "protocol") pr = $(i + 1) } }
+        $1 == "match" && $2 == "ip6" && $3 == "src" && $4 == addr "/128" { matched = 1 }
+        $1 == "match" && $3 == "at" && ($4 == 8 || $4 == 12 || $4 == 16 || $4 == 20) {
+            w = tolower($2); sub(/\/.*$/, "", w)
+            if ($4 == 8 && w == w1) h8 = 1
+            if ($4 == 12 && w == w2) h12 = 1
+            if ($4 == 16 && w == w3) h16 = 1
+            if ($4 == 20 && w == w4) h20 = 1
+        }
+        /police/ && /rate/ && cur == want && pr == proto && (matched || (h8 && h12 && h16 && h20)) { n++ }
         END { print n + 0 }'
 }
 
@@ -1461,9 +1511,28 @@ scgkeg_egress_filter_count_for_ip() {
     ecount_proto="${4:-ipv6}"
     scgkeg_valid_iface "$ecount_iface" || return 1
     scgkeg_valid_uint "$ecount_prio" || return 1
+    ecount_address=${ecount_address%/128}
+    ecount_address=$(scgkeg_ipv6_expand "$ecount_address" 2>/dev/null) || return 1
     scgkeg_tc filter show dev "$ecount_iface" parent "$SCGKEG_ROOT_HANDLE" 2>/dev/null | scgkeg_strip_noise | \
         "$SCGKEG_AWK" -v want="$ecount_prio" -v proto="$ecount_proto" -v addr="$ecount_address" '
-            /flowid/ && $0 ~ "protocol " proto " " && $0 ~ "(pref|prio)[[:space:]]+" want "([[:space:]]|$)" && index($0, addr) { n++ }
+            BEGIN { split(addr, g, ":"); w1 = g[1] g[2]; w2 = g[3] g[4]; w3 = g[5] g[6]; w4 = g[7] g[8] }
+            /^filter / { cur = ""; pr = ""; flow = ""; matched = 0; counted = 0
+                hs8 = 0; hs12 = 0; hs16 = 0; hs20 = 0; hd24 = 0; hd28 = 0; hd32 = 0; hd36 = 0
+                for (i = 1; i <= NF; i++) { if ($i == "pref" || $i == "prio") cur = $(i + 1); if ($i == "protocol") pr = $(i + 1); if ($i == "flowid") flow = $(i + 1) } }
+            $1 == "match" && $2 == "ip6" && ($3 == "dst" || $3 == "src") && $4 == addr "/128" { matched = 1 }
+            $1 == "match" && $3 == "at" {
+                w = tolower($2); sub(/\/.*$/, "", w)
+                if ($4 == 8 && w == w1) hs8 = 1
+                if ($4 == 12 && w == w2) hs12 = 1
+                if ($4 == 16 && w == w3) hs16 = 1
+                if ($4 == 20 && w == w4) hs20 = 1
+                if ($4 == 24 && w == w1) hd24 = 1
+                if ($4 == 28 && w == w2) hd28 = 1
+                if ($4 == 32 && w == w3) hd32 = 1
+                if ($4 == 36 && w == w4) hd36 = 1
+            }
+            $1 == "match" && !counted && cur == want && pr == proto && flow != "" && \
+                (matched || (hs8 && hs12 && hs16 && hs20) || (hd24 && hd28 && hd32 && hd36)) { n++; counted = 1 }
             END { print n + 0 }'
 }
 

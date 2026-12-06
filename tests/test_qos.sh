@@ -183,17 +183,15 @@ assert_eq "$(calls)" "$before" "reconcile leaves a matching upload policy alone"
 # (WARNING every 30 s). Rewrite the stored listing in the real-tc hex
 # form and confirm reconcile leaves it alone.
 grep -v "192.168.43.5\|192.168.43.6" "$TC_STATE/ingressfilters.wlan1" > "$TC_STATE/f.new" 2>/dev/null; mv "$TC_STATE/f.new" "$TC_STATE/ingressfilters.wlan1"
+# Stored one-line records (the mock's storage format): filter:show expands
+# them into the real multi-line blocks, so the listing still carries the
+# hex form `match c0a82b05/ffffffff at 12`. Raw block lines must NOT be
+# written here — the mock re-expands every stored line and would mangle
+# them into `match 00000000/00000000 at 0` blocks, so reconcile would
+# re-install the filters and this assertion would fail.
 cat >> "$TC_STATE/ingressfilters.wlan1" <<'EOF'
-filter protocol ip pref 10 u32 chain 0
-filter protocol ip pref 10 u32 fh 800::800 order 2048 key ht 800 bkt 0 terminal flowid 1:10
-  match c0a82b05/ffffffff at 16
-  action order 1: police 0x1 rate 128Kbit burst 1599b mtu 2Kb action drop overhead 0b
-  ref 1 bind 1
-filter protocol ip pref 11 u32 chain 0
-filter protocol ip pref 11 u32 fh 800::800 order 2048 key ht 800 bkt 0 terminal flowid 1:11
-  match c0a82b06/ffffffff at 16
-  action order 1: police 0x1 rate 64Kbit burst 799b mtu 2Kb action drop overhead 0b
-  ref 1 bind 1
+filter parent ffff: protocol ip pref 10 u32 match ip src 192.168.43.5/32 police rate 128Kbit burst 1599b drop flowid 1:10
+filter parent ffff: protocol ip pref 11 u32 match ip src 192.168.43.6/32 police rate 64Kbit burst 799b drop flowid 1:11
 EOF
 rm -f "$SCGKEG_LOG_FILE"
 before=$(calls)
@@ -268,6 +266,10 @@ up_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && up_count=$(grep -c "proto
 assert_eq "$up_count" "3" "global plus two device IPv4 police filters installed on clsact"
 up6_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && up6_count=$(grep -c "protocol ipv6 .*police" "$TC_STATE/ingressfilters.wlan1" || true)
 assert_eq "$up6_count" "1" "the IPv6 global catch-all is installed alongside the IPv4 one"
+before=$(grep -c 'filter add.*protocol ipv6.*pref 999' "$TC_STATE/calls")
+run_script qos_engine.sh reconcile >/dev/null 2>&1
+after=$(grep -c 'filter add.*protocol ipv6.*pref 999' "$TC_STATE/calls")
+assert_eq "$after" "$before" "reconcile leaves a verified IPv6 catch-all alone"
 
 rm -f "$TC_STATE/calls"
 run_script qos_engine.sh clear-global-up >/dev/null 2>&1 && pass "clear-global-up succeeds on shared clsact" || fail "clear-global-up failed on shared clsact"
@@ -325,6 +327,10 @@ up_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && up_count=$(grep -c "proto
 assert_eq "$up_count" "1" "three upload applies leave exactly one IPv4 pref-999 node"
 up6_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && up6_count=$(grep -c "protocol ipv6 pref 999" "$TC_STATE/ingressfilters.wlan1" || true)
 assert_eq "$up6_count" "1" "three upload applies leave exactly one IPv6 pref-999 node (one node per protocol at the shared prio)"
+before=$(grep -c 'filter add.*protocol ipv6.*pref 999' "$TC_STATE/calls")
+run_script qos_engine.sh reconcile >/dev/null 2>&1
+after=$(grep -c 'filter add.*protocol ipv6.*pref 999' "$TC_STATE/calls")
+assert_eq "$after" "$before" "reconcile leaves a verified IPv6 catch-all alone"
 assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "1024Kbit" "the one remaining node carries the newest rate"
 assert_not_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "256Kbit" "no stale node survives a re-apply"
 # The same stacking happened on the download side (four identical nodes

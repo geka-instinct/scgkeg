@@ -223,12 +223,7 @@ police_sample() {
 # working.
 police_node_count() {
     _pn_iface="$1"; _pn_pref="$2"
-    scgkeg_set_ingress_parent "$_pn_iface" 2>/dev/null
-    # shellcheck disable=SC2086
-    scgkeg_tc filter show dev "$_pn_iface" $SCGKEG_INGRESS_PARENT 2>/dev/null | scgkeg_strip_noise | \
-        "$SCGKEG_AWK" -v want="$_pn_pref" '
-            /^filter / { cur = ""; pr = ""; for (i = 1; i <= NF; i++) { if ($i == "pref" || $i == "prio") cur = $(i + 1); if ($i == "protocol") pr = $(i + 1) } if (cur == want && pr == "ip") n++ }
-            END { print n + 0 }'
+    scgkeg_ingress_police_count "$_pn_iface" "$_pn_pref" ip 2>/dev/null || true
 }
 
 # RX bytes of IFACE: `ip -s link`, falling back to the sysfs counter
