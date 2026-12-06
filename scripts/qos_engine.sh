@@ -1293,7 +1293,7 @@ apply_root_htb() (
         fi
         installed=$(scgkeg_root_qdisc_kind "$iface" 2>/dev/null || true)
         if [ "$installed" != "htb" ]; then
-            write_error "verification failed: root qdisc on $iface is ${installed:-unknown}, expected htb
+            write_error "verification failed: root qdisc on $iface is ${installed:-unknown}, expected htb"
             scgkeg_tc qdisc del dev "$iface" root 2>/dev/null || true
             return 1
         fi
@@ -1323,12 +1323,12 @@ apply_root_htb() (
         return 1
     }
     if ! scgkeg_class_rate_ok "$iface" "1:$SCGKEG_TOTAL_CLASS" "$total"; then
-        write_error "verification failed: total class 1:$SCGKEG_TOTAL_CLASS on $iface is not ${total}kbit
+        write_error "verification failed: total class 1:$SCGKEG_TOTAL_CLASS on $iface is not ${total}kbit"
         scgkeg_tc qdisc del dev "$iface" root 2>/dev/null || true
         return 1
     fi
     if ! scgkeg_class_rate_ok "$iface" "1:$SCGKEG_GLOBAL_CLASS" "$kbps"; then
-        write_error "verification failed: default class 1:$SCGKEG_GLOBAL_CLASS on $iface is not ${kbps}kbit
+        write_error "verification failed: default class 1:$SCGKEG_GLOBAL_CLASS on $iface is not ${kbps}kbit"
         scgkeg_tc qdisc del dev "$iface" root 2>/dev/null || true
         return 1
     fi
@@ -1350,7 +1350,7 @@ apply_root_tbf() (
         return 1
     }
     if ! scgkeg_qdisc_rate_ok "$iface" "$kbps"; then
-        write_error "verification failed: tbf root on $iface does not carry ${kbps}kbit
+        write_error "verification failed: tbf root on $iface does not carry ${kbps}kbit"
         scgkeg_tc qdisc del dev "$iface" root 2>/dev/null || true
         return 1
     fi
