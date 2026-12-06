@@ -146,17 +146,20 @@ assert_contains "$caps" "tc_command=none" "no-tc fixture: no tc command recorded
 # --- IPv6 filters: modelled by the mock before any engine code ships ------
 # (V2-F mock-first rule — an IPv6 filter must not ship untested.)
 load_fixture reference
-"$BIN/tc" filter add dev wlan2 ingress protocol ipv6 prio 999 u32 match ip6 src 2001:db8::5/128 police rate 256kbit burst 3000b drop flowid :1
+# The mock prints real tc output (hex multi-line blocks), so addresses are given expanded, as the engine does, and the assertions below use the hex form.
+"$BIN/tc" filter add dev wlan2 ingress protocol ipv6 prio 999 u32 match ip6 src 2001:0db8:0000:0000:0000:0000:0000:0005/128 police rate 256kbit burst 3000b drop flowid :1
 v6in=$("$BIN/tc" filter show dev wlan2 ingress)
 assert_contains "$v6in" "protocol ipv6" "ipv6 filter: ingress police lists protocol ipv6"
-assert_contains "$v6in" "match ip6 src 2001:db8::5/128" "ipv6 filter: ingress police matches the IPv6 source"
-"$BIN/tc" filter add dev wlan2 parent 1: protocol ipv6 prio 101 u32 match ip6 dst 2001:db8::5/128 flowid 1:101
+assert_contains "$v6in" "match 20010db8/ffffffff at 8" "ipv6 filter: ingress police matches the IPv6 source (first word)"
+assert_contains "$v6in" "match 00000005/ffffffff at 20" "ipv6 filter: ingress police matches the IPv6 source (last word)"
+"$BIN/tc" filter add dev wlan2 parent 1: protocol ipv6 prio 101 u32 match ip6 dst 2001:0db8:0000:0000:0000:0000:0000:0005/128 flowid 1:101
 v6eg=$("$BIN/tc" filter show dev wlan2)
 assert_contains "$v6eg" "protocol ipv6" "ipv6 filter: egress filter lists protocol ipv6"
-assert_contains "$v6eg" "match ip6 dst 2001:db8::5/128" "ipv6 filter: egress filter matches the IPv6 destination"
+assert_contains "$v6eg" "match 20010db8/ffffffff at 24" "ipv6 filter: egress filter matches the IPv6 destination (first word)"
+assert_contains "$v6eg" "match 00000005/ffffffff at 36" "ipv6 filter: egress filter matches the IPv6 destination (last word)"
 # IPv4 behaviour is unchanged alongside the IPv6 branches.
 "$BIN/tc" filter add dev wlan2 ingress protocol ip prio 999 u32 match ip src 10.210.29.5/32 police rate 256kbit burst 3000b drop flowid :1
-assert_contains "$("$BIN/tc" filter show dev wlan2 ingress)" "match ip src 10.210.29.5/32" "ipv6 filter: IPv4 police still works next to IPv6"
+assert_contains "$("$BIN/tc" filter show dev wlan2 ingress)" "match 0ad21d05/ffffffff at 12" "ipv6 filter: IPv4 police still works next to IPv6"
 
 # --- foreign roots: mq/mqprio/noqueue are exclusive, pfifo_fast is not ----
 load_fixture reference
