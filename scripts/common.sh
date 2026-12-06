@@ -1289,6 +1289,38 @@ scgkeg_class_rate_ok() {
     scgkeg_rate_text_matches "$(scgkeg_rate_field_kbit "$line")" "$class_kbps"
 }
 
+# The ceil field of a tc class record, in kbit/s (as a number). The ceil
+# is what gates a class in HTB: a child can never sustain more than its
+# parent's ceil, whatever its own rate says.
+scgkeg_class_ceil_kbit() {
+    ceil_iface="$1"
+    ceil_id="$2"
+    line=$(scgkeg_class_line "$ceil_iface" "$ceil_id" 2>/dev/null) || return 1
+    [ -n "$line" ] || return 1
+    ceil_text=$(printf '%s\n' "$line" | "$SCGKEG_AWK" '{
+        for (i = 1; i < NF; i++) if ($i == "ceil") { print $(i + 1); exit }
+    }')
+    scgkeg_rate_text_kbit "$ceil_text" 2>/dev/null
+}
+
+# The effective download rate of a device class: the recorded rate capped
+# by the total class's ceil, read from the kernel. A device class under a
+# too-small total is silently capped by HTB, so the recorded rate alone
+# overstates what the device can sustain. When the total class cannot be
+# read (no tree yet) the recorded rate is returned unchanged: this helper
+# is display-only, never a liveness check.
+scgkeg_effective_device_rate_kbit() {
+    _eff_iface="$1"
+    _eff_recorded="$2"
+    scgkeg_valid_uint "$_eff_recorded" || return 1
+    _eff_ceil=$(scgkeg_class_ceil_kbit "$_eff_iface" "1:$SCGKEG_TOTAL_CLASS" 2>/dev/null || true)
+    if scgkeg_valid_uint "$_eff_ceil" && [ "$_eff_ceil" -lt "$_eff_recorded" ] 2>/dev/null; then
+        printf '%s\n' "$_eff_ceil"
+    else
+        printf '%s\n' "$_eff_recorded"
+    fi
+}
+
 scgkeg_qdisc_rate_ok() {
     qdisc_iface="$1"
     qdisc_kbps="$2"

@@ -1063,7 +1063,16 @@ global_state_ok() (
     kind=$(scgkeg_root_qdisc_kind "$gs_iface" 2>/dev/null || true)
     case "$kind" in
         htb)
-            scgkeg_class_rate_ok "$gs_iface" "1:$SCGKEG_TOTAL_CLASS" "$gs_kbps" || return 1
+            # The total class holds the global rate plus every device
+            # rate, so it is checked against the computed ceiling — not
+            # the global rate. The passed rate is the global part: the
+            # policy file may hold a different (newer or snapshot) rate
+            # than the one being checked. Without this a device above
+            # the global would read as drift and reconcile would shrink
+            # the total back every cycle.
+            gs_total=$(scgkeg_total_ceiling_kbps "$gs_iface" "$gs_kbps" 2>/dev/null || true)
+            scgkeg_valid_uint "$gs_total" || return 1
+            scgkeg_class_rate_ok "$gs_iface" "1:$SCGKEG_TOTAL_CLASS" "$gs_total" || return 1
             scgkeg_class_rate_ok "$gs_iface" "1:$SCGKEG_GLOBAL_CLASS" "$gs_kbps" || return 1
             return 0
             ;;
@@ -1172,6 +1181,94 @@ ensure_leaf_fq_codel() (
     return 0
 )
 
+# Sum of the recorded per-device download rates (kbit/s) for IFACE.
+# $2/$3 optionally replace the rate of one device (used by apply_device
+# before its record is written: the file still holds the old rate, or no
+# row at all for a new device).
+scgkeg_device_rate_sum_kbps() (
+    _sum_iface="$1"
+    _sum_override_ip="${2:-}"
+    _sum_override_kbps="${3:-}"
+    _sum=0
+    _sum_seen=0
+    [ -n "$_sum_iface" ] || return 1
+    if [ -f "$DEVICE_FILE" ]; then
+        while IFS='|' read -r _sum_ip _sum_kbps _sum_class _sum_if _sum_ts; do
+            [ -n "$_sum_ip" ] || continue
+            [ "$_sum_if" = "$_sum_iface" ] || continue
+            if [ -n "$_sum_override_ip" ] && [ "$_sum_ip" = "$_sum_override_ip" ]; then
+                _sum_kbps="$_sum_override_kbps"
+                _sum_seen=1
+            fi
+            scgkeg_valid_uint "$_sum_kbps" || continue
+            _sum=$((_sum + _sum_kbps))
+        done < "$DEVICE_FILE"
+    fi
+    if [ -n "$_sum_override_ip" ] && [ "$_sum_seen" = "0" ]; then
+        scgkeg_valid_uint "$_sum_override_kbps" && _sum=$((_sum + _sum_override_kbps))
+    fi
+    printf '%s\n' "$_sum"
+)
+
+# Total ceiling for the HTB tree on IFACE: the global rate plus the sum of
+# the recorded per-device download rates, capped at SCGKEG_UNLIMITED_KBPS.
+# $2 optionally supplies the global rate (used by apply_root_htb and
+# apply_global, where the policy file still holds the previous rate);
+# without it the rate is read from the policy file — 0 when the file is
+# absent (no global policy). In devices-only mode the recorded LIMIT_KPS
+# is already the unlimited value, so the total stays there. $3/$4
+# optionally replace one device's rate (see scgkeg_device_rate_sum_kbps).
+scgkeg_total_ceiling_kbps() (
+    _tot_iface="$1"
+    _tot_global="${2:-}"
+    _tot_override_ip="${3:-}"
+    _tot_override_kbps="${4:-}"
+    [ -n "$_tot_iface" ] || return 1
+    if [ -z "$_tot_global" ]; then
+        _tot_global=$(scgkeg_get_config "$POLICY_FILE" LIMIT_KPS 2>/dev/null || true)
+        scgkeg_valid_uint "$_tot_global" || _tot_global=0
+    fi
+    scgkeg_valid_uint "$_tot_global" || _tot_global=0
+    _tot_sum=$(scgkeg_device_rate_sum_kbps "$_tot_iface" "$_tot_override_ip" "$_tot_override_kbps" 2>/dev/null || true)
+    scgkeg_valid_uint "$_tot_sum" || _tot_sum=0
+    _tot_total=$((_tot_global + _tot_sum))
+    [ "$_tot_total" -gt "$SCGKEG_UNLIMITED_KBPS" ] 2>/dev/null && _tot_total="$SCGKEG_UNLIMITED_KBPS"
+    printf '%s\n' "$_tot_total"
+)
+
+# The single place that owns the total class (1:1) rate: replace it with
+# the computed ceiling and verify the read-back. $2 optionally supplies
+# the total; without it the total is computed from the policy file and
+# the device records. Callers that change the global rate pass the new
+# total explicitly, because the policy file still holds the old rate
+# until the apply succeeds. A total that already matches costs no tc
+# write, so a reconcile that finds the tree correct stays silent.
+apply_total_class() (
+    _atc_iface="$1"
+    _atc_total="${2:-}"
+    [ -n "$_atc_iface" ] || { write_error "no interface for the total class"; return 1; }
+    if [ -z "$_atc_total" ]; then
+        _atc_total=$(scgkeg_total_ceiling_kbps "$_atc_iface" 2>/dev/null || true)
+    fi
+    scgkeg_valid_uint "$_atc_total" || { write_error "cannot compute the total ceiling on $_atc_iface"; return 1; }
+    _atc_current=$(scgkeg_class_ceil_kbit "$_atc_iface" "1:$SCGKEG_TOTAL_CLASS" 2>/dev/null || true)
+    if scgkeg_valid_uint "$_atc_current" && [ "$_atc_current" -eq "$_atc_total" ] 2>/dev/null; then
+        return 0
+    fi
+    scgkeg_tc class replace dev "$_atc_iface" parent "$SCGKEG_ROOT_HANDLE" \
+        classid "1:$SCGKEG_TOTAL_CLASS" htb rate "${_atc_total}kbit" ceil "${_atc_total}kbit" \
+        quantum "$SCGKEG_HTB_QUANTUM_BYTES" \
+        2>"$ERROR_FILE" || {
+        write_error "failed to install the total htb class on $_atc_iface: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
+        return 1
+    }
+    if ! scgkeg_class_rate_ok "$_atc_iface" "1:$SCGKEG_TOTAL_CLASS" "$_atc_total"; then
+        write_error "verification failed: total class 1:$SCGKEG_TOTAL_CLASS on $_atc_iface is not ${_atc_total}kbit"
+        return 1
+    fi
+    return 0
+)
+
 apply_root_htb() (
     iface="$1"
     kbps="$2"
@@ -1201,11 +1298,15 @@ apply_root_htb() (
         fi
     fi
 
-    # Total cap. Every class hangs off 1:1, so the per-device limits share one
-    # ceiling: two devices at 200 kbit under a 256 kbit total cannot add up to
-    # 400. Without this the global class was a sibling and the sum was unbounded.
+    # Total ceiling: the global rate plus every recorded per-device
+    # download rate. The global cap lives on the default class (1:10),
+    # not on 1:1: a device class under a too-small total is silently
+    # capped by HTB at the parent's ceil, so 1:1 must hold the sum of
+    # all configured caps.
+    total=$(scgkeg_total_ceiling_kbps "$iface" "$kbps" 2>/dev/null || true)
+    scgkeg_valid_uint "$total" || { write_error "cannot compute the total ceiling on $iface"; return 1; }
     scgkeg_tc class replace dev "$iface" parent "$SCGKEG_ROOT_HANDLE" \
-        classid "1:$SCGKEG_TOTAL_CLASS" htb rate "${kbps}kbit" ceil "${kbps}kbit" \
+        classid "1:$SCGKEG_TOTAL_CLASS" htb rate "${total}kbit" ceil "${total}kbit" \
         quantum "$SCGKEG_HTB_QUANTUM_BYTES" \
         2>"$ERROR_FILE" || {
         write_error "failed to install the total htb class on $iface: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
@@ -1218,8 +1319,8 @@ apply_root_htb() (
         write_error "failed to install global htb class on $iface: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
         return 1
     }
-    if ! scgkeg_class_rate_ok "$iface" "1:$SCGKEG_TOTAL_CLASS" "$kbps"; then
-        write_error "verification failed: total class 1:$SCGKEG_TOTAL_CLASS on $iface is not ${kbps}kbit"
+    if ! scgkeg_class_rate_ok "$iface" "1:$SCGKEG_TOTAL_CLASS" "$total"; then
+        write_error "verification failed: total class 1:$SCGKEG_TOTAL_CLASS on $iface is not ${total}kbit"
         return 1
     fi
     if ! scgkeg_class_rate_ok "$iface" "1:$SCGKEG_GLOBAL_CLASS" "$kbps"; then
@@ -1275,6 +1376,14 @@ apply_global() (
         mode=global-htb
         save_owner "$iface" htb || { write_error "could not save QoS ownership state"; return 1; }
         reapply_devices "$iface"
+        # The total follows the new global rate and the current device
+        # rows: a device applied before the global must keep its rate.
+        # apply_root_htb already set it, so this is a repair, not a
+        # rebuild — and a failure here does not fail the apply.
+        total=$(scgkeg_total_ceiling_kbps "$iface" "$kbps" 2>/dev/null || true)
+        if ! apply_total_class "$iface" "$total" 2>/dev/null; then
+            scgkeg_log "WARNING: total class on $iface could not be raised after a global apply; reconcile repairs it"
+        fi
     else
         apply_root_tbf "$iface" "$kbps" || return 1
         mode=global-tbf
@@ -2080,8 +2189,30 @@ apply_device() (
     [ -n "$minor" ] || minor=$(device_alloc_minor) || { write_error "no free device class available"; return 1; }
     classid="1:$minor"
 
-    # The class hangs off the total class, not off the root, so the global rate
-    # stays a real ceiling for the sum of all devices.
+    # The class hangs off the total class, not off the root. The total
+    # class holds the global rate plus every device rate, so a device
+    # limit above the global rate still applies in full; the global cap
+    # for everyone else lives on the default class (1:10).
+    #
+    # Raise the total before creating the class: a device class under a
+    # too-small total is silently capped by HTB at the parent's ceil.
+    # The new total counts the requested rate (replacing this device's
+    # old rate when it has one); the record is still written later, so
+    # the override below is what makes the new rate count. The global
+    # part is read from the installed default class (1:10), not the
+    # policy file: during a global apply the policy file still holds
+    # the previous rate while the tree already carries the new one, so
+    # the file would compute a stale total and re-applying the devices
+    # would undo the new total. The policy file is only a fallback for
+    # a tree without a readable default class.
+    dev_global=$(scgkeg_class_ceil_kbit "$iface" "1:$SCGKEG_GLOBAL_CLASS" 2>/dev/null || true)
+    scgkeg_valid_uint "$dev_global" || dev_global=$(scgkeg_get_config "$POLICY_FILE" LIMIT_KPS 2>/dev/null || true)
+    scgkeg_valid_uint "$dev_global" || dev_global=0
+    dev_total=$(scgkeg_total_ceiling_kbps "$iface" "$dev_global" "$address" "$kbps" 2>/dev/null || true)
+    if ! apply_total_class "$iface" "$dev_total"; then
+        write_error "could not raise the total ceiling on $iface for $address"
+        return 1
+    fi
     scgkeg_tc class replace dev "$iface" parent "1:$SCGKEG_TOTAL_CLASS" classid "$classid" \
         htb rate "${kbps}kbit" ceil "${kbps}kbit" quantum "$SCGKEG_HTB_QUANTUM_BYTES" 2>"$ERROR_FILE" || {
         write_error "failed to install device class $classid for $address: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
@@ -2229,6 +2360,11 @@ remove_device() (
     if [ ! -s "$DEVICE_FILE" ] && \
         [ "$(scgkeg_get_config "$POLICY_FILE" MODE 2>/dev/null || true)" = "devices-only" ]; then
         clear_global >/dev/null 2>&1 || true
+    elif [ -n "$removed_iface" ]; then
+        # Shrink the total back: the removed device's rate no longer
+        # counts. Best-effort — the record is already gone, so a
+        # failure here is repaired by the next reconcile cycle.
+        apply_total_class "$removed_iface" 2>/dev/null || true
     fi
     clear_limit_lost device "ip=$address "
     return "$found"
@@ -2268,14 +2404,20 @@ cleanup() (
     return 0
 )
 
-# One device policy is live when its class carries the saved rate and its
-# filter still sends that address to that class.
+# One device policy is live when its class carries the saved rate, its
+# filter still sends that address to that class, and the total class is
+# big enough to let the rate through: a device limit above a too-small
+# total is silently capped by HTB at the parent's ceil, so the leaf rate
+# alone cannot prove the policy is live.
 device_state_ok() (
     ds_iface="$1"
     ds_address="$2"
     ds_class="$3"
     ds_kbps="$4"
     scgkeg_class_rate_ok "$ds_iface" "$ds_class" "$ds_kbps" || return 1
+    ds_total_ceil=$(scgkeg_class_ceil_kbit "$ds_iface" "1:$SCGKEG_TOTAL_CLASS" 2>/dev/null || true)
+    scgkeg_valid_uint "$ds_total_ceil" || return 1
+    [ "$ds_total_ceil" -ge "$ds_kbps" ] 2>/dev/null || return 1
     scgkeg_filter_has_ip "$ds_iface" "$SCGKEG_ROOT_HANDLE" "$ds_address" "$ds_class"
 )
 
@@ -2704,6 +2846,16 @@ reconcile() (
     # Move device limits whose device changed address before they are verified.
     rebind_devices "$active"
 
+    # The total follows the device records: a drifted or foreign-reset
+    # total is repaired every cycle, before the device checks run — a
+    # device limit above a too-small total would otherwise fail its
+    # ceiling check and log a spurious repair-failure. Idempotent: a
+    # correct total costs no tc write.
+    if [ "$(scgkeg_root_qdisc_kind "$active" 2>/dev/null || true)" = "htb" ] && is_owned_root "$active"; then
+        apply_total_class "$active" >/dev/null 2>&1 || \
+            scgkeg_log "WARNING: total class repair failed on $active: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
+    fi
+
     # Per-device policies are checked every cycle, not only after a fresh
     # global apply: a driver reset or another tool can drop one class while the
     # global class survives, and the old reconcile called that success.
@@ -2915,6 +3067,26 @@ status() (
         upload_count=0
     fi
     printf 'Device upload policies: %s\n' "${upload_count:-0}"
+    # Per-device download limits: the recorded rate is what the user
+    # asked for; the effective rate is what HTB actually allows (the
+    # recorded rate capped by the total class). A device above the
+    # global used to report success while capped at the global — the
+    # WARNING below names that state instead of hiding it. The WebUI
+    # QoS-state card shows this status text verbatim, so the effective
+    # rate is visible there with no WebUI change.
+    if [ -f "$DEVICE_FILE" ] && [ -n "$active" ] && scgkeg_iface_exists "$active" && scgkeg_tc_ready; then
+        while IFS='|' read -r _st_ip _st_kbps _st_class _st_if _st_ts; do
+            [ -n "$_st_ip" ] || continue
+            [ "$_st_if" = "$active" ] || continue
+            _st_eff=$(scgkeg_effective_device_rate_kbit "$active" "$_st_kbps" 2>/dev/null || true)
+            scgkeg_valid_uint "$_st_eff" || _st_eff="$_st_kbps"
+            if [ "$_st_eff" -lt "$_st_kbps" ] 2>/dev/null; then
+                printf 'Device %s (%s): WARNING — effective %s kbit/s (recorded %s kbit/s); the total class caps it — re-apply the limit\n' "$_st_ip" "$_st_class" "$_st_eff" "$_st_kbps"
+            else
+                printf 'Device %s (%s): %s kbit/s (effective %s kbit/s)\n' "$_st_ip" "$_st_class" "$_st_kbps" "$_st_eff"
+            fi
+        done < "$DEVICE_FILE"
+    fi
     # IPv6 coverage, per device with a policy. A device is "fully limited"
     # only when every protocol it uses is shaped; anything else is reported
     # as partial, never as fully limited (Strict mode makes that the rule

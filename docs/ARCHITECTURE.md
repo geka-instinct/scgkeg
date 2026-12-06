@@ -70,13 +70,28 @@ Single hierarchy, one code path:
 
 ```
 root 1: htb default 10
-  1:10    global limit       htb rate <kbps>kbit ceil <kbps>kbit
-            fq_codel 10:     leaf AQM under the default class
-  1:1xx   per-device limits  htb rate <kbps>kbit ceil <kbps>kbit
-            fq_codel <xx>:   leaf AQM under each device class
-          filter parent 1: protocol ip prio <xx> u32 match ip dst <ip>/32 flowid 1:<xx>
-          filter parent 1: protocol ipv6 prio <xx> u32 match ip6 dst <ipv6>/128 flowid 1:<xx>
+  1:1     total ceiling      htb rate <global + Σ devices>kbit ceil <same>kbit
+    1:10    global limit     htb rate <kbps>kbit ceil <kbps>kbit
+              fq_codel 10:   leaf AQM under the default class
+    1:1xx   per-device limits htb rate <kbps>kbit ceil <kbps>kbit
+              fq_codel <xx>: leaf AQM under each device class
+            filter parent 1: protocol ip prio <xx> u32 match ip dst <ip>/32 flowid 1:<xx>
+            filter parent 1: protocol ipv6 prio <xx> u32 match ip6 dst <ipv6>/128 flowid 1:<xx>
 ```
+
+The total class (`1:1`) is the sum of all configured caps: the global
+rate plus every per-device download rate, capped at the unlimited value
+(100000 kbit/s). The global cap lives on the default class (`1:10`), not
+on `1:1`: HTB never lets a child exceed its parent's ceil, so a device
+limit above a too-small total was silently capped at the global rate —
+and the module used to verify only the leaf's own rate, so it reported
+success. A per-device limit therefore dominates the global limit
+regardless of the order they were applied in or which is larger. The
+total is recomputed on every global apply, device apply, device removal
+and reconcile cycle (`apply_total_class()` in `scripts/qos_engine.sh`),
+and the status, proof and doctor outputs report each device's effective
+rate — the recorded rate capped by the total class — with a WARNING when
+the two differ.
 
 The IPv6 sibling filter points at the same class and prio as the IPv4
 filter, so IPv4+IPv6 download share one cap: the two protocols together

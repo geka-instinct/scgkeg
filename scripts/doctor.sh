@@ -418,6 +418,19 @@ check_policy() {
         else
             warn devices "$recorded recorded, $live live on $iface; the next cycle repairs it"
         fi
+        # A device limit above a too-small total is silently capped by
+        # HTB at the parent's ceil: the recorded rate alone overstates
+        # what the device can sustain. Compare the effective rate
+        # (recorded, capped by the total class) against the record.
+        while IFS='|' read -r _cd_ip _cd_kbps _cd_class _cd_if _cd_ts; do
+            [ -n "$_cd_ip" ] || continue
+            [ "$_cd_if" = "$iface" ] || continue
+            _cd_eff=$(scgkeg_effective_device_rate_kbit "$iface" "$_cd_kbps" 2>/dev/null || true)
+            scgkeg_valid_uint "$_cd_eff" || continue
+            if [ "$_cd_eff" -lt "$_cd_kbps" ] 2>/dev/null; then
+                warn device-ceiling "device $_cd_ip is capped at ${_cd_eff} kbit/s (recorded ${_cd_kbps} kbit/s) by the total class — re-apply the limit"
+            fi
+        done < "$devices_file"
     else
         warn devices "$recorded recorded, no SCGKEG htb root on $iface yet"
     fi
