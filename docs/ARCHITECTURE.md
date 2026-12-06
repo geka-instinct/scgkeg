@@ -19,13 +19,13 @@ verify. Four rules drive every component:
 
 ```
 KernelSU / KernelSU-Next
-   post-fs-data.sh   state directories, schema marker, stale lock cleanup,
+   post-fs-data.sh   state directories, schema marker, stale lock cleanup, stale PID/heartbeat cleanup,
                      boot permission repair (V2-I)
-   service.sh        single supervisor, 30 s cycle, log rotation
-   uninstall.sh      stop, owned-rule cleanup, remove state
+   service.sh        single supervisor, 30 s cycle, log rotation, PID + heartbeat
+   uninstall.sh      stop, owned-rule cleanup, remove state, TERM then KILL, verified death
    action.sh         runs doctor.sh (module Action button)
 
-scripts/common.sh         paths, logging, validation, rate parsing, tc resolution
+scripts/common.sh         paths, logging, validation, rate parsing, tc resolution, supervisor liveness helpers
 scripts/hotspot.sh        interface selection, neighbour snapshot
 scripts/qos_engine.sh     the only component that runs tc
 scripts/connectivity.sh   local reachability test (gateway + one client)
@@ -510,6 +510,24 @@ capability, tc rejection, verification mismatch and corrupt state all produce a
 non-zero exit, a message on stderr, a line in `data/qos.error` and a UI notice.
 The supervisor contains worker failures by running each worker as a separate
 process.
+
+The supervisor records its identity in the run directory: its PID in
+`run/service.pid` and a heartbeat epoch in `run/service.heartbeat`,
+rewritten at the top of every cycle. The sleep between cycles is
+1-second slices that re-check the stop file, so a stop is noticed
+within about a second at any interval. Signal traps exit — `trap cleanup
+EXIT` plus `trap 'cleanup; exit 143' INT TERM HUP` — and `cleanup` is
+ownership-checked and idempotent, removing the lock, PID, heartbeat and
+stop file only for the process that owns them, so a failed second start
+can never delete the running supervisor's lock. Uninstall gives the
+supervisor `INTERVAL + 30` seconds to die after TERM, then sends KILL and
+waits up to 10 seconds more; if the supervisor is still alive or its lock
+is still present, uninstall exits non-zero and leaves the state directory
+in place. `doctor.sh check_service` and the WebUI read the same PID and
+heartbeat through the `common.sh` liveness helpers: a live PID with a
+fresh heartbeat is healthy, a live PID with a stale heartbeat is a
+failure, and no PID, heartbeat or lock at all is only a warning, because
+a fresh install has no supervisor before first boot.
 
 ## File modes (v2.0.0 V2-I)
 

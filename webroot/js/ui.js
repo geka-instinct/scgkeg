@@ -48,6 +48,15 @@ function statusField(text, field) {
   return match ? match[1].trim() : "";
 }
 
+export function serviceHealthState(iface, caps, qosText) {
+  const supervisor = statusField(qosText, "Supervisor");
+  const tcOk = caps ? caps.tc_available === "1" : false;
+  const baseOk = Boolean(iface) && tcOk;
+  if (baseOk && supervisor.startsWith("running")) return "Active";
+  if (baseOk) return "Supervisor not running";
+  return "Needs attention";
+}
+
 let capabilities = {};
 
 // --- async backend jobs ---------------------------------------------------
@@ -198,10 +207,10 @@ async function refreshDashboard() {
     const owned = statusField(qos, "Owned");
     const state = $("serviceState");
     if (state) {
-      const healthy = Boolean(iface) && capabilities.tc_available !== "0";
+      const health = serviceHealthState(iface, capabilities, qos);
       const dot = document.createElement("span");
-      dot.className = `dot ${healthy ? "good" : "bad"}`;
-      state.replaceChildren(dot, document.createTextNode(healthy ? "Active" : "Needs attention"));
+      dot.className = `dot ${health === "Active" ? "good" : "bad"}`;
+      state.replaceChildren(dot, document.createTextNode(health));
     }
     setText("rootQdisc", rootQdisc ? `${rootQdisc}${owned === "yes" ? " (owned)" : ""}` : "—");
     const warn = warnings();

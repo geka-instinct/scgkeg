@@ -24,12 +24,14 @@ if [ -x "$KSU_BUSYBOX" ]; then
     export PATH
 fi
 
-STATE_DIR="/data/adb/ksu/scgkeg"
+STATE_DIR="${SCGKEG_STATE_DIR:-/data/adb/ksu/scgkeg}"
 RUN_DIR="$STATE_DIR/run"
 LOG_DIR="$STATE_DIR/log"
 LOG_FILE="$LOG_DIR/service.log"
 LOCK_DIR="$RUN_DIR/service.lock"
 STOP_FILE="$RUN_DIR/stop"
+PID_FILE="$RUN_DIR/service.pid"
+HEARTBEAT_FILE="$RUN_DIR/service.heartbeat"
 
 SCGKEG_ROOT="$ROOTDIR"
 SCGKEG_STATE_DIR="$STATE_DIR"
@@ -85,22 +87,105 @@ run_sh() {
     if [ -x "$KSU_BUSYBOX" ]; then
         ASH_STANDALONE=1 "$KSU_BUSYBOX" sh "$script" "$@"
     else
-        /system/bin/sh "$script" "$@"
+        "${SCGKEG_SH:-/system/bin/sh}" "$script" "$@"
     fi
 }
 
-cleanup() {
-    rm -rf "$LOCK_DIR" 2>/dev/null || true
-    rm -f "$STOP_FILE" 2>/dev/null || true
-    log "service supervisor stopped"
+supervisor_alive() {
+    _pid="$1"
+    case "$_pid" in
+        '' | *[!0-9]*) return 1 ;;
+    esac
+    kill -0 "$_pid" 2>/dev/null || return 1
+    [ -r "/proc/$_pid/cmdline" ] || return 1
+    tr '\0' ' ' < "/proc/$_pid/cmdline" 2>/dev/null | grep -q 'service.sh'
 }
 
-trap cleanup EXIT INT TERM HUP
+write_pid() {
+    printf '%s\n' "$$" > "$PID_FILE" 2>/dev/null || true
+    chmod 0600 "$PID_FILE" 2>/dev/null || true
+}
+
+write_heartbeat() {
+    _now=""
+    if command -v scgkeg_now >/dev/null 2>&1; then
+        _now="$(scgkeg_now 2>/dev/null)" || _now=""
+    fi
+    if [ -z "$_now" ]; then
+        _now="$(date +%s 2>/dev/null || true)"
+    fi
+    [ -n "$_now" ] || return 0
+    printf '%s\n' "$_now" > "$HEARTBEAT_FILE" 2>/dev/null || true
+    chmod 0600 "$HEARTBEAT_FILE" 2>/dev/null || true
+}
+
+cleanup() {
+    # Ownership-checked and idempotent: only remove the lock, PID file,
+    # heartbeat and stop file when this process owns them, so a second instance that failed to take the lock never deletes the running
+    # supervisor's lock (T2). The signal traps exit; EXIT alone only cleans up (T1).
+    if [ -n "$probe_pid" ]; then
+        if kill -0 "$probe_pid" 2>/dev/null; then
+            kill -TERM "$probe_pid" 2>/dev/null || true
+            wait "$probe_pid" 2>/dev/null || true
+        fi
+        probe_pid=""
+    fi
+    _owned=0
+    if [ "$LOCK_OWNED" = "1" ]; then
+        _owned=1
+    fi
+    if [ -f "$PID_FILE" ]; then
+        _pid=$(sed -n '1p' "$PID_FILE" 2>/dev/null || true)
+        if [ "$_pid" = "$$" ]; then
+            _owned=1
+        fi
+    fi
+    if [ "$_owned" = "1" ]; then
+        rm -rf "$LOCK_DIR" 2>/dev/null || true
+        rm -f "$PID_FILE" "$HEARTBEAT_FILE" "$STOP_FILE" 2>/dev/null || true
+        LOCK_OWNED=""
+    fi
+    log "service supervisor stopped"
+}
+LOCK_OWNED=""
+probe_pid=""
 
 if ! mkdir "$LOCK_DIR" 2>/dev/null; then
-    log "another service supervisor is already running; exiting"
-    exit 0
+    # Stale-lock recovery: a lock whose PID is dead, or is not a
+    # supervisor, is left over from a crashed run; remove it and retry
+    # once. A live supervisor, or a lock with no PID file at all, is
+    # left alone.
+    _stale_pid=""
+    if [ -f "$PID_FILE" ]; then
+        _stale_pid=$(sed -n '1p' "$PID_FILE" 2>/dev/null || true)
+    fi
+    if [ -z "$_stale_pid" ]; then
+        log "another service supervisor is already running (no pid file); exiting"
+        exit 0
+    elif supervisor_alive "$_stale_pid"; then
+        log "another service supervisor is already running (pid $_stale_pid)"
+        exit 0
+    else
+        log "removing stale service lock (pid $_stale_pid)"
+        rm -rf "$LOCK_DIR" 2>/dev/null || true
+        rm -f "$PID_FILE" "$HEARTBEAT_FILE" 2>/dev/null || true
+        if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+            log "another service supervisor is already running; exiting"
+            exit 0
+        fi
+    fi
 fi
+LOCK_OWNED=1
+write_pid
+write_heartbeat
+# The traps are registered only after the lock is taken and the PID is
+# written, so a second instance that fails the lock exits without
+# running cleanup (T2). The signal traps exit; EXIT alone only cleans up (T1).
+# LOCK_OWNED and probe_pid are set above; the trap line references them.
+# shellcheck disable=SC2154
+trap cleanup EXIT
+trap 'cleanup; exit 143' INT TERM HUP
+
 
 boot_wait=0
 while [ "$("${SCGKEG_GETPROP:-getprop}" sys.boot_completed 2>/dev/null)" != "1" ] && [ "$boot_wait" -lt 90 ]; do
@@ -136,6 +221,24 @@ log "service supervisor started; module=$ROOTDIR boot_wait=${boot_wait}s interva
 last_iface=""
 last_problem=""
 while [ ! -e "$STOP_FILE" ]; do
+    write_pid
+    write_heartbeat
+    # Reap a probe from the previous cycle if it finished; a live probe
+    # is left alone.
+    if [ -n "$probe_pid" ]; then
+        _probe_dead=0
+        if [ -r "/proc/$probe_pid/stat" ]; then
+            _probe_state=$(sed -n 's/^.*) \([A-Za-z]\).*/\1/p' "/proc/$probe_pid/stat" 2>/dev/null || true)
+            [ "$_probe_state" = "Z" ] && _probe_dead=1
+        elif ! kill -0 "$probe_pid" 2>/dev/null; then
+            _probe_dead=1
+        fi
+        if [ "$_probe_dead" = "1" ]; then
+            wait "$probe_pid" 2>/dev/null || true
+            probe_pid=""
+        fi
+    fi
+    
     if [ -f "$HOTSPOT" ]; then
         run_sh "$HOTSPOT" reconcile >> "$LOG_FILE" 2>&1
         rc=$?
@@ -174,7 +277,8 @@ while [ ! -e "$STOP_FILE" ]; do
                 # background so the supervisor loop never waits for its
                 # 30 s window. It only records a verdict; it never
                 # blocks or changes an apply.
-                run_sh "$PROBE" auto >> "$LOG_FILE" 2>&1 &
+                (exec "${SCGKEG_SH:-/system/bin/sh}" "$PROBE" auto >> "$LOG_FILE" 2>&1 &)
+                                probe_pid=$!
                 fi
             # Quotas run last: they evaluate the fresh counters the sample
             # just folded, after timers and the QoS reconcile have settled.
@@ -186,7 +290,14 @@ while [ ! -e "$STOP_FILE" ]; do
         log "WARNING: hotspot.sh is missing from $SCRIPTDIR"
     fi
 
-    sleep "$INTERVAL"
-done
+        # Sleep in 1 s slices so a stop request is noticed within ~1 s at
+    # any interval instead of only after the whole INTERVAL.
+    _slept=0
+    while [ "$_slept" -lt "$INTERVAL" ] && [ ! -e "$STOP_FILE" ]; do
+        sleep 1
+        _slept=$((_slept + 1))
+        done
+    done
+    
 
 exit 0
