@@ -1151,11 +1151,13 @@ scgkeg_ingress_has_ip6() {
     scgkeg_valid_uint "$has_prio" || return 1
     has_addr=$(scgkeg_ipv6_expand "$has_addr" 2>/dev/null) || return 1
     scgkeg_ingress_listing "$has_iface" 2>/dev/null | "$SCGKEG_AWK" -v want="$has_prio" -v addr="$has_addr" '
+                function pad6(x) { x = tolower(x); gsub(/^0+/, "", x); if (x == "") x = "0"; while (length(x) < 4) x = "0" x; return x }
+        function expand6(a,   i, left, right, lg, rg, miss, out, L, R, k, n) { sub(/\/.*$/, "", a); a = tolower(a); i = index(a, "::"); if (i == 0) { n = split(a, L, ":"); out = ""; for (k = 1; k <= n; k++) out = out pad6(L[k]) (k < n ? ":" : ""); return out } left = substr(a, 1, i - 1); right = substr(a, i + 2); lg = (left == "" ? 0 : split(left, L, ":")); rg = (right == "" ? 0 : split(right, R, ":")); miss = 8 - lg - rg; out = ""; for (k = 1; k <= lg; k++) out = out pad6(L[k]) ":"; for (k = 1; k <= miss; k++) out = out "0000:"; for (k = 1; k <= rg; k++) out = out pad6(R[k]) (k < rg ? ":" : ""); return out }
         BEGIN { split(addr, g, ":"); w1 = g[1] g[2]; w2 = g[3] g[4]; w3 = g[5] g[6]; w4 = g[7] g[8] }
         /^filter / { cur = ""; pr = ""; matched = 0; h8 = 0; h12 = 0; h16 = 0; h20 = 0
             for (i = 1; i <= NF; i++) { if ($i == "pref" || $i == "prio") cur = $(i + 1); if ($i == "protocol") pr = $(i + 1) } }
         # Pretty form: `  match ip6 src <addr>/128 at 8`
-        $1 == "match" && $2 == "ip6" && $3 == "src" && $4 == addr "/128" { matched = 1 }
+        $1 == "match" && $2 == "ip6" && $3 == "src" && expand6($4) == addr { matched = 1 }
         # Hex form: four `  match <word>/ffffffff at <off>` lines, src offsets 8/12/16/20
         $1 == "match" && $3 == "at" && ($4 == 8 || $4 == 12 || $4 == 16 || $4 == 20) {
             w = tolower($2); sub(/\/.*$/, "", w)
@@ -1364,11 +1366,13 @@ scgkeg_filter_has_ip() {
     if [ "$filter_proto" = "ipv6" ]; then
         filter_address=$(scgkeg_ipv6_expand "$filter_address" 2>/dev/null) || return 1
         printf '%s\n' "$listing" | "$SCGKEG_AWK" -v proto="ipv6" -v addr="$filter_address" -v class="$filter_class" '
-            BEGIN { split(addr, g, ":"); w1 = g[1] g[2]; w2 = g[3] g[4]; w3 = g[5] g[6]; w4 = g[7] g[8] }
+                    function pad6(x) { x = tolower(x); gsub(/^0+/, "", x); if (x == "") x = "0"; while (length(x) < 4) x = "0" x; return x }
+        function expand6(a,   i, left, right, lg, rg, miss, out, L, R, k, n) { sub(/\/.*$/, "", a); a = tolower(a); i = index(a, "::"); if (i == 0) { n = split(a, L, ":"); out = ""; for (k = 1; k <= n; k++) out = out pad6(L[k]) (k < n ? ":" : ""); return out } left = substr(a, 1, i - 1); right = substr(a, i + 2); lg = (left == "" ? 0 : split(left, L, ":")); rg = (right == "" ? 0 : split(right, R, ":")); miss = 8 - lg - rg; out = ""; for (k = 1; k <= lg; k++) out = out pad6(L[k]) ":"; for (k = 1; k <= miss; k++) out = out "0000:"; for (k = 1; k <= rg; k++) out = out pad6(R[k]) (k < rg ? ":" : ""); return out }
+        BEGIN { split(addr, g, ":"); w1 = g[1] g[2]; w2 = g[3] g[4]; w3 = g[5] g[6]; w4 = g[7] g[8] }
             /^filter / { cur = ""; pr = ""; flow = ""; matched = 0
                 hs8 = 0; hs12 = 0; hs16 = 0; hs20 = 0; hd24 = 0; hd28 = 0; hd32 = 0; hd36 = 0
                 for (i = 1; i <= NF; i++) { if ($i == "protocol") pr = $(i + 1); if ($i == "flowid") flow = $(i + 1) } }
-            $1 == "match" && $2 == "ip6" && ($3 == "dst" || $3 == "src") && $4 == addr "/128" { matched = 1 }
+            $1 == "match" && $2 == "ip6" && ($3 == "dst" || $3 == "src") && expand6($4) == addr { matched = 1 }
             $1 == "match" && $3 == "at" {
                 w = tolower($2); sub(/\/.*$/, "", w)
                 if ($4 == 8 && w == w1) hs8 = 1
@@ -1470,10 +1474,12 @@ scgkeg_ingress_police_count_for_ip() {
     count_address=${count_address%/128}
     count_address=$(scgkeg_ipv6_expand "$count_address" 2>/dev/null) || return 1
     scgkeg_ingress_listing "$count_iface" 2>/dev/null | "$SCGKEG_AWK" -v want="$count_prio" -v proto="$count_proto" -v addr="$count_address" '
+                function pad6(x) { x = tolower(x); gsub(/^0+/, "", x); if (x == "") x = "0"; while (length(x) < 4) x = "0" x; return x }
+        function expand6(a,   i, left, right, lg, rg, miss, out, L, R, k, n) { sub(/\/.*$/, "", a); a = tolower(a); i = index(a, "::"); if (i == 0) { n = split(a, L, ":"); out = ""; for (k = 1; k <= n; k++) out = out pad6(L[k]) (k < n ? ":" : ""); return out } left = substr(a, 1, i - 1); right = substr(a, i + 2); lg = (left == "" ? 0 : split(left, L, ":")); rg = (right == "" ? 0 : split(right, R, ":")); miss = 8 - lg - rg; out = ""; for (k = 1; k <= lg; k++) out = out pad6(L[k]) ":"; for (k = 1; k <= miss; k++) out = out "0000:"; for (k = 1; k <= rg; k++) out = out pad6(R[k]) (k < rg ? ":" : ""); return out }
         BEGIN { split(addr, g, ":"); w1 = g[1] g[2]; w2 = g[3] g[4]; w3 = g[5] g[6]; w4 = g[7] g[8] }
         /^filter / { cur = ""; pr = ""; matched = 0; h8 = 0; h12 = 0; h16 = 0; h20 = 0
             for (i = 1; i <= NF; i++) { if ($i == "pref" || $i == "prio") cur = $(i + 1); if ($i == "protocol") pr = $(i + 1) } }
-        $1 == "match" && $2 == "ip6" && $3 == "src" && $4 == addr "/128" { matched = 1 }
+        $1 == "match" && $2 == "ip6" && $3 == "src" && expand6($4) == addr { matched = 1 }
         $1 == "match" && $3 == "at" && ($4 == 8 || $4 == 12 || $4 == 16 || $4 == 20) {
             w = tolower($2); sub(/\/.*$/, "", w)
             if ($4 == 8 && w == w1) h8 = 1
@@ -1515,11 +1521,13 @@ scgkeg_egress_filter_count_for_ip() {
     ecount_address=$(scgkeg_ipv6_expand "$ecount_address" 2>/dev/null) || return 1
     scgkeg_tc filter show dev "$ecount_iface" parent "$SCGKEG_ROOT_HANDLE" 2>/dev/null | scgkeg_strip_noise | \
         "$SCGKEG_AWK" -v want="$ecount_prio" -v proto="$ecount_proto" -v addr="$ecount_address" '
-            BEGIN { split(addr, g, ":"); w1 = g[1] g[2]; w2 = g[3] g[4]; w3 = g[5] g[6]; w4 = g[7] g[8] }
+                    function pad6(x) { x = tolower(x); gsub(/^0+/, "", x); if (x == "") x = "0"; while (length(x) < 4) x = "0" x; return x }
+        function expand6(a,   i, left, right, lg, rg, miss, out, L, R, k, n) { sub(/\/.*$/, "", a); a = tolower(a); i = index(a, "::"); if (i == 0) { n = split(a, L, ":"); out = ""; for (k = 1; k <= n; k++) out = out pad6(L[k]) (k < n ? ":" : ""); return out } left = substr(a, 1, i - 1); right = substr(a, i + 2); lg = (left == "" ? 0 : split(left, L, ":")); rg = (right == "" ? 0 : split(right, R, ":")); miss = 8 - lg - rg; out = ""; for (k = 1; k <= lg; k++) out = out pad6(L[k]) ":"; for (k = 1; k <= miss; k++) out = out "0000:"; for (k = 1; k <= rg; k++) out = out pad6(R[k]) (k < rg ? ":" : ""); return out }
+        BEGIN { split(addr, g, ":"); w1 = g[1] g[2]; w2 = g[3] g[4]; w3 = g[5] g[6]; w4 = g[7] g[8] }
             /^filter / { cur = ""; pr = ""; flow = ""; matched = 0; counted = 0
                 hs8 = 0; hs12 = 0; hs16 = 0; hs20 = 0; hd24 = 0; hd28 = 0; hd32 = 0; hd36 = 0
                 for (i = 1; i <= NF; i++) { if ($i == "pref" || $i == "prio") cur = $(i + 1); if ($i == "protocol") pr = $(i + 1); if ($i == "flowid") flow = $(i + 1) } }
-            $1 == "match" && $2 == "ip6" && ($3 == "dst" || $3 == "src") && $4 == addr "/128" { matched = 1 }
+            $1 == "match" && $2 == "ip6" && ($3 == "dst" || $3 == "src") && expand6($4) == addr { matched = 1 }
             $1 == "match" && $3 == "at" {
                 w = tolower($2); sub(/\/.*$/, "", w)
                 if ($4 == 8 && w == w1) hs8 = 1

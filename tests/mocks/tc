@@ -134,9 +134,36 @@ ingress_parent() {
 # Verification accepts either form. The `fh 800: ht divisor 1` line is
 # emitted once per block here (real tc prints it once per hash table),
 # so no parser may depend on it.
+
+# Compress an expanded IPv6 address the way real tc prints it
+# (2001:0db8:0000:...:0005 -> 2001:db8::5).
+compress6() {
+  printf '%s' "$1" | awk -F: '{
+    for (i = 1; i <= 8; i++) { g = $i; sub(/^0+/, "", g); if (g == "") g = "0"; a[i] = g }
+    bl = 0; cur = 0; bs = 0
+    for (i = 1; i <= 8; i++) {
+      if (a[i] == "0") { if (cur == 0) cs = i; cur++; if (cur > bl) { bl = cur; bs = cs } } else cur = 0
+    }
+    if (bl < 2) { out = a[1]; for (i = 2; i <= 8; i++) out = out ":" a[i]; print out; exit }
+    out = ""
+    for (i = 1; i < bs; i++) out = out a[i] ":"
+    out = out "::"
+    for (i = bs + bl; i <= 8; i++) out = out a[i] (i < 8 ? ":" : "")
+    print out
+  }'
+}
+
 print_ip6_match() {
   # Uses $_m_dir (src|dst) and $_m_addr (expanded address, /128 optional).
   _ip6_addr=${_m_addr%%/*}
+  if [ -f "$state/tc-ip6-compressed" ]; then
+    if [ "$_m_dir" = "src" ]; then
+      printf '  match ip6 src %s/128 at 8\n' "$(compress6 "$_ip6_addr")"
+    else
+      printf '  match ip6 dst %s/128 at 24\n' "$(compress6 "$_ip6_addr")"
+    fi
+    return 0
+  fi
   if [ -f "$state/tc-ip6-pretty" ]; then
     if [ "$_m_dir" = "src" ]; then
       printf '  match ip6 src %s/128 at 8\n' "$_ip6_addr"
