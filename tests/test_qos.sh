@@ -183,17 +183,15 @@ assert_eq "$(calls)" "$before" "reconcile leaves a matching upload policy alone"
 # (WARNING every 30 s). Rewrite the stored listing in the real-tc hex
 # form and confirm reconcile leaves it alone.
 grep -v "192.168.43.5\|192.168.43.6" "$TC_STATE/ingressfilters.wlan1" > "$TC_STATE/f.new" 2>/dev/null; mv "$TC_STATE/f.new" "$TC_STATE/ingressfilters.wlan1"
+# Stored one-line records (the mock's storage format): filter:show expands
+# them into the real multi-line blocks, so the listing still carries the
+# hex form `match c0a82b05/ffffffff at 12`. Raw block lines must NOT be
+# written here — the mock re-expands every stored line and would mangle
+# them into `match 00000000/00000000 at 0` blocks, so reconcile would
+# re-install the filters and this assertion would fail.
 cat >> "$TC_STATE/ingressfilters.wlan1" <<'EOF'
-filter protocol ip pref 10 u32 chain 0
-filter protocol ip pref 10 u32 fh 800::800 order 2048 key ht 800 bkt 0 terminal flowid 1:10
-  match c0a82b05/ffffffff at 16
-  action order 1: police 0x1 rate 128Kbit burst 1599b mtu 2Kb action drop overhead 0b
-  ref 1 bind 1
-filter protocol ip pref 11 u32 chain 0
-filter protocol ip pref 11 u32 fh 800::800 order 2048 key ht 800 bkt 0 terminal flowid 1:11
-  match c0a82b06/ffffffff at 16
-  action order 1: police 0x1 rate 64Kbit burst 799b mtu 2Kb action drop overhead 0b
-  ref 1 bind 1
+filter parent ffff: protocol ip pref 10 u32 match ip src 192.168.43.5/32 police rate 128Kbit burst 1599b drop flowid 1:10
+filter parent ffff: protocol ip pref 11 u32 match ip src 192.168.43.6/32 police rate 64Kbit burst 799b drop flowid 1:11
 EOF
 rm -f "$SCGKEG_LOG_FILE"
 before=$(calls)
