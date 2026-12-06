@@ -112,7 +112,10 @@ write_heartbeat() {
         _now="$(scgkeg_now 2>/dev/null)" || _now=""
     fi
     if [ -z "$_now" ]; then
-        _now="$(date +%s 2>/dev/null || true)"
+                if [ -n "$BOOT_DATE" ]; then
+                    # shellcheck disable=SC2086 # BOOT_DATE may be "busybox date"
+                    _now=$($BOOT_DATE +%s 2>/dev/null || true)
+         fi
     fi
     [ -n "$_now" ] || return 0
     printf '%s\n' "$_now" > "$HEARTBEAT_FILE" 2>/dev/null || true
