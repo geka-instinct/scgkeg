@@ -12,36 +12,50 @@ inside KernelSU Manager.
 
 ## Status
 
-v1.3.5 is a correctness release over the v1.3.4 on-device findings: a
-`filter replace` without a handle creates a new u32 node instead of
-replacing the old one, so repeated applies stacked duplicate police
-filters (three nodes at pref 999: 256, 256, 1024 kbit/s) and the kernel
-enforced the oldest — 256 — while the status reported 1024. Applies now
-delete the module's filter at the target pref before adding one, and
-verify exactly one node carries the requested rate; the doctor and the
-status report duplicate nodes with the effective rate when they are
-found. Timed limits no longer inherit the previous limit from an
-expired-but-unconsumed timer record, and timer expiry is logged to the
-diagnostic log as well as the service log. `update.json` again describes
-the latest release, and the release workflow regenerates it on every tag
-push so it cannot go stale.
+v1.4.2 fixes the per-device upload check that made the reconcile loop
+reinstall a filter it had already installed: `ingress_device_single()` looked
+for the plain-text `src <address>` form in `tc filter show`, but `tc` prints a
+u32 match as hex unless pretty mode (`-p`) is on, so the check never matched
+on a device and every 30 s cycle deleted and re-added the filter (a warning
+plus a brief upload flicker) for any client with an upload limit. The check
+now accepts both forms and compares them as exact fields, so 10.0.0.1 cannot
+match 10.0.0.10 and a hex fragment cannot match a longer hex.
 
-v1.3.4 fixes upload limiting on Android's shared clsact hook: ingress
-filters now use the bare `ingress` selector there (`parent ffff:` was
-rejected by the kernel, so no upload limit ever installed), while a plain
-ingress qdisc keeps `parent ffff:`; the doctor proves ingress policing
-with a real probe filter instead of inferring it from the tc binary. It
-shapes download and polices upload: a global limit, a per-device limit,
-and an upload cap for the hotspot or for one client. Every change is read back
+v1.4.2 also adds connection protection and automatic rollback. Every apply
+snapshots the policy in force (`data/qos.snapshot`), pings the upstream
+gateway and one reachable client, applies, verifies the kernel rules by
+read-back, and pings again; a verification failure, or a connectivity failure
+after a baseline that passed, restores the previous policy, files and kernel
+state together, and logs the reason to `data/qos.rollback.log`. A failed or
+inconclusive baseline never rolls back, because the test cannot tell a broken
+apply from a broken upstream, and `rollback_auto=0` in `settings.conf` turns
+it off. An upload capability probe compares police Sent bytes with the hotspot
+interface RX bytes over 30 s and records `enforced`, `bypassed`, `partial` or
+`inconclusive` in `data/offload.probe`; the status line, the doctor and the
+WebUI then show a bypassed upload limit as `NOT enforced` instead of claiming
+it. Runtime environment detection records the device once (SDK, SoC, kernel
+and GKI, root manager, `tc`/`ip` versions, state root) in `data/environment`
+without gating anything, `analytics.sh history devices-weekly` folds the
+retained daily per-device rows into Monday-start weeks, and the WebUI bridge
+normalises every root manager's exec shape (KernelSU, APatch/MMRL, a bare
+stdout string), probes it on first load, refuses an unverifiable bridge loudly
+instead of silently using it, and reports which manager it found.
+
+It shapes download and polices upload: a global limit, a per-device limit, and
+an upload cap for the hotspot or for one client. Every change is read back
 from kernel state before it is reported as applied. One tap on the KernelSU
 Action button (or one button in the WebUI) writes a full diagnostic bundle to
 `/sdcard/Download`.
 
-It has **not** been run on a real rooted device yet. The shell logic is covered
-by hundreds of off-device assertions against mocked `ip`/`tc`/`getprop`/`logcat`, and
-the tc command sequences follow iproute2 syntax, but vendor kernels, SELinux
-contexts and Android's own tethering qdiscs can still surprise you. Run
-`doctor` first.
+It has run on one real phone so far: a Xiaomi 2209116AG (Redmi Note 12 Pro
+4G), Android 17, kernel 4.14.357-reforge. The v1.2.2 fixes came from that
+phone's diagnostic bundle, and the v1.3.4 ingress commands were verified
+on-device. Everything since has been exercised off-device only, against mocked
+`ip`/`tc`/`getprop`/`logcat` and eight device fixtures: connection protection
+and rollback, per-device quotas, the upload probe's verdicts, weekly history,
+emergency cleanup, and the WebUI on root managers other than KernelSU. Vendor
+kernels, SELinux contexts and Android's own tethering qdiscs can still
+surprise you. Run `doctor` first.
 
 ## Requirements
 
