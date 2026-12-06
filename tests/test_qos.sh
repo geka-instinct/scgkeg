@@ -268,6 +268,10 @@ up_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && up_count=$(grep -c "proto
 assert_eq "$up_count" "3" "global plus two device IPv4 police filters installed on clsact"
 up6_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && up6_count=$(grep -c "protocol ipv6 .*police" "$TC_STATE/ingressfilters.wlan1" || true)
 assert_eq "$up6_count" "1" "the IPv6 global catch-all is installed alongside the IPv4 one"
+before=$(grep -c 'filter add.*protocol ipv6.*pref 999' "$TC_STATE/calls")
+run_script qos_engine.sh reconcile >/dev/null 2>&1
+after=$(grep -c 'filter add.*protocol ipv6.*pref 999' "$TC_STATE/calls")
+assert_eq "$after" "$before" "reconcile leaves a verified IPv6 catch-all alone"
 
 rm -f "$TC_STATE/calls"
 run_script qos_engine.sh clear-global-up >/dev/null 2>&1 && pass "clear-global-up succeeds on shared clsact" || fail "clear-global-up failed on shared clsact"
@@ -325,6 +329,10 @@ up_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && up_count=$(grep -c "proto
 assert_eq "$up_count" "1" "three upload applies leave exactly one IPv4 pref-999 node"
 up6_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && up6_count=$(grep -c "protocol ipv6 pref 999" "$TC_STATE/ingressfilters.wlan1" || true)
 assert_eq "$up6_count" "1" "three upload applies leave exactly one IPv6 pref-999 node (one node per protocol at the shared prio)"
+before=$(grep -c 'filter add.*protocol ipv6.*pref 999' "$TC_STATE/calls")
+run_script qos_engine.sh reconcile >/dev/null 2>&1
+after=$(grep -c 'filter add.*protocol ipv6.*pref 999' "$TC_STATE/calls")
+assert_eq "$after" "$before" "reconcile leaves a verified IPv6 catch-all alone"
 assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "1024Kbit" "the one remaining node carries the newest rate"
 assert_not_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "256Kbit" "no stale node survives a re-apply"
 # The same stacking happened on the download side (four identical nodes
