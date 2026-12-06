@@ -209,6 +209,13 @@ assert_contains "$dups" '2' "egress_duplicates counts two nodes at minor 100"
 # --------------------------------------------------------------------------
 sed -i '/2001:db8:0:1::9/d' "$FIXTURE/neigh.wlan1"
 printf '2001:db8::77 dev wlan1 lladdr aa:bb:cc:dd:ee:01 REACHABLE\n' >> "$FIXTURE/neigh.wlan1"
+# Restore the download policy to 128 (the upload policy stays 256): section
+# (j) above re-applied the device at 256, so without this the reconcile
+# would record the new address at 256 and the 128 expectations below (which
+# prove the download record carries the *download* rate, distinct from the
+# 256 upload rate) would fail. This is a test-sequencing fix only; the
+# engine was recording the then-current rate correctly.
+run_script qos_engine.sh apply-device 192.168.43.5 128 wlan1 >/dev/null 2>&1
 run_script hotspot.sh reconcile >/dev/null 2>&1
 run_script qos_engine.sh reconcile >/dev/null 2>&1
 assert_contains "$(cat "$TC_STATE/filters.wlan1")" 'match ip6 dst 2001:0db8:0000:0000:0000:0000:0000:0077/128 flowid 1:100' "reconcile installs a filter for the new address"
