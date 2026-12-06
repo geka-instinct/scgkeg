@@ -89,6 +89,7 @@ done
 
 rm -f "$RUN_DIR/stop" 2>/dev/null || true
 rm -rf "$RUN_DIR/service.lock" 2>/dev/null || true
+rm -f "$RUN_DIR/service.pid" "$RUN_DIR/service.heartbeat" 2>/dev/null || true
 
 # Boot permission repair (v2.0.0 V2-I). The installer or a file transfer can
 # strip the exec bit — diag_export.sh was found at 644 on device 2026-12-04
