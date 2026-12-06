@@ -1679,6 +1679,13 @@ apply_global_up() (
             return 1
         fi
         if ! ingress_global_single "$iface" "$kbps"; then
+                        # The reinstalled node is live but unverified: delete it before
+            # returning, or the next apply is refused by the foreign-filter
+            # guard (3.5). Both protocols: the IPv6 catch-all is not installed
+            # yet here, but a stale v6 node from an earlier partial state
+            # must not survive either.
+            scgkeg_ingress_del_pref "$iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" || \
+                scgkeg_log "WARNING: could not delete the unverified upload police filter on $iface pref $SCGKEG_INGRESS_GLOBAL_PRIO; the next apply may be refused — delete it by hand: tc filter del dev $iface ingress pref $SCGKEG_INGRESS_GLOBAL_PRIO"
             write_error "verification failed: upload police filter on $iface is not a single ${kbps}kbit node at pref $SCGKEG_INGRESS_GLOBAL_PRIO"
             return 1
         fi
@@ -1704,12 +1711,12 @@ apply_global_up() (
         scgkeg_log "IPv6 upload catch-all not installed on $iface (capability: $up_v6); global upload is IPv4-only"
     fi
 
-    save_owner_up "$iface" || { write_error "could not save upload ownership state"; return 1; }
+        save_owner_up "$iface" || { write_error "could not save upload ownership state"; scgkeg_ingress_del_pref "$iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" 2>/dev/null || scgkeg_log "WARNING: could not delete the orphaned upload police filter on $iface pref $SCGKEG_INGRESS_GLOBAL_PRIO; the next apply may be refused — delete it by hand: tc filter del dev $iface ingress pref $SCGKEG_INGRESS_GLOBAL_PRIO"; return 1; }
     scgkeg_atomic_write "$POLICY_UP_FILE" "LIMIT_KPS=$kbps
 LIMIT_KBIT=${kbps}kbit
 IFACE=$iface
 MODE=ingress-police
-TS=$(scgkeg_now)" || return 1
+TS=$(scgkeg_now)" || { scgkeg_ingress_del_pref "$iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" 2>/dev/null || scgkeg_log "WARNING: could not delete the orphaned upload police filter on $iface pref $SCGKEG_INGRESS_GLOBAL_PRIO; the next apply may be refused — delete it by hand: tc filter del dev $iface ingress pref $SCGKEG_INGRESS_GLOBAL_PRIO"; return 1; }
     clear_error
     scgkeg_log "upload policy applied: iface=$iface rate=${kbps}kps mode=ingress-police ipv6=$up_v6"
     case "$up_v6" in
