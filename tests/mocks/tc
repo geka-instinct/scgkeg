@@ -36,9 +36,13 @@
 # a protocol removes only the `protocol ip` nodes — whether the real kernel's
 # pref-scoped del removes both protocols is unestablished (feasibility Q3),
 # so the engine always names the protocol (and the match, for a single
-# address) when it deletes an IPv6 filter. The mock prints an ip6 match in
-# its pretty form (`match ip6 dst <addr>/128`); what ss171113 really prints
-# is unestablished (feasibility Q2), so verification greps the pretty form.
+# address) when it deletes an IPv6 filter.
+# `filter show` prints each stored record as the multi-line block real
+# tc (iproute2-ss171113) prints: three header lines, the match line(s),
+# the police line (ingress) and the ref line. An ip6 match prints in HEX
+# by default (four `match <word>/ffffffff` lines); a `$TC_STATE/tc-ip6-pretty`
+# marker file selects the pretty form (`match ip6 src|dst <addr>/128`)
+# instead. Verification accepts either form.
 # A `$TC_STATE/fail-ipv6` file makes any `protocol ipv6` filter install fail,
 # which is how the tests force a partial-coverage apply.
 state="${TC_STATE:?TC_STATE not set}"
@@ -118,6 +122,107 @@ ingress_parent() {
         ffff:*) return 0 ;;
         *) return 1 ;;
     esac
+}
+
+# Print one stored filter record as the multi-line block real tc
+# (iproute2-ss171113) prints for a u32 node: three header lines, the
+# match line(s), then (ingress) the police line and the ref line.
+# An ip6 match prints in HEX by default: the expanded address is split
+# into four 32-bit words, printed at the src offsets 8/12/16/20 or the
+# dst offsets 24/28/32/36. A `$TC_STATE/tc-ip6-pretty` marker file
+# selects the pretty form (`match ip6 src|dst <addr>/128`) instead.
+# Verification accepts either form. The `fh 800: ht divisor 1` line is
+# emitted once per block here (real tc prints it once per hash table),
+# so no parser may depend on it.
+print_ip6_match() {
+  # Uses $_m_dir (src|dst) and $_m_addr (expanded address, /128 optional).
+  _ip6_addr=${_m_addr%%/*}
+  if [ -f "$state/tc-ip6-pretty" ]; then
+    if [ "$_m_dir" = "src" ]; then
+      printf '  match ip6 src %s/128 at 8\n' "$_ip6_addr"
+    else
+      printf '  match ip6 dst %s/128 at 24\n' "$_ip6_addr"
+    fi
+    return 0
+  fi
+  _g1=${_ip6_addr%%:*}
+  _r=${_ip6_addr#:*}
+  _g2=${_r%%:*}
+  _r=${_r#:*}
+  _g3=${_r%%:*}
+  _r=${_r#:*}
+  _g4=${_r%%:*}
+  _r=${_r#:*}
+  _g5=${_r%%:*}
+  _r=${_r#:*}
+  _g6=${_r%%:*}
+  _r=${_r#:*}
+  _g7=${_r%%:*}
+  _r=${_r#:*}
+  _g8=${_r}
+  _w1=${_g1}${_g2}
+  _w2=${_g3}${_g4}
+  _w3=${_g5}${_g6}
+  _w4=${_g7}${_g8}
+  if [ "$_m_dir" = "src" ]; then
+    _o1=8; _o2=12; _o3=16; _o4=20
+  else
+    _o1=24; _o2=28; _o3=32; _o4=36
+  fi
+  printf '  match %s/ffffffff at %s\n  match %s/ffffffff at %s\n  match %s/ffffffff at %s\n  match %s/ffffffff at %s\n' "$_w1" "$_o1" "$_w2" "$_o2" "$_w3" "$_o3" "$_w4" "$_o4"
+}
+
+print_ingress_block() {
+  # Uses $_m_line (one stored ingress record). Prints the headers, the
+  # match line(s) and the police line; the caller adds the ref line.
+  _i_pref=$(printf '%s' "$_m_line" | awk '{ for (i=1;i<=NF;i++) if ($i=="pref") print $(i+1) }')
+  _i_proto=$(printf '%s' "$_m_line" | awk '{ for (i=1;i<=NF;i++) if ($i=="protocol") print $(i+1) }')
+  _i_rate=$(printf '%s' "$_m_line" | awk '{ for (i=1;i<=NF;i++) if ($i=="rate") print $(i+1) }')
+  _i_burst=$(printf '%s' "$_m_line" | awk '{ for (i=1;i<=NF;i++) if ($i=="burst") print $(i+1) }')
+  printf 'filter protocol %s pref %s u32 chain 0\n' "$_i_proto" "$_i_pref"
+  printf 'filter protocol %s pref %s u32 chain 0 fh 800: ht divisor 1\n' "$_i_proto" "$_i_pref"
+  printf 'filter protocol %s pref %s u32 chain 0 fh 800::800 order 2048 key ht 800 bkt 0 terminal flowid ??? not_in_hw\n' "$_i_proto" "$_i_pref"
+  case "$_m_line" in
+    *'match ip6 src '*)
+      _i_addr=$(printf '%s' "$_m_line" | awk '{ for (i=1;i<=NF;i++) if ($i=="src") print $(i+1) }')
+      _m_dir=src; _m_addr=$_i_addr; print_ip6_match
+      ;;
+    *'match ip src '*)
+      _i_addr=$(printf '%s' "$_m_line" | awk '{ for (i=1;i<=NF;i++) if ($i=="src") print $(i+1) }')
+      _i_addr=${_i_addr%%/*}
+      printf '  match %s/ffffffff at 12\n' "$(printf '%02x%02x%02x%02x' $(printf '%s' "$_i_addr" | tr '.' ' '))"
+      ;;
+    *)
+      printf '  match 00000000/00000000 at 0\n'
+      ;;
+  esac
+  printf ' police 0x1 rate %s burst %s mtu 2Kb action drop overhead 0b\n' "$_i_rate" "$_i_burst"
+}
+print_egress_block() {
+  # Uses $_m_line (one stored egress record). Prints the headers and the
+  # match line(s); egress nodes have no police or ref line.
+  _e_parent=$(printf '%s' "$_m_line" | awk '{ for (i=1;i<=NF;i++) if ($i=="parent") print $(i+1) }')
+  _e_pref=$(printf '%s' "$_m_line" | awk '{ for (i=1;i<=NF;i++) if ($i=="pref") print $(i+1) }')
+  _e_proto=$(printf '%s' "$_m_line" | awk '{ for (i=1;i<=NF;i++) if ($i=="protocol") print $(i+1) }')
+  _e_flowid=$(printf '%s' "$_m_line" | awk '{ for (i=1;i<=NF;i++) if ($i=="flowid") print $(i+1) }')
+  printf 'filter parent %s protocol %s pref %s u32 chain 0\n' "$_e_parent" "$_e_proto" "$_e_pref"
+  printf 'filter parent %s protocol %s pref %s u32 chain 0 fh 800: ht divisor 1\n' "$_e_parent" "$_e_proto" "$_e_pref"
+  printf 'filter parent %s protocol %s pref %s u32 chain 0 fh 800::800 order 2048 key ht 800 bkt 0 flowid %s not_in_hw\n' "$_e_parent" "$_e_proto" "$_e_pref" "$_e_flowid"
+  case "$_m_line" in
+    *'match ip6 dst '*)
+      _e_addr=$(printf '%s' "$_m_line" | awk '{ for (i=1;i<=NF;i++) if ($i=="dst") print $(i+1) }')
+      _m_dir=dst; _m_addr=$_e_addr; print_ip6_match
+      ;;
+    *'match ip dst '*)
+      _e_addr=$(printf '%s' "$_m_line" | awk '{ for (i=1;i<=NF;i++) if ($i=="dst") print $(i+1) }')
+      _e_addr=${_e_addr%%/*}
+      printf '  match %s/ffffffff at 16\n' "$(printf '%02x%02x%02x%02x' $(printf '%s' "$_e_addr" | tr '.' ' '))"
+      ;;
+    *)
+      _e_hex=$(printf '%s' "$_m_line" | awk '{ for (i=1;i<=NF;i++) if ($i=="match") print $(i+1) }')
+      printf '  match %s at 16\n' "$_e_hex"
+      ;;
+  esac
 }
 
 case "$obj:$action" in
@@ -373,6 +478,7 @@ case "$obj:$action" in
                     src=$(printf '%s' "$line" | awk '{ for (i=1;i<=NF;i++) if ($i=="src") print $(i+1) }')
                     rate=$(printf '%s' "$line" | awk '{ for (i=1;i<=NF;i++) if ($i=="rate") print $(i+1) }')
                     burst=$(printf '%s' "$line" | awk '{ for (i=1;i<=NF;i++) if ($i=="burst") print $(i+1) }')
+                    proto=$(printf '%s' "$line" | awk '{ for (i=1;i<=NF;i++) if ($i=="protocol") print $(i+1) }')
                       bytes=$(awk -v p="$pref" '{ gsub("[|]", " "); if ($1 == p) print $2 }' "$state/ingressstats.$dev" 2>/dev/null)
                       pkts=$(awk -v p="$pref" '{ gsub("[|]", " "); if ($1 == p) print (NF >= 4 ? $3 : 10) }' "$state/ingressstats.$dev" 2>/dev/null)
                     drops=$(awk -v p="$pref" '{ gsub("[|]", " "); if ($1 == p) print (NF >= 4 ? $4 : $3) }' "$state/ingressstats.$dev" 2>/dev/null)
@@ -384,24 +490,40 @@ case "$obj:$action" in
                     case "$drops" in ''|*[!0-9]*) drops=0;; esac
                     [ -n "$bytes" ] && pkts=$((bytes / 1500))
                     fi
-                    printf 'filter protocol ip pref %s u32 chain 0\n' "$pref"
-                    printf 'filter protocol ip pref %s u32 chain 0 fh 800::800 order 2048 key ht 800 bkt 0 terminal flowid ??? not_in_hw\n' "$pref"
-                    if [ -n "$src" ]; then
-                        addr=${src%%/*}
-                        printf '  match %s/ffffffff at 0\n' "$(printf '%02x%02x%02x%02x' $(printf '%s' "$addr" | tr '.' ' '))"
-                    else
-                        printf '  match 00000000/00000000 at 0\n'
-                    fi
+                    printf 'filter protocol %s pref %s u32 chain 0\n' "$proto" "$pref"
+                    printf 'filter protocol %s pref %s u32 chain 0 fh 800: ht divisor 1\n' "$proto" "$pref"
+                    printf 'filter protocol %s pref %s u32 chain 0 fh 800::800 order 2048 key ht 800 bkt 0 terminal flowid ??? not_in_hw\n' "$proto" "$pref"
+                    case "$line" in
+      *'match ip6 src '*)
+        _m_dir=src; _m_addr=$src; print_ip6_match
+        ;;
+      *'match ip src '*)
+        addr=${src%%/*}
+        printf '  match %s/ffffffff at 12\n' "$(printf '%02x%02x%02x%02x' $(printf '%s' "$addr" | tr '.' ' '))"
+        ;;
+      *)
+        printf '  match 00000000/00000000 at 0\n'
+        ;;
+    esac
                     printf ' police 0x1 rate %s burst %s mtu 2Kb action drop overhead 0b\n' "$rate" "$burst"
-                    printf '\tref 1 bind 1\n'
+                    printf '\tref 1 bind 1 installed 927 sec used 8 sec\n'
                     [ -n "$bytes" ] && printf ' Sent %s bytes %s pkt (dropped %s, overlimits 0 requeues 0)\n' "$bytes" "${pkts:-10}" "${drops:-0}"
                 done < "$state/ingressfilters.$dev"
                 exit 0
             fi
-            [ -f "$state/ingressfilters.$dev" ] && cat "$state/ingressfilters.$dev"
+            if [ -f "$state/ingressfilters.$dev" ]; then
+              while IFS= read -r line; do
+                _m_line=$line; print_ingress_block
+                printf '\tref 1 bind 1\n'
+              done < "$state/ingressfilters.$dev"
+            fi
             exit 0
         fi
-        [ -f "$state/filters.$dev" ] && cat "$state/filters.$dev"
+        if [ -f "$state/filters.$dev" ]; then
+          while IFS= read -r line; do
+            _m_line=$line; print_egress_block
+          done < "$state/filters.$dev"
+        fi
         exit 0
         ;;
     filter:del)
