@@ -45,8 +45,8 @@ grep -q 'Supervisor not running' "$PROJECT_ROOT/webroot/js/ui.js" \
     && pass "ui.js labels a stopped supervisor" \
     || fail "ui.js has no Supervisor not running label"
 grep -q 'tc_available === "1"' "$PROJECT_ROOT/webroot/js/ui.js" \
-    && pass "ui.js gates health on tc_available === \"1"" \
-    || fail "ui.js has no tc_available === \"1"" health gate"
+    && pass "ui.js gates health on tc_available === \"1\"" \
+    || fail "ui.js has no tc_available === \"1\" health gate"
     
     if command -v node >/dev/null 2>&1; then
     # node --check only parses (it does not resolve imports), so copy the
