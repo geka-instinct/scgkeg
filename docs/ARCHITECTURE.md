@@ -740,6 +740,8 @@ class counters cannot see (download class counters aggregate both
 protocols, so a "holding" download verdict says nothing about an
 uncovered address).
 
+Real `tc` output is multi-line: one filter block has three header lines, then the match line(s), a police line and a ref line, so verification tracks filter-block state across lines instead of matching a single line. An IPv6 address matches in either of two forms — the pretty `match ip6 src|dst <addr>/128` form, or the hex four-word form `match <word>/ffffffff at <off>` with source offsets 8/12/16/20 and destination offsets 24/28/32/36. The device prints the hex form.
+
 **Strict Dual-Stack Enforcement** (`strict_dual_stack=1` in
 `settings.conf`, default off) is reporting and admission, not a
 fail-closed apply: a device is reported fully limited only when every
