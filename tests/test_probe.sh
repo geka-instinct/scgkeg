@@ -84,6 +84,7 @@ assert_eq "$(probe_value soc)" "SM6150" "enforced: SoC recorded"
 assert_eq "$(probe_value configured_kbps)" "256" "enforced: configured rate recorded"
 assert_eq "$(probe_value ipv6_caveat)" "0" "enforced: no IPv6 caveat without an IPv6 client"
 assert_eq "$(probe_value police_nodes)" "1" "enforced: one police node at the pref"
+assert_contains "$(run_script datapath_probe.sh show 2>&1)" "police_nodes=1" "show: one police node at the pref"
 adds_after=$(grep -c -E 'filter (add|del)|qdisc (add|del)' "$TC_STATE/calls" 2>/dev/null || true)
 assert_eq "$adds_after" "$adds_before" "probe installs nothing: no filter/qdisc add or del"
 
