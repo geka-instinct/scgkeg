@@ -162,8 +162,13 @@ printf '%s\n' "$_dead" > "$S2/run/service.pid"
 printf '1\n' > "$S2/run/service.heartbeat"
 start_supervisor "$S2"
 sup2="$SUP_PID"
-if wait_for_path "$S2/run/service.pid" 5; then
-  pass "supervisor recovers a stale lock"
+_waited=0
+  while [ "$(cat "$S2/run/service.pid" 2>/dev/null || true)" != "$sup2" ] && [ "$_waited" -lt 5 ]; do
+    sleep 1
+      _waited=$((_waited + 1))
+      done
+      if [ "$(cat "$S2/run/service.pid" 2>/dev/null || true)" = "$sup2" ]; then
+        pass "supervisor recovers a stale lock"
 else
   fail "supervisor recovers a stale lock"
 fi
@@ -352,7 +357,7 @@ _fakesvc=$!
 printf '%s\n' "$_fakesvc" > "$S7/run/service.pid"
 printf '%s\n' "$("$BIN/date" '+%s')" > "$S7/run/service.heartbeat"
 _doctor_out=$(staged_doctor "$S7" || true)
-assert_contains "$_doctor_out" "OK service: running (pid $_fakesvc, heartbeat " "doctor reports a live supervisor as OK"
+assert_contains "$_doctor_out" "OK   service: running (pid $_fakesvc, heartbeat " "doctor reports a live supervisor as OK"
 
 # Live PID + stale heartbeat -> FAIL.
 _now=$("$BIN/date" '+%s')
