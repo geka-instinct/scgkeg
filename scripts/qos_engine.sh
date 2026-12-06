@@ -104,6 +104,9 @@ OWNER_FILE="$SCGKEG_DATA_DIR/qos.owner"
 ERROR_FILE="$SCGKEG_DATA_DIR/qos.error"
 # Why the last IPv6 upload catch-all add failed (kept past clear_error).
 UP_V6_ERROR_FILE="$SCGKEG_DATA_DIR/qos.upload-ipv6.error"
+# The (iface|rate) the IPv6 upload node was last attempted for; in run/, so
+# it is forgotten at boot and a reboot gets a fresh attempt.
+UP_V6_TRIED_FILE="$SCGKEG_RUN_DIR/up-ipv6.tried"
 # Pre-apply snapshot (V2-N4): the policy in force immediately before the
 # apply that is running, so a failed apply can be rolled back to it.
 SNAPSHOT_FILE="$SCGKEG_DATA_DIR/qos.snapshot"
@@ -1634,6 +1637,48 @@ ingress_device_single() (
         END { exit found ? 0 : 1 }'
 )
 
+# The upload health check is protocol-blind by itself: ingress_global_matches
+# defaults to IPv4, so an apply that installed only the IPv4 catch-all reads
+# as healthy every tick and the IPv6 gap is never looked at again. This step
+# notices an IPv6-only gap and retries the IPv6 node alone, never touching
+# the verified IPv4 node. Guards, in order, so a device that cannot do it is
+# not retried forever and the tick does not turn into noise:
+#   1. a verified IPv6 node at the policy rate: nothing to do;
+#   2. this (iface, rate) was already attempted since boot: nothing to do;
+#   3. the capability must say IPv6 is supported (the probe runs at most
+#      once per signature, because it is only reached after 1 and 2).
+reconcile_up_ipv6() (
+    iface="$1"; kbps="$2"
+    ingress_global_matches "$iface" "$kbps" ipv6 && return 0
+    sig="$iface|$kbps"
+    [ "$("$SCGKEG_CAT" "$UP_V6_TRIED_FILE" 2>/dev/null || true)" = "$sig" ] && return 0
+    scgkeg_atomic_write "$UP_V6_TRIED_FILE" "$sig" 2>/dev/null || true
+    scgkeg_tc_ipv6 "$iface" || return 0
+    scgkeg_set_ingress_parent "$iface"
+    burst=$(scgkeg_police_burst_bytes "$kbps")
+    scgkeg_ingress_del "$iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" ipv6 2>/dev/null || true
+    if install_global_up_filter6 "$iface" "$kbps" "$burst" && ingress_global_single "$iface" "$kbps" ipv6; then
+        scgkeg_set_config "$POLICY_UP_FILE" IPV6 full 2>/dev/null || true
+        "$SCGKEG_RM" -f "$UP_V6_ERROR_FILE" 2>/dev/null || true
+        scgkeg_log "upload IPv6 catch-all restored: iface=$iface rate=${kbps}kps (the IPv4 node was untouched)"
+        return 0
+    fi
+    reason=$("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null | "$SCGKEG_TR" '\n' ' ' | "$SCGKEG_CUT" -c1-200)
+    [ -n "$reason" ] || reason="no tc error output (add returned success or read-back found no single ipv6 node)"
+    # shellcheck disable=SC2086
+    listing=$(scgkeg_tc filter show dev "$iface" $SCGKEG_INGRESS_PARENT 2>&1 | "$SCGKEG_HEAD" -n 40)
+    scgkeg_ingress_del "$iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" ipv6 2>/dev/null || true
+    scgkeg_log "WARNING: IPv6 upload catch-all retry failed on $iface; global upload is still IPv4-only (tc: $reason); not retried again for this rate until reboot"
+    scgkeg_atomic_write "$UP_V6_ERROR_FILE" "iface=$iface
+rate_kbps=$kbps
+ts=$(scgkeg_now)
+tc_error=$reason
+ingress_filters_at_failure:
+$listing" 2>/dev/null || true
+    clear_error
+    return 0
+)
+
 apply_global_up() (
     rate="$1"
     iface="${2:-$(ingress_iface_from_state 2>/dev/null || true)}"
@@ -1726,7 +1771,11 @@ $v6_listing" 2>/dev/null || true
 LIMIT_KBIT=${kbps}kbit
 IFACE=$iface
 MODE=ingress-police
+IPV6=$up_v6
 TS=$(scgkeg_now)" || return 1
+    # This apply already tried the IPv6 node for this (iface, rate), so the
+    # reconcile retry below does not repeat the attempt every tick.
+    scgkeg_atomic_write "$UP_V6_TRIED_FILE" "$iface|$kbps" 2>/dev/null || true
     clear_error
     scgkeg_log "upload policy applied: iface=$iface rate=${kbps}kps mode=ingress-police ipv6=$up_v6"
     case "$up_v6" in
@@ -2921,6 +2970,7 @@ reconcile() (
     if [ -n "$up_rate" ] && [ "$up_iface" = "$active" ]; then
         if ingress_global_matches "$active" "$up_rate"; then
             clear_limit_lost upload
+            reconcile_up_ipv6 "$active" "$up_rate"
         elif apply_global_up "$up_rate" "$active" >/dev/null 2>&1; then
             record_limit_lost upload upload-policy-lost "iface=$active rate=${up_rate}kps"
             scgkeg_log "upload limit restored: iface=$active rate=${up_rate}kps"
