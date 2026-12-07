@@ -347,6 +347,7 @@ qos_live_matches_snapshot() (
         snap_up_iface=$(qos_snapshot_section global.up.conf 2>/dev/null | "$SCGKEG_SED" -n 's/^IFACE=//p')
         [ -n "$snap_up_rate" ] && [ -n "$snap_up_iface" ] || return 1
         ingress_global_single "$snap_up_iface" "$snap_up_rate" || return 1
+    ingress_global_single "$snap_up_iface" "$snap_up_rate" ipv6 || return 1
         if qos_snapshot_has qos.devices.up; then
             snap_up_devices=$(qos_snapshot_section qos.devices.up 2>/dev/null || true)
             # shellcheck disable=SC2086
@@ -357,6 +358,7 @@ qos_live_matches_snapshot() (
                 up_if=${up_rest%%|*}
                 [ -n "$up_ip" ] || continue
                 ingress_device_single "$up_if" "$up_prio" "$up_ip" "$up_kbps" || return 1
+        ingress_device_single "$up_if" "$up_prio" "$up_ip" "$up_kbps" ipv6 || return 1
             done
         fi
     else
@@ -3030,7 +3032,7 @@ reconcile() (
     up_rate=$(scgkeg_get_config "$POLICY_UP_FILE" LIMIT_KPS 2>/dev/null || true)
     up_iface=$(scgkeg_get_config "$POLICY_UP_FILE" IFACE 2>/dev/null || true)
     if [ -n "$up_rate" ] && [ "$up_iface" = "$active" ]; then
-        if ingress_global_matches "$active" "$up_rate"; then
+        if ingress_global_matches "$active" "$up_rate" && ingress_global_matches "$active" "$up_rate" ipv6; then
             clear_limit_lost upload
             reconcile_up_ipv6 "$active" "$up_rate"
         elif apply_global_up "$up_rate" "$active" >/dev/null 2>&1; then
@@ -3057,14 +3059,14 @@ reconcile() (
             [ -n "$dip" ] || continue
             [ -n "$dprio" ] || continue
             [ "$dif" = "$active" ] || continue
-            ingress_device_single "$active" "$dprio" "$dip" "$dkbps" && continue
+            ingress_device_single "$active" "$dprio" "$dip" "$dkbps" && ingress_device_single "$active" "$dprio" "$dip" "$dkbps" ipv6 && continue
             ingress_present "$active" || ingress_ensure_qdisc "$active" >/dev/null 2>&1 || continue
             burst=$(scgkeg_police_burst_bytes "$dkbps")
             # Delete-then-add, like every other upload install: a bare
             # `filter replace` stacks a new node per repair cycle.
             scgkeg_ingress_del "$active" "$dprio" 2>/dev/null || true
             install_device_up_filter "$active" "$dprio" "$dip" "$dkbps" "$burst" 2>/dev/null || continue
-            if ingress_device_single "$active" "$dprio" "$dip" "$dkbps"; then
+            if ingress_device_single "$active" "$dprio" "$dip" "$dkbps" && ingress_device_single "$active" "$dprio" "$dip" "$dkbps" ipv6; then
                 scgkeg_log "device upload policy restored: ip=$dip prio=$dprio rate=${dkbps}kps iface=$active"
             else
                 scgkeg_log "WARNING: device upload policy for $dip could not be restored on $active"
