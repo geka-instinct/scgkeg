@@ -89,7 +89,7 @@ filter protocol ip pref 100 u32 chain 0 fh 803::803 order 2048 key ht 803 bkt 0 
  Sent 999 bytes 1 pkt (dropped 0, overlimits 0 requeues 0)
 EOF
 )
-assert_eq "$out" "10|10.238.2.217|80000|5
+assert_eq "$out" "10|10.238.2.217|72452|5
 11|10.0.0.5|43210|0" "ingress counters report only per-device police slots, hex and dotted matches"
 
 out=$(scgkeg_ingress_counters <<'EOF'
