@@ -203,6 +203,7 @@ qos_snapshot_take() (
         printf 'iface=%s\n' "$snap_iface"
         printf 'requested=%s\n' "$snap_requested"
         for snap_pair in "global.conf:$POLICY_FILE" "qos.devices:$DEVICE_FILE" \
+            "qos.devices.v6:$DEVICE_V6_FILE" \
             "global.up.conf:$POLICY_UP_FILE" "qos.devices.up:$DEVICE_UP_FILE" \
             "qos.devices.up.v6:$DEVICE_UP_V6_FILE" \
             "qos.owner:$OWNER_FILE" "qos.owner.up:$OWNER_UP_FILE" \
@@ -936,6 +937,10 @@ qos_rollback() (
     # re-install the bad policy.
     qos_snapshot_restore_file global.conf "$POLICY_FILE" || true
     qos_snapshot_restore_file qos.devices "$DEVICE_FILE" || true
+    # The device's IPv6 download records are part of the previous policy.
+    # Without them a rollback has no record of which v6 filters the
+    # policy had, so it can neither verify nor reinstall them.
+    qos_snapshot_restore_file qos.devices.v6 "$DEVICE_V6_FILE" || true
     qos_snapshot_restore_file global.up.conf "$POLICY_UP_FILE" || true
     qos_snapshot_restore_file qos.devices.up "$DEVICE_UP_FILE" || true
     # The device's IPv6 upload records are part of the previous policy too.

@@ -636,6 +636,27 @@ assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "police rate 512Kbit" 
 doc=$(run_script doctor.sh 2>&1 || true)
 assert_contains "$doc" "rollback-partial" "M27 doctor surfaces the partial restore"
 pass "M27: a partial-ipv6 snapshot restores as partial, never as full"
+# --- M23: the rollback snapshot records the device's IPv6 download state ---
+# qos.devices.v6 was not in the snapshot at all, so a rollback had no record of
+# the device's v6 download filters: it could not verify them, could not restore
+# them, and the download live-check compared only the IPv4 class, so a restore
+# that lost a v6 filter still read restore_ok=1. The snapshot must carry the v6
+# records, and the rollback must put them back.
+reset_env
+printf '192.168.43.5|aa:bb:cc:dd:ee:01|REACHABLE||\n2001:db8::5|aa:bb:cc:dd:ee:01|REACHABLE|wlan1|ipv6\n192.168.43.6|aa:bb:cc:dd:ee:02|REACHABLE||\n' > "$STATE/data/clients.snapshot"
+run_script qos_engine.sh apply-device 192.168.43.5 512 wlan1 >/dev/null 2>&1 || fail "M23 setup apply-device failed"
+assert_contains "$(cat "$STATE/data/qos.devices.v6")" "2001:0db8:0000:0000:0000:0000:0000:0005" "M23 the v6 address is recorded for the device"
+assert_eq "$(grep -c "match ip6 dst 2001:0db8:0000:0000:0000:0000:0000:0005/128" "$TC_STATE/filters.wlan1")" "1" "M23 the v6 download filter is installed"
+# A second device's apply fails, so the rollback runs; the snapshot it took
+# must carry the first device's v6 record, and the rollback must keep it.
+ping_seq pass pass fail fail pass
+run_script qos_engine.sh apply-device 192.168.43.6 256 wlan1 >/dev/null 2>&1 && fail "M23 the second apply succeeded despite the post-apply connectivity failure" || pass "M23 the second apply fails when connectivity breaks after it"
+assert_contains "$(snap_section qos.devices.v6)" "2001:0db8:0000:0000:0000:0000:0000:0005" "M23 the snapshot records the device's v6 download address"
+assert_contains "$(cat "$STATE/data/qos.devices.v6")" "2001:0db8:0000:0000:0000:0000:0000:0005" "M23 the v6 record survives the rollback"
+assert_contains "$(cat "$TC_STATE/filters.wlan1")" "match ip6 dst 2001:0db8:0000:0000:0000:0000:0000:0005/128" "M23 the v6 download filter is still installed after the rollback"
+assert_contains "$(cat "$LOG")" "restore_ok=1" "M23 the rollback restored the previous policy"
+assert_not_contains "$(cat "$LOG")" "fail open to no-limit" "M23 the rollback did not fail open"
+pass "M23: the rollback snapshot carries the device's IPv6 download state"
 
 # --- M28: a malformed policy row never authorises deleting a live limit ---
 # The reviewer's scenario: a healthy kernel holds the 256Kbit upload
