@@ -459,4 +459,32 @@ run_script qos_engine.sh rollback-sweep apply-device-up wlan2 10.0.0.5 1 "" "" 1
 assert_eq "$(grep -c "pref 10" "$TC_STATE/ingressfilters.wlan2")" "2" "M19 both nodes survive when the markers show no change"
 assert_not_contains "$(cat "$LOG")" "removed the apply's upload filter for 10.0.0.5 from wlan2" "M19 no step-2 delete is logged"
 
+# --- M20: a lost IPv6 catch-all makes the live-check fail the restore ------
+# The live-check (qos_live_matches_snapshot) verifies the global catch-all
+# in both protocols (5.2): with the IPv6 node deleted and fail-ipv6
+# blocking its reinstall, the restore cannot make the live state match the
+# snapshot, so restore_ok=0. Before commit 5 the live-check passed on
+# IPv4 alone and falsely certified restore_ok=1 — this test pins the
+# honest verdict. The rollback is driven the M2 way (baseline passes, the
+# post-apply connectivity test fails), so the restore is exercised.
+reset_env
+printf 'qdisc clsact ffff: parent ffff:fff1\n' > "$TC_STATE/ingress.wlan1"
+run_script qos_engine.sh apply-global-up 256 wlan1 >/dev/null 2>&1 || fail "M20 setup apply-global-up failed"
+up6_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && up6_count=$(grep -c "protocol ipv6 .*police" "$TC_STATE/ingressfilters.wlan1" || true)
+assert_eq "$up6_count" "1" "M20 IPv6 catch-all installed before the loss"
+grep -v "protocol ipv6" "$TC_STATE/ingressfilters.wlan1" > "$TC_STATE/ingressfilters.wlan1.tmp" && mv "$TC_STATE/ingressfilters.wlan1.tmp" "$TC_STATE/ingressfilters.wlan1"
+up6_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && up6_count=$(grep -c "protocol ipv6 .*police" "$TC_STATE/ingressfilters.wlan1" || true)
+assert_eq "$up6_count" "0" "M20 IPv6 catch-all is gone before the rollback"
+: > "$TC_STATE/fail-ipv6"
+# Baseline T1 pass, T2 pass; after T1 fail + retry fail, T2 pass.
+ping_seq pass pass fail fail pass
+run_script qos_engine.sh apply-device-up 10.0.0.5 128 wlan1 >/dev/null 2>&1 && fail "M20 apply-device-up succeeded despite the post-apply connectivity failure" || pass "M20 apply-device-up fails when connectivity breaks after it"
+assert_eq "$(rollback_lines)" "1" "M20 exactly one rollback log line"
+assert_contains "$(cat "$LOG")" "baseline=pass after=fail restore_ok=0" "M20 rollback log line records baseline pass, after fail, restore_ok=0"
+grep -q '|pass|fail|0$' "$STATE/data/qos.rollback.log" && pass "M20 structured log line has baseline pass, after fail, restore_ok 0" || fail "M20 structured log line is wrong: $(cat "$STATE/data/qos.rollback.log")"
+assert_contains "$(cat "$STATE/data/qos.error")" "rollback failed" "M20 qos.error records the failed rollback"
+up6_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && up6_count=$(grep -c "protocol ipv6" "$TC_STATE/ingressfilters.wlan1" || true)
+assert_eq "$up6_count" "0" "M20 IPv6 catch-all still missing after the failed restore"
+pass "M20: lost IPv6 catch-all fails the live-check (restore_ok=0)"
+
 finish
