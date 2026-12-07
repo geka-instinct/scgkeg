@@ -3355,7 +3355,9 @@ case "${1:-status}" in
     apply-device-up) qos_guarded_apply apply-device-up "${3:-}" "${4:-}" apply_device_up "${2:-}" "${3:-}" "${4:-}" && { bind_set up "${2:-}" "${3:-}"; offload_guard; } ;;
     remove-device-up) remove_device_up "${2:-}"; rc=$?; bind_drop up "${2:-}"; offload_guard; exit "$rc" ;;
     cleanup) cleanup; offload_guard ;;
-    emergency-cleanup) emergency_cleanup ;;
+        emergency-cleanup) emergency_cleanup ;;
+    rollback-sweep) qos_rollback_sweep "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" "${10}" "${11}" "${12}" "${13}" ;;
+    fail-open) qos_fail_open "$2" "$3" ;;
     status) status ;;
     device-counters) device_counters "${2:-}" ;;
     *)
