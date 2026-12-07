@@ -67,6 +67,12 @@ assert_eq "$rc" "0" "auto never fails the supervisor"
 assert_eq "$(probe_value verdict)" "inconclusive" "auto ran the probe: idle window is inconclusive"
 assert_eq "$(probe_value reason)" "idle: only 0 bytes of interface RX in 1s" "idle reason names the traffic"
 assert_eq "$(probe_value signature)" "wlan1|999|256|0" "signature records iface, pref, rate, device count"
+# Audit 3.4: the probe and the honesty rendering compute the signature with
+# one implementation (scgkeg_probe_signature in common.sh), so a verdict
+# the probe records can never look stale to the status line.
+assert_eq "$(probe_value signature)" \
+    "$(sh -c '. "$0/scripts/common.sh" >/dev/null 2>&1; scgkeg_probe_signature wlan1' "$PROJECT_ROOT")" \
+    "signature: one implementation — the probe and the honesty rendering agree"
 
 # --- verdicts (window 2 s, writer changes the counters at 1 s) --------------
 # enforced: police 900000 of interface 1000000 (90%).
@@ -223,6 +229,9 @@ assert_eq "$rc" "0" "pref 1: enforced when the pref-1 police sees the traffic"
 assert_eq "$(probe_value verdict)" "enforced" "pref 1: state verdict"
 assert_eq "$(probe_value pref)" "1" "pref 1: pref recorded, not assumed 999"
 assert_eq "$(probe_value signature)" "wlan1|1|256|0" "pref 1: signature follows the probed pref"
+# The shared helper honours the pref the probe measured (audit 3.4).
+assert_eq "$(sh -c '. "$0/scripts/common.sh" >/dev/null 2>&1; scgkeg_probe_signature wlan1 1' "$PROJECT_ROOT")" \
+    "wlan1|1|256|0" "signature: the shared helper takes the probed pref"
 
 # The recorded pref also comes from data/offload.pref (the U5 input):
 # with no command-line pref, the file wins over the 999 default.

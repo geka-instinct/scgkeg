@@ -17,6 +17,7 @@
 
 ### Fixed
 
+- **One implementation of the probe signature (audit 3.4).** `probe_signature` in `scripts/datapath_probe.sh` and `scgkeg_probe_signature` in `scripts/common.sh` were two copies of the same computation, with a comment asking them to stay identical. They had already diverged in shape: the common copy derived the police pref from `data/offload.pref` and ignored any pref its caller had measured, while the probe used the pref it actually probed. The doctor and the status line compare their own computation against the signature recorded in `data/offload.probe`, so a probe against an explicit pref could make a fresh verdict read as stale, or a changed policy read as current. The common helper is now the only implementation and takes the measured pref as an optional second argument; the probe's `probe_signature` delegates to it, so the recorded and the compared strings cannot drift. Tests: `tests/test_probe.sh` asserts the recorded signature equals what the shared helper computes, and that the helper honours the probed pref (123 assertions).
 - **The IPv6 upload retry is no longer one-shot, and an IPv6 gap is a
   recorded loss.** `reconcile_up_ipv6` wrote `run/up-ipv6.tried` before
   attempting the retry and never cleared it, so after a successful repair a

@@ -1632,15 +1632,22 @@ scgkeg_egress_duplicates() {
 
 # The policy signature a probe result belongs to: interface, police
 # pref, configured global upload rate, number of per-device upload
-# records. Must stay identical to probe_signature in
-# scripts/datapath_probe.sh — the supervisor re-probes when it changes,
-# and the honesty rendering (U2) treats a verdict for another signature
-# as stale. $1 is the hotspot interface (may be empty when none is
-# active).
+# records. This is the ONLY implementation: the probe's own
+# probe_signature() in scripts/datapath_probe.sh delegates here, so the
+# string the probe records and the string the supervisor and the honesty
+# rendering (U2) compare against cannot drift apart. $1 is the hotspot
+# interface (may be empty when none is active). $2 is an optional
+# explicit pref (audit 3.4): the probe passes the pref it actually
+# measured, so a probe run against a chosen pref records a verdict for
+# that pref; with no $2 the pref is the installed one, offload.pref then
+# the default.
 scgkeg_probe_signature() {
     _sg_iface="${1:-}"
     _sg_pref="$SCGKEG_INGRESS_GLOBAL_PRIO"
-    if [ -f "$SCGKEG_DATA_DIR/offload.pref" ]; then
+    _sg_arg_pref="${2:-}"
+    if scgkeg_valid_uint "$_sg_arg_pref" && [ "$_sg_arg_pref" -ge 1 ] 2>/dev/null && [ "$_sg_arg_pref" -le 65535 ] 2>/dev/null; then
+        _sg_pref="$_sg_arg_pref"
+    elif [ -f "$SCGKEG_DATA_DIR/offload.pref" ]; then
         _sg_file_pref=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.pref" PREF 2>/dev/null || true)
         if scgkeg_valid_uint "$_sg_file_pref" && [ "$_sg_file_pref" -ge 1 ] 2>/dev/null && [ "$_sg_file_pref" -le 65535 ] 2>/dev/null; then
             _sg_pref="$_sg_file_pref"
