@@ -448,6 +448,17 @@ case "$obj:$action" in
         # kernel: `filter show dev IF ingress` lists either one.
         if ingress_parent "$parent" || [ "$ingress" = "1" ]; then
             file="$state/ingressfilters.$dev"
+            # Failure injection for the orphan tests (3.5): the same
+            # wrong-rate marker the class path honours. When the requested
+            # rate matches the marker, the ingress filter is installed at
+            # 1kbit, so the read-back verification fails while the node
+            # stays installed. Ingress only: the egress filter path below
+            # is untouched, so no existing test changes behaviour.
+            if [ -f "$state/wrong-rate" ]; then
+                wrong_rate=$(cat "$state/wrong-rate" 2>/dev/null)
+                req_rate=$(printf '%s' "$rate" | sed 's/[kK]bit$//')
+                [ "$req_rate" = "$wrong_rate" ] && rate="1kbit"
+            fi
             # The kernel creates a NEW u32 node for a `filter replace`
             # without an explicit handle: it does not replace the node
             # already sitting at that pref. On-device, three
