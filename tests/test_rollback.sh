@@ -459,14 +459,18 @@ run_script qos_engine.sh rollback-sweep apply-device-up wlan2 10.0.0.5 1 "" "" 1
 assert_eq "$(grep -c "pref 10" "$TC_STATE/ingressfilters.wlan2")" "2" "M19 both nodes survive when the markers show no change"
 assert_not_contains "$(cat "$LOG")" "removed the apply's upload filter for 10.0.0.5 from wlan2" "M19 no step-2 delete is logged"
 
-# --- M20: a lost IPv6 catch-all makes the live-check fail the restore ------
-# The live-check (qos_live_matches_snapshot) verifies the global catch-all
-# in both protocols (5.2): with the IPv6 node deleted and fail-ipv6
-# blocking its reinstall, the restore cannot make the live state match the
-# snapshot, so restore_ok=0. Before commit 5 the live-check passed on
-# IPv4 alone and falsely certified restore_ok=1 — this test pins the
-# honest verdict. The rollback is driven the M2 way (baseline passes, the
-# post-apply connectivity test fails), so the restore is exercised.
+# --- M20: a lost IPv6 catch-all is a partial restore, not a fail-open -----
+# The live-check verifies the global catch-all in both protocols. With the
+# IPv6 node deleted and fail-ipv6 blocking its reinstall, the restore cannot
+# bring that node back. The verdict must be honest and it must not cost the
+# user the limit they still have: every IPv4 rule stays exactly as it is,
+# the rollback reports restore_ok=partial, and it never takes the fail-open
+# branch (which would clear the IPv4 catch-all the device is still using).
+# Before commit 5 the live-check passed on IPv4 alone and falsely certified
+# restore_ok=1; the first fix then failed open instead, which deleted the
+# working IPv4 cap. This test pins the third, correct outcome.
+# The rollback is driven the M2 way (baseline passes, the post-apply
+# connectivity test fails), so the restore is exercised.
 reset_env
 printf 'qdisc clsact ffff: parent ffff:fff1\n' > "$TC_STATE/ingress.wlan1"
 run_script qos_engine.sh apply-global-up 256 wlan1 >/dev/null 2>&1 || fail "M20 setup apply-global-up failed"
@@ -480,12 +484,16 @@ assert_eq "$up6_count" "0" "M20 IPv6 catch-all is gone before the rollback"
 ping_seq pass pass fail fail pass
 run_script qos_engine.sh apply-device-up 10.0.0.5 128 wlan1 >/dev/null 2>&1 && fail "M20 apply-device-up succeeded despite the post-apply connectivity failure" || pass "M20 apply-device-up fails when connectivity breaks after it"
 assert_eq "$(rollback_lines)" "1" "M20 exactly one rollback log line"
-assert_contains "$(cat "$LOG")" "baseline=pass after=fail restore_ok=0" "M20 rollback log line records baseline pass, after fail, restore_ok=0"
-grep -q '|pass|fail|0$' "$STATE/data/qos.rollback.log" && pass "M20 structured log line has baseline pass, after fail, restore_ok 0" || fail "M20 structured log line is wrong: $(cat "$STATE/data/qos.rollback.log")"
-assert_contains "$(cat "$STATE/data/qos.error")" "rollback failed" "M20 qos.error records the failed rollback"
+assert_contains "$(cat "$LOG")" "baseline=pass after=fail restore_ok=partial partial=global(upload,v6)" "M20 the rollback reports a partial restore and names what is missing"
+grep -q '|pass|fail|partial$' "$STATE/data/qos.rollback.log" && pass "M20 structured log line ends in partial" || fail "M20 structured log line is wrong: $(cat "$STATE/data/qos.rollback.log")"
+assert_contains "$(cat "$STATE/data/qos.error")" "IPv6 coverage is partial (global(upload,v6))" "M20 qos.error records the partial restore"
+assert_not_contains "$(cat "$LOG")" "fail open to no-limit" "M20 a v6 catch-all that cannot be reinstalled does not fail open"
+assert_not_contains "$(cat "$STATE/data/qos.error")" "rollback failed" "M20 qos.error does not call the partial restore a failure"
+up4_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && up4_count=$(grep -c "protocol ip .*pref 999 .*police rate 256Kbit" "$TC_STATE/ingressfilters.wlan1" || true)
+assert_eq "$up4_count" "1" "M20 the IPv4 catch-all is still installed at the previous rate"
 up6_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && up6_count=$(grep -c "protocol ipv6" "$TC_STATE/ingressfilters.wlan1" || true)
-assert_eq "$up6_count" "0" "M20 IPv6 catch-all still missing after the failed restore"
-pass "M20: lost IPv6 catch-all fails the live-check (restore_ok=0)"
+assert_eq "$up6_count" "0" "M20 IPv6 catch-all still missing after the partial restore"
+pass "M20: a lost IPv6 catch-all restores IPv4 and reports partial, never fail-open"
 
 # --- M21: a rollback with a per-device upload cap restores it, never fails open
 # The snapshot's per-device rows must be matched against the device's own

@@ -313,15 +313,31 @@ qos_rollback_log() (
     return 0
 )
 
-# True when the live kernel state matches the snapshot's policy: the
-# global rate (or no owned root when the snapshot has no global policy),
-# every recorded device class/filter, the upload police filter (or no
-# recorded upload filter when the snapshot has none). This is the same
-# check the rollback uses to verify its restore — and the wrapper uses it
-# first to tell "the apply failed before changing anything" (no rollback
-# needed) from "the apply left a half-installed tree" (roll back).
-qos_live_matches_snapshot() (
+# Record one IPv6 coverage gap the live-check found. With a gap file the
+# gap makes the state partial: the IPv4 policy matched and the node is
+# missing, which is a coverage fact about this kernel, never a reason to
+# clear the IPv4 rules. Without one (binary mode) it fails the check.
+st_v6_gap() {
+    gap_file="${1:-}"; gap_what="${2:-}"
+    [ -n "$gap_file" ] || return 1
+    printf '%s\n' "$gap_what" >> "$gap_file" 2>/dev/null || return 1
+    return 0
+}
+
+# Three-state live-check. Prints one word:
+#   full     every recorded rule is live, both protocols
+#   partial  every IPv4 rule is live; at least one IPv6 node the snapshot
+#            recorded is missing, and the gap is listed in the gap file
+#            (the kernel could not reinstall it, or it was lost and the
+#            next tick repairs it) — the IPv4 limit stays exactly as it is
+#   failed   an IPv4 rule does not match: the previous policy is not
+#            restored and the caller must not claim it is
+# Args: iface [gap_file]. A node this kernel cannot install is a coverage
+# fact, not a restore failure: fail-opening on it would delete a limit the
+# device still has (M24).
+qos_live_snapshot_state() (
     check_iface="${1:-}"
+    st_partial_file="${2:-}"
     if qos_snapshot_has global.conf; then
         snap_rate=$(qos_snapshot_section global.conf 2>/dev/null | "$SCGKEG_SED" -n 's/^LIMIT_KPS=//p')
         snap_iface=$(qos_snapshot_section global.conf 2>/dev/null | "$SCGKEG_SED" -n 's/^IFACE=//p')
@@ -363,7 +379,8 @@ qos_live_matches_snapshot() (
         # match" and fail open (review 3.3).
         snap_up_v6=$(qos_snapshot_section global.up.conf 2>/dev/null | "$SCGKEG_SED" -n 's/^IPV6=//p')
         if [ "$snap_up_v6" = "full" ]; then
-            ingress_global_single "$snap_up_iface" "$snap_up_rate" ipv6 || return 1
+            ingress_global_single "$snap_up_iface" "$snap_up_rate" ipv6 || \
+                st_v6_gap "$st_partial_file" "global(upload,v6)" || return 1
         fi
         if qos_snapshot_has qos.devices.up; then
             snap_up_devices=$(qos_snapshot_rows qos.devices.up)
@@ -380,7 +397,8 @@ qos_live_matches_snapshot() (
                 # its IPv4 address (review 3.3): a v4 address can never match a
                 # `match ip6 src <addr>/128` node.
                 for up_v6 in $(printf '%s\n' "$snap_up_dev_v6" | "$SCGKEG_AWK" -F'|' -v p="$up_prio" -v f="$up_if" '$3 == p && $4 == f && $1 != "" { print $1 }' 2>/dev/null); do
-                    ingress_device_single "$up_if" "$up_prio" "$up_v6" "$up_kbps" ipv6 || return 1
+                    ingress_device_single "$up_if" "$up_prio" "$up_v6" "$up_kbps" ipv6 || \
+                        st_v6_gap "$st_partial_file" "$up_ip(upload,v6)" || return 1
                 done
             done
         fi
@@ -407,15 +425,29 @@ qos_live_matches_snapshot() (
             scgkeg_iface_exists "$up_if" || continue
             ingress_device_single "$up_if" "$up_prio" "$up_ip" "$up_kbps" || return 1
             for up_v6 in $(printf '%s\n' "$snap_up_dev_v6" | "$SCGKEG_AWK" -F'|' -v p="$up_prio" -v f="$up_if" '$3 == p && $4 == f && $1 != "" { print $1 }' 2>/dev/null); do
-                ingress_device_single "$up_if" "$up_prio" "$up_v6" "$up_kbps" ipv6 || return 1
+                ingress_device_single "$up_if" "$up_prio" "$up_v6" "$up_kbps" ipv6 || \
+                    st_v6_gap "$st_partial_file" "$up_ip(upload,v6)" || return 1
             done
         done
         if [ -n "$check_iface" ] && scgkeg_iface_exists "$check_iface" && ingress_present "$check_iface" 2>/dev/null; then
             [ "$(scgkeg_ingress_police_count "$check_iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" ip 2>/dev/null || echo 1)" = "0" ] || return 1
-            [ "$(scgkeg_ingress_police_count "$check_iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" ipv6 2>/dev/null || echo 1)" = "0" ] || return 1
+            if [ "$(scgkeg_ingress_police_count "$check_iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" ipv6 2>/dev/null || echo 1)" != "0" ]; then
+                st_v6_gap "$st_partial_file" "global(upload,v6)" || return 1
+            fi
         fi
     fi
+    if [ -n "$st_partial_file" ] && [ -s "$st_partial_file" ]; then
+        printf 'partial\n'
+    else
+        printf 'full\n'
+    fi
     return 0
+)
+
+# Binary form for callers that need yes/no (the wrapper's "the apply
+# changed nothing" test): true only on a full match.
+qos_live_matches_snapshot() (
+    [ "$(qos_live_snapshot_state "${1:-}" 2>/dev/null || printf 'failed\n')" = "full" ]
 )
 
 # Kernel only: remove the recorded device classes/filters and the owned
@@ -703,18 +735,40 @@ qos_rollback() (
     qos_rollback_sweep "$rb_trigger" "$rb_iface" "$rb_key" "$rb_apply_rc" \
         "$rb_pre_root" "$rb_post_root" "$rb_up_prio" "$rb_pre_up" "$rb_post_up" \
         "$rb_down_minor" "$rb_pre_down" "$rb_post_down" || true
-    if qos_live_matches_snapshot "$rb_iface" 2>/dev/null; then
-        rb_restore_ok=1
-        rb_error="rolled back to the previous policy: $rb_reason"
-    else
-        rb_restore_ok=0
-        qos_fail_open "$rb_iface" "$rb_reason" || true
-        rb_error="rollback failed; owned rules cleared (fail open to no-limit): $rb_reason"
-    fi
+    rb_gaps="$SCGKEG_RUN_DIR/rollback-partial.$$"
+    : > "$rb_gaps" 2>/dev/null || true
+    rb_state=$(qos_live_snapshot_state "$rb_iface" "$rb_gaps" 2>/dev/null || printf 'failed\n')
+    rb_partial_list=$("$SCGKEG_AWK" '!seen[$0]++ { if (n++) printf ", "; printf "%s", $0 } END { if (n) print "" }' "$rb_gaps" 2>/dev/null || true)
+    "$SCGKEG_RM" -f "$rb_gaps" 2>/dev/null || true
+    rb_partial_token=""
+    [ -n "$rb_partial_list" ] && rb_partial_token=" partial=$rb_partial_list"
+    case "$rb_state" in
+        full)
+            rb_restore_ok=1
+            rb_error="rolled back to the previous policy: $rb_reason"
+            ;;
+        partial)
+            # Every IPv4 rule is restored and verified; a recorded IPv6 node
+            # could not be reinstalled. A limit that cannot be fully
+            # re-applied is never replaced by no limit and never reported as
+            # fully restored: keep the IPv4 rules exactly as they are, name
+            # the device, and let the next tick retry the v6 node (M24).
+            rb_restore_ok=partial
+            rb_error="rolled back to the previous policy, IPv6 coverage is partial ($rb_partial_list): $rb_reason"
+            scgkeg_log "rollback: partial restore — the IPv4 rules are in place, IPv6 not reinstalled for $rb_partial_list"
+            ;;
+        *)
+            rb_restore_ok=0
+            qos_fail_open "$rb_iface" "$rb_reason" || true
+            rb_error="rollback failed; owned rules cleared (fail open to no-limit): $rb_reason"
+            ;;
+    esac
     offload_guard || true
     write_error "$rb_error"
-    scgkeg_log "rollback: trigger=$rb_trigger iface=$rb_iface requested=${rb_requested}kbit previous=${rb_previous}kbit baseline=$rb_baseline after=$rb_after restore_ok=$rb_restore_ok reason=$rb_reason"
-    qos_rollback_log "$rb_trigger" "$rb_iface" "$rb_requested" "$rb_previous" "$rb_reason" "$rb_baseline" "$rb_after" "$rb_restore_ok" || true
+    scgkeg_log "rollback: trigger=$rb_trigger iface=$rb_iface requested=${rb_requested}kbit previous=${rb_previous}kbit baseline=$rb_baseline after=$rb_after restore_ok=$rb_restore_ok$rb_partial_token reason=$rb_reason"
+    rb_log_reason="$rb_reason"
+    [ -n "$rb_partial_list" ] && rb_log_reason="$rb_reason; partial: $rb_partial_list"
+    qos_rollback_log "$rb_trigger" "$rb_iface" "$rb_requested" "$rb_previous" "$rb_log_reason" "$rb_baseline" "$rb_after" "$rb_restore_ok" || true
     return 1
 )
 
