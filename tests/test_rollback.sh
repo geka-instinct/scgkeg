@@ -347,4 +347,116 @@ printf 'filter parent ffff: protocol ip pref 999 u32 match u32 0x0 0x0 police ra
 out=$(run_script qos_engine.sh fail-open wlan1 "test orphan" 2>&1) && fail "M16 fail-open reported success with an orphan present" || pass "M16 fail-open reports failure with an orphan present"
 assert_contains "$(cat "$LOG")" "could not be fully cleared" "M16 fail-open message names the uncleared rules"
 
+
+# --- M17: a failed per-device upload apply leaves no node and no rollback ---
+# Layer 1 (5.1) makes the end-to-end sweep path untestable: the wrong-rate
+# marker makes the install land at 1kbit, so verification fails — but
+# apply_device_up deletes the unverified filter itself before returning,
+# so the guarded wrapper sees a kernel state identical to the pre-apply
+# fingerprint (post_up == pre_up) and correctly does no rollback at all:
+# no sweep runs, so step 4 is unreachable in this scenario, and no
+# rollback log is written. Step-4 coverage lives in M18/M19 (direct
+# rollback-sweep calls). The second apply, with the marker disarmed,
+# must then succeed with exactly one node at prio 10 at 128Kbit.
+reset_env
+printf 'qdisc clsact ffff: parent ffff:fff1\n' > "$TC_STATE/ingress.wlan1"
+printf '128' > "$TC_STATE/wrong-rate"
+run_script qos_engine.sh apply-device-up 10.0.0.5 128 wlan1 >/dev/null 2>&1 && fail "M17 apply-device-up with the wrong rate succeeded" || pass "M17 apply-device-up fails when verification fails"
+assert_eq "$(grep -c "pref 10" "$TC_STATE/ingressfilters.wlan1")" "0" "M17 no node remains at prio 10"
+assert_contains "$(cat "$LOG")" "apply failed but the kernel state is unchanged; nothing to roll back" "M17 log says the kernel state is unchanged"
+assert_not_contains "$(cat "$LOG")" "removed the apply's unrecorded upload filter for 10.0.0.5" "M17 no step-4 sweep ran"
+[ ! -f "$STATE/data/qos.rollback.log" ] && pass "M17 no rollback log when the kernel state is unchanged" || fail "M17 a rollback was logged though the kernel state was unchanged"
+rm -f "$TC_STATE/wrong-rate"
+run_script qos_engine.sh apply-device-up 10.0.0.5 128 wlan1 >/dev/null 2>&1 || fail "M17 second apply-device-up failed"
+assert_eq "$(grep -c "pref 10" "$TC_STATE/ingressfilters.wlan1")" "1" "M17 second apply leaves exactly one node at prio 10"
+assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "police rate 128Kbit" "M17 second apply node carries 128Kbit"
+
+# --- M18: the sweep's step 4 must not touch a neighbour --------------------
+# A stale node for the same device at another prio, and a foreign node at
+# the apply's prio with no src match, both survive a direct sweep for
+# 10.0.0.5 at prio 10 — the match is exact-field, prio-constrained and
+# block-tracked (P1-5), so neither node qualifies.
+reset_env
+snap_no_policy apply-device-up
+printf '%s\n' 'filter parent ffff: protocol ip pref 11 u32 match ip src 10.0.0.5/32 police rate 128Kbit burst 3000b drop flowid :1' 'filter parent ffff: protocol ip pref 10 u32 match u32 0x0 0x0 police rate 256Kbit burst 3000b drop flowid :1' > "$TC_STATE/ingressfilters.wlan1"
+run_script qos_engine.sh rollback-sweep apply-device-up wlan1 10.0.0.5 1 "" "" 10 0 1 "" 0 0 >/dev/null 2>&1
+assert_eq "$(grep -c "pref 10" "$TC_STATE/ingressfilters.wlan1")" "1" "M18 foreign node at prio 10 survives"
+assert_eq "$(grep -c "pref 11" "$TC_STATE/ingressfilters.wlan1")" "1" "M18 stale 10.0.0.5 node at prio 11 survives"
+assert_not_contains "$(cat "$LOG")" "removed the apply's unrecorded upload filter for 10.0.0.5" "M18 no step-4 delete is logged"
+# Second half: a live node for a NEIGHBOUR address (10.0.0.10) at prio 11
+# must survive a sweep for 10.0.0.1 at prio 10. The node is planted in
+# the hex print form real tc produces (match <hex>/ffffffff at 12), so
+# the old substring `src 10.0.0.1` matches nothing and this half passes
+# before the fix too — it is a regression guard, not a pre-fix failure.
+reset_env
+snap_no_policy apply-device-up
+printf '%s\n' 'filter parent ffff: protocol ip pref 11 u32 match 0a00000a/ffffffff at 12 police rate 128Kbit burst 3000b drop flowid :1' > "$TC_STATE/ingressfilters.wlan1"
+run_script qos_engine.sh rollback-sweep apply-device-up wlan1 10.0.0.1 1 "" "" 10 0 1 "" 0 0 >/dev/null 2>&1
+assert_eq "$(grep -c "pref 11" "$TC_STATE/ingressfilters.wlan1")" "1" "M18 10.0.0.10 node at prio 11 survives"
+assert_not_contains "$(cat "$LOG")" "removed the apply's unrecorded upload filter for 10.0.0.1" "M18 no step-4 delete is logged for the neighbour"
+
+# M19's snapshot: like snap_no_policy, but the previous upload policy
+# lived on wlan1 (global.up.conf IFACE=wlan1 LIMIT_KPS=256, qos.owner.up
+# iface=wlan1), so a sweep for an apply on wlan2 takes the step-2
+# cross-interface branch.
+snap_prev_up_wlan1() {
+    {
+        printf '# SCGKEG pre-apply snapshot — test fixture\n'
+        printf 'epoch=1\n'
+        printf 'trigger=%s\n' "apply-device-up"
+        printf 'iface=wlan2\n'
+        printf 'requested=128\n'
+        printf '%s\n' '--- global.conf'
+        printf 'ABSENT\n'
+        printf '%s\n' '--- qos.devices'
+        printf 'ABSENT\n'
+        printf '%s\n' '--- global.up.conf'
+        printf 'IFACE=wlan1\n'
+        printf 'LIMIT_KPS=256\n'
+        printf '%s\n' '--- qos.devices.up'
+        printf 'ABSENT\n'
+        printf '%s\n' '--- device.bind'
+        printf 'ABSENT\n'
+        printf '%s\n' '--- qos.owner'
+        printf 'iface=wlan1\n'
+        printf '%s\n' '--- qos.owner.up'
+        printf 'iface=wlan1\n'
+        printf '%s\n' '--- kernel'
+    } > "$STATE/data/qos.snapshot"
+}
+# --- M19: the sweep's step 2 deletes both protocols on a cross-interface apply
+# The snapshot names wlan1 as the previous upload interface; the apply
+# ran on wlan2, so the step-2 branch must delete the apply's node there.
+reset_env
+snap_prev_up_wlan1
+printf '32: wlan2: <BROADCAST,UP>\n' >> "$FIXTURE/links"
+printf 'qdisc clsact ffff: parent ffff:fff1\n' > "$TC_STATE/ingress.wlan2"
+printf '%s\n' 'filter parent ffff: protocol ip pref 10 u32 match ip src 10.0.0.5/32 police rate 128Kbit burst 3000b drop flowid :1' > "$TC_STATE/ingressfilters.wlan2"
+run_script qos_engine.sh rollback-sweep apply-device-up wlan2 10.0.0.5 1 "" "" 10 0 1 "" 0 0 >/dev/null 2>&1
+assert_eq "$(grep -c "pref 10" "$TC_STATE/ingressfilters.wlan2")" "0" "M19 no node remains at prio 10 on wlan2"
+assert_contains "$(cat "$LOG")" "removed the apply's upload filter for 10.0.0.5 from wlan2" "M19 sweep log names the step-2 delete"
+# IPv6-sibling half: both protocols at prio 10 must go — the sweep
+# deletes the whole pref (del_pref), not just the IPv4 node the match
+# found. Before the fix the step-2 delete named only `ip`, so the IPv6
+# sibling survived.
+reset_env
+snap_prev_up_wlan1
+printf '32: wlan2: <BROADCAST,UP>\n' >> "$FIXTURE/links"
+printf 'qdisc clsact ffff: parent ffff:fff1\n' > "$TC_STATE/ingress.wlan2"
+printf '%s\n' 'filter parent ffff: protocol ip pref 10 u32 match ip src 10.0.0.5/32 police rate 128Kbit burst 3000b drop flowid :1' 'filter parent ffff: protocol ipv6 pref 10 u32 match ip6 src 2001:db8::5/128 police rate 128Kbit burst 3000b drop flowid :1' > "$TC_STATE/ingressfilters.wlan2"
+run_script qos_engine.sh rollback-sweep apply-device-up wlan2 10.0.0.5 1 "" "" 10 0 1 "" 0 0 >/dev/null 2>&1
+assert_eq "$(grep -c "pref 10" "$TC_STATE/ingressfilters.wlan2")" "0" "M19 both protocols at prio 10 are gone"
+assert_eq "$(grep -c "protocol ipv6" "$TC_STATE/ingressfilters.wlan2")" "0" "M19 IPv6 sibling at prio 10 is gone"
+assert_contains "$(cat "$LOG")" "removed the apply's upload filter for 10.0.0.5 from wlan2" "M19 sweep log names the step-2 delete"
+# Negative case: the same plant, but the markers show the apply added
+# nothing (pre_up=1, post_up=1) — the sweep must not fire at all.
+reset_env
+snap_prev_up_wlan1
+printf '32: wlan2: <BROADCAST,UP>\n' >> "$FIXTURE/links"
+printf 'qdisc clsact ffff: parent ffff:fff1\n' > "$TC_STATE/ingress.wlan2"
+printf '%s\n' 'filter parent ffff: protocol ip pref 10 u32 match ip src 10.0.0.5/32 police rate 128Kbit burst 3000b drop flowid :1' 'filter parent ffff: protocol ipv6 pref 10 u32 match ip6 src 2001:db8::5/128 police rate 128Kbit burst 3000b drop flowid :1' > "$TC_STATE/ingressfilters.wlan2"
+run_script qos_engine.sh rollback-sweep apply-device-up wlan2 10.0.0.5 1 "" "" 10 1 1 "" 0 0 >/dev/null 2>&1
+assert_eq "$(grep -c "pref 10" "$TC_STATE/ingressfilters.wlan2")" "2" "M19 both nodes survive when the markers show no change"
+assert_not_contains "$(cat "$LOG")" "removed the apply's upload filter for 10.0.0.5 from wlan2" "M19 no step-2 delete is logged"
+
 finish
