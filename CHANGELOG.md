@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- **Rollback no longer fails open on a per-device upload cap, and IPv6 is required only when the policy says it should exist (audit 3.2 residue, fix 7 review).** Three defects from review: the new IPv6 checks asked for a v6 node using the device's *IPv4* address, so they could never match — every capped device was torn down and reinstalled on each supervisor tick with a false WARNING, and any rollback with a per-device cap read as "did not match", took the fail-open path, deleted every rule and left the device with no cap at all while logging "rollback failed". The reconcile's global check also required a v6 node unconditionally, so on a phone where the v6 add fails the IPv4 node was rebuilt every 30 seconds and `reconcile_up_ipv6` never got to retry. Now: a v6 node is required only when the recorded policy says `IPV6=full` (snapshot matching reads the snapshot's own `IPV6=` value), device v6 nodes are matched by the device's recorded v6 addresses in `qos.devices.up.v6` (which the snapshot now carries), a matching IPv4 catch-all keeps the retry path reachable, and the rollback sweep never deletes a filter the restore has just reinstalled from the snapshot. The snapshot match also no longer demands that recorded device filters be gone when there is no global limit. Tests: `tests/test_rollback.sh` M20 proves a rollback with a per-device cap restores the old cap instead of wiping it (132 assertions, previously 124 — the fail-open path had no coverage at all), plus `tests/test_qos.sh` 258 and `tests/test_ipv6.sh` 127.
+
 ### Changed
 
 - **Quota days, the doctor's quota check and the diagnostic bundle stamps are

@@ -204,6 +204,7 @@ qos_snapshot_take() (
         printf 'requested=%s\n' "$snap_requested"
         for snap_pair in "global.conf:$POLICY_FILE" "qos.devices:$DEVICE_FILE" \
             "global.up.conf:$POLICY_UP_FILE" "qos.devices.up:$DEVICE_UP_FILE" \
+            "qos.devices.up.v6:$DEVICE_UP_V6_FILE" \
             "qos.owner:$OWNER_FILE" "qos.owner.up:$OWNER_UP_FILE" \
             "device.bind:$BIND_FILE"; do
             snap_section=${snap_pair%%:*}
@@ -347,9 +348,17 @@ qos_live_matches_snapshot() (
         snap_up_iface=$(qos_snapshot_section global.up.conf 2>/dev/null | "$SCGKEG_SED" -n 's/^IFACE=//p')
         [ -n "$snap_up_rate" ] && [ -n "$snap_up_iface" ] || return 1
         ingress_global_single "$snap_up_iface" "$snap_up_rate" || return 1
-    ingress_global_single "$snap_up_iface" "$snap_up_rate" ipv6 || return 1
+        # A v6 catch-all is required only when the snapshot's own policy says
+        # IPV6=full: a snapshot holding partial-ipv6 records a failed v6 add,
+        # and demanding a node for it made every rollback read as "did not
+        # match" and fail open (review 3.3).
+        snap_up_v6=$(qos_snapshot_section global.up.conf 2>/dev/null | "$SCGKEG_SED" -n 's/^IPV6=//p')
+        if [ "$snap_up_v6" = "full" ]; then
+            ingress_global_single "$snap_up_iface" "$snap_up_rate" ipv6 || return 1
+        fi
         if qos_snapshot_has qos.devices.up; then
             snap_up_devices=$(qos_snapshot_section qos.devices.up 2>/dev/null || true)
+            snap_up_dev_v6=$(qos_snapshot_section qos.devices.up.v6 2>/dev/null || true)
             # shellcheck disable=SC2086
             for up_row in $snap_up_devices; do
                 up_ip=${up_row%%|*}; up_rest=${up_row#*|}
@@ -358,6 +367,12 @@ qos_live_matches_snapshot() (
                 up_if=${up_rest%%|*}
                 [ -n "$up_ip" ] || continue
                 ingress_device_single "$up_if" "$up_prio" "$up_ip" "$up_kbps" || return 1
+                # The v6 siblings are the device's recorded v6 addresses, never
+                # its IPv4 address (review 3.3): a v4 address can never match a
+                # `match ip6 src <addr>/128` node.
+                for up_v6 in $(printf '%s\n' "$snap_up_dev_v6" | "$SCGKEG_AWK" -F'|' -v p="$up_prio" -v f="$up_if" '$3 == p && $4 == f && $1 != "" { print $1 }' 2>/dev/null); do
+                    ingress_device_single "$up_if" "$up_prio" "$up_v6" "$up_kbps" ipv6 || return 1
+                done
             done
         fi
     else
@@ -367,14 +382,24 @@ qos_live_matches_snapshot() (
         # failed apply could have installed one without saving ownership
         # yet; the apply's foreign-filter guard means a node there is
         # ours, not another tool's).
-        snap_up_owner=$(qos_snapshot_section qos.owner.up 2>/dev/null | "$SCGKEG_SED" -n 's/^iface=//p')
-        snap_up_ifaces=$(qos_snapshot_section qos.devices.up 2>/dev/null | "$SCGKEG_AWK" -F'|' '!seen[$4]++ && $4 != "" { print $4 }' 2>/dev/null || true)
+        # Each recorded per-device cap must still be installed: those filters
+        # ARE the previous policy. Demanding they be gone made every
+        # per-device-only rollback read as a mismatch and fail open, wiping the
+        # cap (review 3.3).
+        snap_up_rows=$(qos_snapshot_section qos.devices.up 2>/dev/null || true)
+        snap_up_dev_v6=$(qos_snapshot_section qos.devices.up.v6 2>/dev/null || true)
         # shellcheck disable=SC2086
-        for up_iface in $snap_up_ifaces $snap_up_owner; do
-            [ -n "$up_iface" ] || continue
-            scgkeg_iface_exists "$up_iface" || continue
-            ingress_present "$up_iface" 2>/dev/null || continue
-            ingress_recorded_filters_gone "$up_iface" "$snap_up_owner" || return 1
+        for up_row in $snap_up_rows; do
+            up_ip=${up_row%%|*}; up_rest=${up_row#*|}
+            up_kbps=${up_rest%%|*}; up_rest=${up_rest#*|}
+            up_prio=${up_rest%%|*}; up_rest=${up_rest#*|}
+            up_if=${up_rest%%|*}
+            [ -n "$up_ip" ] || continue
+            scgkeg_iface_exists "$up_if" || continue
+            ingress_device_single "$up_if" "$up_prio" "$up_ip" "$up_kbps" || return 1
+            for up_v6 in $(printf '%s\n' "$snap_up_dev_v6" | "$SCGKEG_AWK" -F'|' -v p="$up_prio" -v f="$up_if" '$3 == p && $4 == f && $1 != "" { print $1 }' 2>/dev/null); do
+                ingress_device_single "$up_if" "$up_prio" "$up_v6" "$up_kbps" ipv6 || return 1
+            done
         done
         if [ -n "$check_iface" ] && scgkeg_iface_exists "$check_iface" && ingress_present "$check_iface" 2>/dev/null; then
             [ "$(scgkeg_ingress_police_count "$check_iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" ip 2>/dev/null || echo 1)" = "0" ] || return 1
@@ -513,7 +538,14 @@ qos_rollback_sweep() (
     if [ "$sw_iface" != "$sw_snap_up" ] && [ -n "$sw_up_prio" ] && scgkeg_iface_exists "$sw_iface" && ingress_present "$sw_iface" 2>/dev/null; then
         if [ "$sw_apply_rc" = "0" ] || [ "${sw_post_up:-0}" -gt "${sw_pre_up:-0}" ] 2>/dev/null; then
             if [ "$sw_trigger" = "apply-device-up" ]; then
-                if scgkeg_ingress_has_ip "$sw_iface" "$sw_up_prio" "$sw_key" ip 2>/dev/null; then
+                # If the snapshot records this device cap and the live filter
+                # now matches that record, the restore reinstalled the previous
+                # policy — sweeping it here would leave the device with no cap
+                # at all (review 3.3, fail-open by sweep).
+                sw_snap_kbps=$(qos_snapshot_section qos.devices.up 2>/dev/null | "$SCGKEG_AWK" -F'|' -v ip="$sw_key" -v p="$sw_up_prio" '$1 == ip && $3 == p { print $2; exit }' 2>/dev/null || true)
+                if [ -n "$sw_snap_kbps" ] && ingress_device_single "$sw_iface" "$sw_up_prio" "$sw_key" "$sw_snap_kbps" 2>/dev/null; then
+                    :
+                elif scgkeg_ingress_has_ip "$sw_iface" "$sw_up_prio" "$sw_key" ip 2>/dev/null; then
                     scgkeg_ingress_del_pref "$sw_iface" "$sw_up_prio" 2>/dev/null || \
                         scgkeg_log "WARNING: rollback sweep could not delete the apply's upload filter for $sw_key at prio $sw_up_prio from $sw_iface — delete it by hand: tc filter del dev $sw_iface ingress pref $sw_up_prio"
                     scgkeg_log "rollback: removed the apply's upload filter for $sw_key from $sw_iface"
@@ -1628,6 +1660,28 @@ install_device_up_filter6() (
     scgkeg_tc filter add dev "$iface" $SCGKEG_INGRESS_PARENT protocol ipv6 \
         prio "$prio" u32 match ip6 src "$address"/128 \
         police rate "${kbps}kbit" burst "$burst" drop 2>"$ERROR_FILE"
+)
+
+# The IPv6 addresses a device's upload cap covers, from its recorded v6 rows
+# (qos.devices.up.v6: addr|kbps|prio|iface|mac|ts). A device with no v6 record
+# is not required to have a v6 node: the v6 add may have failed, or the device
+# may have no global v6 address at all.
+device_up_v6_addrs() (
+    duv_prio="$1"; duv_iface="$2"
+    [ -f "$DEVICE_UP_V6_FILE" ] || exit 0
+    "$SCGKEG_AWK" -F'|' -v p="$duv_prio" -v f="$duv_iface" '$3 == p && $4 == f && $1 != "" { print $1 }' "$DEVICE_UP_V6_FILE" 2>/dev/null
+)
+
+# The whole recorded per-device upload policy for one device: the IPv4 node,
+# plus one IPv6 node per recorded v6 address. Never the IPv4 address as a v6
+# key (review 3.3).
+device_up_matches() (
+    dum_iface="$1"; dum_prio="$2"; dum_addr="$3"; dum_kbps="$4"
+    ingress_device_single "$dum_iface" "$dum_prio" "$dum_addr" "$dum_kbps" || exit 1
+    for dum_v6 in $(device_up_v6_addrs "$dum_prio" "$dum_iface"); do
+        ingress_device_single "$dum_iface" "$dum_prio" "$dum_v6" "$dum_kbps" ipv6 || exit 1
+    done
+    exit 0
 )
 
 # True when the catch-all pref holds exactly one police node of PROTOCOL
@@ -3031,7 +3085,12 @@ reconcile() (
     up_rate=$(scgkeg_get_config "$POLICY_UP_FILE" LIMIT_KPS 2>/dev/null || true)
     up_iface=$(scgkeg_get_config "$POLICY_UP_FILE" IFACE 2>/dev/null || true)
     if [ -n "$up_rate" ] && [ "$up_iface" = "$active" ]; then
-        if ingress_global_matches "$active" "$up_rate" && ingress_global_matches "$active" "$up_rate" ipv6; then
+        # A matching IPv4 catch-all means the policy is installed: the IPv6
+        # half is reconcile_up_ipv6's job (it retries once per boot), so a
+        # missing v6 node must not send this down the full re-apply path —
+        # that churned the IPv4 node every tick and made the retry
+        # unreachable (review 3.3).
+        if ingress_global_matches "$active" "$up_rate"; then
             clear_limit_lost upload
             reconcile_up_ipv6 "$active" "$up_rate"
         elif apply_global_up "$up_rate" "$active" >/dev/null 2>&1; then
@@ -3058,14 +3117,14 @@ reconcile() (
             [ -n "$dip" ] || continue
             [ -n "$dprio" ] || continue
             [ "$dif" = "$active" ] || continue
-            ingress_device_single "$active" "$dprio" "$dip" "$dkbps" && continue
+            device_up_matches "$active" "$dprio" "$dip" "$dkbps" && continue
             ingress_present "$active" || ingress_ensure_qdisc "$active" >/dev/null 2>&1 || continue
             burst=$(scgkeg_police_burst_bytes "$dkbps")
             # Delete-then-add, like every other upload install: a bare
             # `filter replace` stacks a new node per repair cycle.
             scgkeg_ingress_del "$active" "$dprio" 2>/dev/null || true
             install_device_up_filter "$active" "$dprio" "$dip" "$dkbps" "$burst" 2>/dev/null || continue
-            if ingress_device_single "$active" "$dprio" "$dip" "$dkbps"; then
+            if device_up_matches "$active" "$dprio" "$dip" "$dkbps"; then
                 scgkeg_log "device upload policy restored: ip=$dip prio=$dprio rate=${dkbps}kps iface=$active"
             else
                 scgkeg_log "WARNING: device upload policy for $dip could not be restored on $active"

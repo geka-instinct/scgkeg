@@ -487,4 +487,23 @@ up6_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && up6_count=$(grep -c "pro
 assert_eq "$up6_count" "0" "M20 IPv6 catch-all still missing after the failed restore"
 pass "M20: lost IPv6 catch-all fails the live-check (restore_ok=0)"
 
+# --- M21: a rollback with a per-device upload cap restores it, never fails open
+# The snapshot's per-device rows must be matched against the device's own
+# addresses: with the IPv4 address used as the IPv6 key the live state never
+# matched, the rollback took the fail-open path, deleted every rule and left
+# the device with no cap at all while logging "rollback failed" (review 3.3).
+reset_env
+run_script qos_engine.sh apply-device-up 192.168.43.5 128 wlan1 >/dev/null 2>&1 || fail "M21 setup apply-device-up failed"
+dprio20=$(sed -n '1s/^[^|]*|[^|]*|\([^|]*\)|.*/\1/p' "$STATE/data/qos.devices.up")
+[ -n "$dprio20" ] || fail "M21 no device upload record"
+ping_seq pass pass fail fail pass
+run_script qos_engine.sh apply-device-up 192.168.43.5 512 wlan1 >/dev/null 2>&1 && fail "M21 apply succeeded despite the post-apply connectivity failure" || pass "M21 apply fails when connectivity breaks after it"
+assert_eq "$(grep -c "pref $dprio20" "$TC_STATE/ingressfilters.wlan1")" "1" "M21 the device cap survives the rollback as one node"
+assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "police rate 128Kbit" "M21 the device cap is back at its old 128Kbit"
+assert_contains "$(cat "$STATE/data/qos.devices.up")" "|128|" "M21 the device record is restored to 128"
+assert_contains "$(cat "$LOG")" "restore_ok=1" "M21 the rollback restored the previous policy"
+assert_not_contains "$(cat "$LOG")" "rollback failed" "M21 the rollback did not report a failure"
+assert_not_contains "$(cat "$LOG")" "fail-open" "M21 the rollback did not fail open"
+assert_not_contains "$(cat "$LOG")" "FAIL-OPEN" "M21 no fail-open marker in the log"
+
 finish
