@@ -1656,6 +1656,22 @@ scgkeg_probe_signature() {
     printf '%s|%s|%s|%s\n' "$_sg_iface" "$_sg_pref" "$_sg_kbps" "$_sg_devices"
 }
 
+# Estimated delivered bytes from a police counter triple (Branch S, fix #4):
+# seen bytes minus dropped packets at the mean passed-packet size. Guards:
+# never below 0, never above the seen bytes; dropped=0 or no passed
+# packets means the seen bytes exactly. $1 = seen bytes, $2 = dropped
+# packets, $3 = passed packets.
+scgkeg_let_through() {
+    "$SCGKEG_AWK" -v seen="${1:-0}" -v drops="${2:-0}" -v pkts="${3:-0}" 'BEGIN {
+        delivered = seen + 0
+        if (drops + 0 > 0 && pkts + 0 > 0) {
+            delivered = int(seen - drops * (seen / pkts))
+            if (delivered < 0) delivered = 0
+            if (delivered > seen) delivered = seen
+        }
+        print delivered
+    }'
+}
 # U2 (Phase 1: Universal Discovery Engine) — the honest one-line
 # rendering of the configured upload limit, from the probe verdict in
 # data/offload.probe (U1). $1 is the hotspot interface (may be empty;
