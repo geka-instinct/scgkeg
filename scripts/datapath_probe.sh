@@ -101,6 +101,10 @@ RUNNING_FILE="$SCGKEG_RUN_DIR/offload.probe.running"
 # No verdict from a window that saw less than this much interface RX.
 # Same constant as proof.sh's no-traffic line.
 MIN_TRAFFIC_BYTES=20000
+# How often the supervisor may re-probe per-device caps, and the window it
+# measures. Long on purpose: each run rewrites the state file.
+DEVICE_PROBE_SECONDS=600
+DEVICE_PROBE_WINDOW=10
 # An inconclusive result is retried at most this often by the supervisor.
 AUTO_RETRY_SECONDS=300
 
@@ -301,6 +305,12 @@ probe_inconclusive() {
     return 2
 }
 
+# Per-device mode: caps exist per device and there is no global limit, so the
+# global pref has nothing to measure (audit 3.2).
+devices_mode() {
+    [ ! -s "$SCGKEG_DATA_DIR/global.up.conf" ] && [ -s "$DEVICE_UP_FILE" ]
+}
+
 # Per-device upload caps (audit 3.2). A per-device police cannot be turned
 # into a fraction: interface RX is every client's upload, and the device's
 # own Sent compared to itself is 100% by construction. What is readable is
@@ -384,7 +394,9 @@ probe_devices_cmd() {
                                 _pd_db=0; _pd_dp=0; _pd_dd=0
                             elif [ "$_pd_db" -eq 0 ] && [ "$_pd_dp" -eq 0 ]; then
                                 _pd_state="idle"
-                            elif [ "$_pd_dd" -gt 0 ]; then
+                            elif [ "$_pd_dd" -ge 10 ] && [ $((_pd_dd * 20)) -ge "$_pd_dp" ] 2>/dev/null; then
+                                # Same rule as the global verdict: a drop or two
+                                # is not active limiting (audit 3.2, defect d).
                                 _pd_state="limiting"
                             else
                                 _pd_state="not-limiting"
@@ -637,6 +649,19 @@ auto_cmd() {
         _au_clients=$("$SCGKEG_WC" -l < "$SCGKEG_DATA_DIR/clients.snapshot" 2>/dev/null | "$SCGKEG_TR" -d ' ')
     fi
     [ "${_au_clients:-0}" -gt 0 ] 2>/dev/null || return 0
+    # Per-device mode has no global verdict to consult, so it gets its own
+    # freshness record and its own interval: without this the supervisor would
+    # probe (and flash-write the state file) on every tick (audit 3.2, defect b).
+    if devices_mode; then
+        _au_last=$(tail -n 1 "$DEVICE_PROBE_FILE" 2>/dev/null | "$SCGKEG_AWK" -F'|' '{ print $8 }')
+        _au_now=$(scgkeg_now)
+        if scgkeg_valid_uint "$_au_last" && scgkeg_valid_uint "$_au_now" && \
+            [ $((_au_now - _au_last)) -lt "$DEVICE_PROBE_SECONDS" ] 2>/dev/null; then
+            return 0
+        fi
+        probe_devices_cmd "$DEVICE_PROBE_WINDOW" >/dev/null 2>&1 || true
+        return 0
+    fi
     _au_pref=$(probe_pref "")
     _au_signature=$(probe_signature "$_au_iface" "$_au_pref")
     if [ -f "$PROBE_FILE" ]; then
@@ -661,6 +686,19 @@ auto_cmd() {
 }
 
 show_cmd() {
+    # Per-device mode keeps its state in its own file, so show must read that
+    # one; reading only offload.probe said "no result yet" after a good probe
+    # (audit 3.2, defect c).
+    if devices_mode; then
+        if [ ! -s "$DEVICE_PROBE_FILE" ]; then
+            printf 'Per-device upload probe: no result yet — run: sh %s probe\n' "$0"
+            printf 'Generate client traffic first (a speed test on the device), or wait for the supervisor to probe.\n'
+            return 0
+        fi
+        printf 'Per-device upload probe result (addr|prio|kbps|bytes|pkts|dropped|state|ts):\n'
+        "$SCGKEG_CAT" "$DEVICE_PROBE_FILE" 2>/dev/null
+        return 0
+    fi
     if [ ! -f "$PROBE_FILE" ]; then
         printf 'Upload probe: no result yet — run: sh %s probe\n' "$0"
         printf 'Generate client traffic first (a speed test on a client), or wait for the supervisor to probe after a limit is applied.\n'

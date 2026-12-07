@@ -387,4 +387,52 @@ out=$(run_script datapath_probe.sh probe "" 1 2>&1); rc=$?
 assert_contains "$out" "no police node at pref $dprio" "per-device missing: names the missing node"
 assert_contains "$(cat "$D/offload.probe.devices" 2>/dev/null)" "|missing|" "per-device missing: state recorded"
 
+# show must read the device file, not offload.probe (defect c).
+set_police "$dprio" 900000 300 50
+out=$(run_script datapath_probe.sh show 2>&1); rc=$?
+assert_eq "$rc" "0" "per-device show: exits 0"
+assert_contains "$out" "Per-device upload probe result" "per-device show: names the device result"
+assert_contains "$out" "192.168.43.5" "per-device show: shows the device line"
+assert_not_contains "$out" "no result yet" "per-device show: does not claim there is no result"
+
+# auto must not re-probe on every tick, and must still probe when stale
+# (defect b). The freshness record is the ts field of the device file.
+printf '192.168.43.5|%s|128|1|1|0|not-limiting|%s\n' "$dprio" "$(date +%s)" > "$D/offload.probe.devices"
+before=$(cat "$D/offload.probe.devices")
+printf '1\n' > "$D/clients.snapshot"
+out=$(run_script datapath_probe.sh auto 2>&1); rc=$?
+assert_eq "$rc" "0" "per-device auto: exits 0"
+assert_eq "$(cat "$D/offload.probe.devices")" "$before" "per-device auto: fresh state is not re-probed"
+printf '192.168.43.5|%s|128|1|1|0|not-limiting|1\n' "$dprio" > "$D/offload.probe.devices"
+set_police "$dprio" 900000 300 50
+out=$(run_script datapath_probe.sh auto 2>&1); rc=$?
+assert_eq "$rc" "0" "per-device auto stale: exits 0"
+new_ts=$(tail -n 1 "$D/offload.probe.devices" | cut -d'|' -f8)
+[ -n "$new_ts" ] && [ "$new_ts" -gt 1 ] 2>/dev/null && pass "per-device auto stale: re-probes and refreshes the state" \
+    || fail "per-device auto stale: did not re-probe a stale state (ts=$new_ts)"
+
+# show must read the device file, not offload.probe (defect c).
+set_police "$dprio" 900000 300 50
+out=$(run_script datapath_probe.sh show 2>&1); rc=$?
+assert_eq "$rc" "0" "per-device show: exits 0"
+assert_contains "$out" "Per-device upload probe result" "per-device show: names the device result"
+assert_contains "$out" "192.168.43.5" "per-device show: shows the device line"
+assert_not_contains "$out" "no result yet" "per-device show: does not claim there is no result"
+
+# auto must not re-probe on every tick, and must still probe when stale
+# (defect b). The freshness record is the ts field of the device file.
+printf '192.168.43.5|%s|128|1|1|0|not-limiting|%s\n' "$dprio" "$(date +%s)" > "$D/offload.probe.devices"
+before=$(cat "$D/offload.probe.devices")
+printf '1\n' > "$D/clients.snapshot"
+out=$(run_script datapath_probe.sh auto 2>&1); rc=$?
+assert_eq "$rc" "0" "per-device auto: exits 0"
+assert_eq "$(cat "$D/offload.probe.devices")" "$before" "per-device auto: fresh state is not re-probed"
+printf '192.168.43.5|%s|128|1|1|0|not-limiting|1\n' "$dprio" > "$D/offload.probe.devices"
+set_police "$dprio" 900000 300 50
+out=$(run_script datapath_probe.sh auto 2>&1); rc=$?
+assert_eq "$rc" "0" "per-device auto stale: exits 0"
+new_ts=$(tail -n 1 "$D/offload.probe.devices" | cut -d'|' -f8)
+[ -n "$new_ts" ] && [ "$new_ts" -gt 1 ] 2>/dev/null && pass "per-device auto stale: re-probes and refreshes the state" \
+    || fail "per-device auto stale: did not re-probe a stale state (ts=$new_ts)"
+
 finish

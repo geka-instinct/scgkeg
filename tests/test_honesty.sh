@@ -150,11 +150,12 @@ assert_eq "$(wc -l < "$D/qos.devices.up" | tr -d ' ')" "1" "one per-device uploa
 write_probe bypassed 10 100000 1000000 "wlan1|999|none|1" "" 0 none
 line=$(up_line)
 assert_contains "$line" "<none> (per-device limits only)" "per-device-only: no global limit, honestly labelled"
-assert_contains "$line" "NOT enforced (bypassed)" "per-device-only: the same verdict applies to the upload path"
+assert_contains "$line" "not measured yet" "per-device-only: says not measured, never the stale global verdict"
+assert_not_contains "$line" "NOT enforced (bypassed)" "per-device-only: a verdict about a global policy is not presented"
 
-# --- doctor (per-device only, stale, historical) ---------------------------
+# --- doctor (per-device only, not measured yet) ---------------------------
 doc=$(run_script doctor.sh 2>&1 || true)
-assert_contains "$doc" "WARN upload-probe: bypassed — no global limit (per-device only) — NOT enforced" "doctor per-device: verdict without inventing a global rate"
+assert_contains "$doc" "per-device caps only — not measured yet" "doctor per-device: reachable with no offload.probe (defect a)"
 
 # --- per-device state lines (audit 3.2) ------------------------------------
 # A per-device cap is read from its own police as a state: node, rate, whether
@@ -179,7 +180,7 @@ rm -f "$D/offload.probe.devices"
 
 write_probe enforced 90 900000 1000000 "wlan1|999|256|0" "" 0 none
 doc=$(run_script doctor.sh 2>&1 || true)
-assert_contains "$doc" "WARN upload-probe: stale probe result" "doctor stale: old verdict not presented as current"
+assert_contains "$doc" "per-device caps only — not measured yet" "doctor per-device: an old global verdict is not presented as current"
 
 # No limit installed: the last verdict is history, not the current state.
 rm -f "$D/global.up.conf" "$D/qos.devices.up"
