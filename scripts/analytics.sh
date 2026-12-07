@@ -161,13 +161,21 @@ add_to_devices_daily() {
 # Best-effort by design: it never fails the interface sample, and a device
 # with no counters (no limit, BusyBox tc) simply has no per-device row.
 # Deltas are taken against run/analytics.devices.last
-# (mac|dl_class|dl_bytes|up_prio|up_bytes|up_drops). A counter that went
-# backwards — a qdisc rebuild zeroes the counters — or a class/prio that
-# changed re-baselines that direction instead of counting as negative
-# usage or a huge jump. A MAC whose bind row is gone (limit removed) drops
-# out of the last file; a MAC whose bind row survives but whose class or
-# filter is temporarily absent keeps its baseline row, so the next sample
-# after the class returns re-baselines instead of jumping.
+# (mac|dl_class|dl_bytes|up_prio|up_bytes|up_drops). A download counter
+# that went backwards — a qdisc rebuild zeroes the counters — or a
+# class/prio that changed re-baselines that direction instead of
+# counting as negative usage or a huge jump. The upload counter is
+# different: up_bytes is the COMPUTED let-through estimate (Sent minus
+# dropped packets at the mean packet size), and that estimate is not
+# monotonic — a burst of drops can lower it while the raw Sent counter
+# still rises. So a nonzero dip in up_bytes is estimator noise, not a
+# rebuild: delta 0 and the old baseline is kept, so the recovery is not
+# counted as new usage. Only a prio change or a reset of up_bytes to
+# zero re-baselines the upload direction. A MAC whose bind row is gone
+# (limit removed) drops out of the last file; a MAC whose bind row
+# survives but whose class or filter is temporarily absent keeps its
+# baseline row, so the next sample after the class returns re-baselines
+# instead of jumping.
 sample_devices() {
     iface="$1"
     [ -f "$QOS_ENGINE" ] || return 1
@@ -216,6 +224,21 @@ PREV_EOF
                 up_delta=$((up_bytes - prev_up_bytes))
                 if scgkeg_valid_uint "$prev_up_drops" && [ "$up_drops" -ge "$prev_up_drops" ]; then
                     drops_delta=$((up_drops - prev_up_drops))
+                fi
+            elif [ "$up_prio" = "$prev_up_prio" ] && scgkeg_valid_uint "$prev_up_bytes" \
+                && [ "$up_bytes" -gt 0 ] && [ "$up_bytes" -lt "$prev_up_bytes" ]; then
+                # Computed up_bytes dipped without resetting: the
+                # let-through estimate is not monotonic (a burst of drops
+                # can lower it while raw Sent still rises), so this is
+                # estimator noise, not a rebuild. Delta 0, and keep the
+                # old baseline: adopting the dipped value would count the
+                # recovery as new usage. Only a prio change or a reset to
+                # zero re-baselines (Theodorus, PR #33 review). The drops
+                # baseline is kept with it, so the drops that arrived with
+                # the dip are still counted when the bytes recover.
+                up_bytes="$prev_up_bytes"
+                if scgkeg_valid_uint "$prev_up_drops"; then
+                    up_drops="$prev_up_drops"
                 fi
             fi
             # Otherwise the filter was rebuilt or replaced: re-baseline, delta 0.
