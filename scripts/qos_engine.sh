@@ -102,6 +102,8 @@ DEVICE_V6_FILE="$SCGKEG_DATA_DIR/qos.devices.v6"
 DEVICE_UP_V6_FILE="$SCGKEG_DATA_DIR/qos.devices.up.v6"
 OWNER_FILE="$SCGKEG_DATA_DIR/qos.owner"
 ERROR_FILE="$SCGKEG_DATA_DIR/qos.error"
+# Why the last IPv6 upload catch-all add failed (kept past clear_error).
+UP_V6_ERROR_FILE="$SCGKEG_DATA_DIR/qos.upload-ipv6.error"
 # Pre-apply snapshot (V2-N4): the policy in force immediately before the
 # apply that is running, so a failed apply can be rolled back to it.
 SNAPSHOT_FILE="$SCGKEG_DATA_DIR/qos.snapshot"
@@ -1743,10 +1745,25 @@ apply_global_up() (
         scgkeg_ingress_del "$iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" ipv6 2>/dev/null || true
         if install_global_up_filter6 "$iface" "$kbps" "$burst" && ingress_global_single "$iface" "$kbps" ipv6; then
             up_v6=full
+            "$SCGKEG_RM" -f "$UP_V6_ERROR_FILE" 2>/dev/null || true
         else
+            # Keep tc's own words before anything clears them: ERROR_FILE
+            # holds the stderr of the failed add, and clear_error below
+            # removes it. Diagnostics only, no behaviour change.
+            v6_reason=$("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null | "$SCGKEG_TR" '\n' ' ' | "$SCGKEG_CUT" -c1-200)
+            [ -n "$v6_reason" ] || v6_reason="no tc error output (add returned success or read-back found no single ipv6 node)"
+            scgkeg_set_ingress_parent "$iface"
+            # shellcheck disable=SC2086
+            v6_listing=$(scgkeg_tc filter show dev "$iface" $SCGKEG_INGRESS_PARENT 2>&1 | "$SCGKEG_HEAD" -n 40)
             scgkeg_ingress_del "$iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" ipv6 2>/dev/null || true
             up_v6=partial-ipv6
-            scgkeg_log "WARNING: IPv6 upload catch-all could not be installed on $iface; global upload is IPv4-only"
+            scgkeg_log "WARNING: IPv6 upload catch-all could not be installed on $iface; global upload is IPv4-only (tc: $v6_reason)"
+            scgkeg_atomic_write "$UP_V6_ERROR_FILE" "iface=$iface
+rate_kbps=$kbps
+ts=$(scgkeg_now)
+tc_error=$v6_reason
+ingress_filters_at_failure:
+$v6_listing" 2>/dev/null || true
         fi
     else
         [ "$?" = "1" ] && up_v6=unsupported || up_v6=unknown

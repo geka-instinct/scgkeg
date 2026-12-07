@@ -279,6 +279,9 @@ diag_run "connectivity test" "$SCGKEG_SH" "$SCGKEG_ROOT/scripts/connectivity.sh"
 # V2-K: the "limit lost" events are also in the data-file dump above, but a
 # named section is what a reader greps for when a limit vanished.
 diag_file "limit lost events" "$SCGKEG_DATA_DIR/qos.events"
+# Why the IPv6 upload catch-all could not be installed, with the ingress
+# filter list at that moment (named so it is the first thing to grep).
+diag_file "IPv6 upload install failure" "$SCGKEG_DATA_DIR/qos.upload-ipv6.error"
 
 diag_section "Hardware offload and traffic proof"
 diag_run "offload status" "$SCGKEG_SH" "$SCGKEG_ROOT/scripts/offload.sh" status
