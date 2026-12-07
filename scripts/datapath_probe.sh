@@ -260,7 +260,8 @@ probe_write_state() {
     # $1 verdict, $2 reason, $3 iface, $4 upstream, $5 pref, $6 window,
     # $7 police_bytes, $8 iface_rx_bytes, $9 upstream_bytes,
     # ${10} police_dropped, ${11} police_nodes, ${12} fraction_percent,
-    # ${13} soc, ${14} configured_kbps, ${15} ipv6_caveat, ${16} signature
+    # ${13} soc, ${14} configured_kbps, ${15} ipv6_caveat, ${16} signature,
+    # ${17} police_pkts
     _ws_content="verdict=$1
 reason=$2
 iface=$3
@@ -277,6 +278,7 @@ soc=${13}
 configured_kbps=${14}
 ipv6_caveat=${15}
 signature=${16}
+police_pkts=${17}
 ts=$(scgkeg_now)"
     scgkeg_atomic_write "$PROBE_FILE" "$_ws_content"
 }
@@ -426,7 +428,7 @@ probe_cmd() {
 
     probe_write_state "$_pc_verdict" "$_pc_reason" "$_pc_iface" "$_pc_upstream" "$_pc_pref" "$_pc_window" \
         "$_pc_a" "$_pc_b" "$_pc_c" "$_pc_d" "$_pc_nodes" "$_pc_fraction" \
-        "$_pc_soc" "$_pc_kbps" "$_pc_ipv6" "$_pc_signature"
+        "$_pc_soc" "$_pc_kbps" "$_pc_ipv6" "$_pc_signature" "$_pc_p"
     scgkeg_log "upload probe: $_pc_verdict (police +${_pc_a}B of interface +${_pc_b}B = ${_pc_fraction}%, pref $_pc_pref, ${_pc_window}s)"
     printf 'Upload probe: %s\n' "$_pc_verdict"
     printf 'Hotspot interface: %s (police pref %s, %ss window)\n' "$_pc_iface" "$_pc_pref" "$_pc_window"
