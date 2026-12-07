@@ -2475,7 +2475,8 @@ apply_device_up() (
             ;;
         unsupported) printf 'Applied upload limit: %skbit/s for %s on %s (police prio %s; IPv6 unsupported by this tc/kernel — IPv4 only)\n' "$kbps" "$address" "$iface" "$prio" ;;
         unknown) printf 'Applied upload limit: %skbit/s for %s on %s (police prio %s; IPv6 capability unknown — IPv4 only)\n' "$kbps" "$address" "$iface" "$prio" ;;
-        *) printf 'Applied upload limit: %skbit/s for %s on %s (police prio %s)\n' "$kbps" "$address" "$iface" "$prio" ;;
+        none) printf 'Applied upload limit: %skbit/s for %s on %s (police prio %s; IPv4 only — no IPv6 address is recorded for this device, so its IPv6 upload is not limited)\n' "$kbps" "$address" "$iface" "$prio" ;;
+        *) printf 'Applied upload limit: %skbit/s for %s on %s (police prio %s; IPv6 upload not confirmed — see status)\n' "$kbps" "$address" "$iface" "$prio" ;;
     esac
     return 0
 )

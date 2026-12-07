@@ -589,8 +589,9 @@ assert_contains "$(cat "$STATE/data/qos.events" 2>/dev/null)" "device-policy-los
 
 # --- reconcile restores a per-device upload filter that disappeared ----
 # (V2-B: reconcile used to repair only download policies.)
-run_script qos_engine.sh apply-device-up 192.168.43.9 128 wlan1 >/dev/null 2>&1
+out=$(run_script qos_engine.sh apply-device-up 192.168.43.9 128 wlan1 2>&1)
 assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "192.168.43.9" "device upload filter installed"
+assert_contains "$out" "IPv4 only — no IPv6 address is recorded for this device, so its IPv6 upload is not limited" "a device with no IPv6 address says its IPv6 upload is not limited"
 grep -v "192.168.43.9" "$TC_STATE/ingressfilters.wlan1" > "$TC_STATE/f.new" 2>/dev/null; mv "$TC_STATE/f.new" "$TC_STATE/ingressfilters.wlan1"
 rm -f "$SCGKEG_LOG_FILE"
 run_script qos_engine.sh reconcile >/dev/null 2>&1
