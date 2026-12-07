@@ -463,10 +463,7 @@ as the other state files) against the last sample in
 up_drops`). A counter that went backwards — a qdisc rebuild zeroes the
 counters — or a class/prio that changed re-baselines that direction instead
 of counting as negative usage or a huge jump. `up_drops` is the packet count
-the police dropped. Sent bytes are taken as the bytes the police let through
-and drops are reported separately, never added to usage; this reading of the
-police counters must be confirmed on-device against a known upload (see the
-V2-A PR's verification list).
+the police dropped. Sent bytes are the bytes the police saw (the offered upload), not the bytes it let through — confirmed on-device 2026-12-07 by the loopback police test (fix #4 design §3). `up_bytes` is therefore the estimated delivered bytes: Sent minus dropped packets at the mean packet size, clamped to [0, Sent]. The estimate is biased slightly up, because dropped packets skew larger than passed ones, so the subtraction is too small; that is the safe direction for a quota (it can only over-count usage slightly, never under-count it). `up_drops` is the packet count the police dropped, reported separately and never added to usage.
 The catch-all upload slot (pref 999) and netd's BPF slots (pref 2/3) are
 outside the per-device range and never produce a row. With only BusyBox tc
 there are no class counters, so `device-counters` prints a warning and no
@@ -653,8 +650,10 @@ Decisions that follow from it:
   policy, because a user may cap only one direction. Reconcile only acts on
   drift, so a matching policy costs no `tc` calls and no flash writes.
 - **Drops are counted by the kernel.** `tc -s filter show dev <if> ingress`
-  reports dropped packets and bytes per slot, which is the raw material for
+  reports dropped packets per slot (there is no dropped-bytes field — only a dropped-packet count), which is the raw material for
   per-device upload accounting in a later version.
+
+**Probe verdict.** `scripts/datapath_probe.sh` judges whether the installed upload police actually sees the client upload, by comparing police Sent bytes against hotspot interface RX bytes over a window: `enforced` (police sees ≥80%), `bypassed` (<50%), `partial` (50–80%), or `inconclusive` (idle traffic or a counter reset). The fraction is the share of the upload the police SAW, not the share it let through — confirmed on-device 2026-12-07 (Branch S, fix #4). An `enforced` verdict carries a reason: `rate-limited` when the dropped-packet count shows the police is actively limiting, else `not-exceeded`. When an IPv6 client is connected, a `bypassed` reading is withheld to `partial`, because the interface RX counter mixes IPv6 traffic the IPv4 police never sees.
 
 IFB-based shaping is the upgrade path if drop-on-excess turns out to be too
 harsh on a device: it needs `modprobe ifb` (or a built-in `ifb` driver) and a
