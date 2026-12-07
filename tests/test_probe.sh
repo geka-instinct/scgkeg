@@ -245,17 +245,22 @@ assert_eq "$(probe_value verdict)" "enforced" "no upstream counters: state verdi
 assert_eq "$(probe_value upstream_bytes)" "" "no upstream counters: C recorded empty"
 assert_contains "$out" "Upstream egress: unavailable" "no upstream counters: says so"
 
-# IPv6 node present: with an IPv6 client and bypassed numbers (10%),
-# the verdict is bypassed, not partial — the IPv6 traffic is policed by
-# the IPv6 node at the same pref, so the caveat does not fire.
-printf '192.168.43.5|aa:bb:cc:dd:ee:01|REACHABLE|wlan1|ipv4\n2001:db8::5|aa:bb:cc:dd:ee:01|REACHABLE|wlan1|ipv6\n' \
-    > "$D/clients.snapshot"
-set_police 999 0 0; set_link 0 0; set_upstream 0
-( sleep 1; set_police 999 100000 500; set_link 0 1000000; set_upstream 420000 ) &
+# IPv6 node present: with an IPv6 client and an IPv6 node at the same
+# pref, A aggregates the IPv4 and IPv6 police Sent together (caveat
+# decision, solution 1). IPv4 alone would read bypassed (100000 of
+# 1000000 = 10%), but the IPv6 node saw 800000 more, so the fraction
+# is 90% and the verdict is enforced — and the caveat does not fire.
+# The per-protocol rows are written directly: set_police writes one
+# shared row, which the mock attributes to the IPv4 node only.
+printf '192.168.43.5|aa:bb:cc:dd:ee:01|REACHABLE|wlan1|ipv4\n2001:db8::5|aa:bb:cc:dd:ee:01|REACHABLE|wlan1|ipv6\n' > "$D/clients.snapshot"
+printf '999 ip 0 0 0\n999 ipv6 0 0 0\n' > "$TC_STATE/ingressfilterstats.wlan1"
+set_link 0 0; set_upstream 0
+( sleep 1; printf '999 ip 100000 67 0\n999 ipv6 800000 533 0\n' > "$TC_STATE/ingressfilterstats.wlan1"; set_link 0 1000000; set_upstream 420000 ) &
 out=$(run_script datapath_probe.sh probe 999 2 2>&1); rc=$?; wait
-assert_eq "$rc" "1" "IPv6 node present: probe exits 1"
-assert_eq "$(probe_value verdict)" "bypassed" "IPv6 node present: bypassed numbers stay bypassed with an IPv6 node"
-assert_eq "$(probe_value fraction_percent)" "10" "IPv6 node present: fraction recorded"
+assert_eq "$rc" "0" "IPv6 node present: probe exits 0"
+assert_eq "$(probe_value verdict)" "enforced" "IPv6 node present: aggregated IPv4+IPv6 Sent is enforced"
+assert_eq "$(probe_value police_bytes)" "900000" "IPv6 node present: A sums both protocols"
+assert_eq "$(probe_value fraction_percent)" "90" "IPv6 node present: fraction from aggregated A"
 assert_eq "$(probe_value ipv6_caveat)" "0" "IPv6 node present: no caveat"
 # IPv6 node missing: drop the IPv6 sibling at pref 999. Now the same
 # client makes the caveat fire, and the guard withholds bypassed.
