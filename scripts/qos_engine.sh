@@ -372,7 +372,15 @@ qos_live_snapshot_state() (
         snap_up_rate=$(qos_snapshot_section global.up.conf 2>/dev/null | "$SCGKEG_SED" -n 's/^LIMIT_KPS=//p')
         snap_up_iface=$(qos_snapshot_section global.up.conf 2>/dev/null | "$SCGKEG_SED" -n 's/^IFACE=//p')
         [ -n "$snap_up_rate" ] && [ -n "$snap_up_iface" ] || return 1
-        ingress_global_single "$snap_up_iface" "$snap_up_rate" || return 1
+        if ! scgkeg_iface_exists "$snap_up_iface"; then
+            # The interface the recorded policy lived on is gone: the policy
+            # cannot be verified either way. That is a named coverage fact,
+            # never a silent pass and never a reason to clear the rules that
+            # are still in place on another interface.
+            st_v6_gap "$st_partial_file" "global(upload,iface-missing)" || return 1
+            snap_up_iface=""
+        fi
+        [ -z "$snap_up_iface" ] || ingress_global_single "$snap_up_iface" "$snap_up_rate" || return 1
         # A v6 catch-all is required only when the snapshot's own policy says
         # IPV6=full: a snapshot holding partial-ipv6 records a failed v6 add,
         # and demanding a node for it made every rollback read as "did not
@@ -392,6 +400,13 @@ qos_live_snapshot_state() (
                 up_prio=${up_rest%%|*}; up_rest=${up_rest#*|}
                 up_if=${up_rest%%|*}
                 [ -n "$up_ip" ] || continue
+                if ! scgkeg_iface_exists "$up_if"; then
+                    # A recorded device row whose interface is gone: the same
+                    # named coverage fact as the global branch, not a silent
+                    # skip and not a reason to clear the rules that remain.
+                    st_v6_gap "$st_partial_file" "$up_ip(upload,iface-missing)" || return 1
+                    continue
+                fi
                 ingress_device_single "$up_if" "$up_prio" "$up_ip" "$up_kbps" || return 1
                 # The v6 siblings are the device's recorded v6 addresses, never
                 # its IPv4 address (review 3.3): a v4 address can never match a
@@ -422,7 +437,12 @@ qos_live_snapshot_state() (
             up_prio=${up_rest%%|*}; up_rest=${up_rest#*|}
             up_if=${up_rest%%|*}
             [ -n "$up_ip" ] || continue
-            scgkeg_iface_exists "$up_if" || continue
+            if ! scgkeg_iface_exists "$up_if"; then
+                # Same condition as the global branch above: name it, do not
+                # skip it silently, and do not fail the restore over it.
+                st_v6_gap "$st_partial_file" "$up_ip(upload,iface-missing)" || return 1
+                continue
+            fi
             ingress_device_single "$up_if" "$up_prio" "$up_ip" "$up_kbps" || return 1
             for up_v6 in $(printf '%s\n' "$snap_up_dev_v6" | "$SCGKEG_AWK" -F'|' -v p="$up_prio" -v f="$up_if" '$3 == p && $4 == f && $1 != "" { print $1 }' 2>/dev/null); do
                 ingress_device_single "$up_if" "$up_prio" "$up_v6" "$up_kbps" ipv6 || \

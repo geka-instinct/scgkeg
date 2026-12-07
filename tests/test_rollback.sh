@@ -578,4 +578,28 @@ assert_not_contains "$(cat "$LOG")" "restore_ok=1" "M24 a partial restore is not
 assert_contains "$(cat "$LOG")" "restore_ok=partial" "M24 the rollback reports the partial restore"
 pass "M24: a v6 node that cannot be reinstalled stays partial and keeps the IPv4 rules"
 
+# --- M26: a recorded row whose interface is gone is named, not skipped ------
+# A per-device upload row can outlive its interface (the hotspot moved, the
+# device's row still names wlan1). The live-check skipped such a row with
+# `continue` and still reported restore_ok=1 — a silent "restored" for a rule
+# it never looked at — while the global branch failed the same condition and
+# took the fail-open path. Neither is acceptable: the row cannot be verified,
+# which is a named partial, and it never costs the rules that are still there.
+reset_env
+printf '192.168.43.5|aa:bb:cc:dd:ee:01|REACHABLE||\n2001:db8::5|aa:bb:cc:dd:ee:01|REACHABLE|wlan1|ipv6\n' > "$STATE/data/clients.snapshot"
+run_script qos_engine.sh apply-device-up 192.168.43.5 128 wlan1 >/dev/null 2>&1 || fail "M26 setup apply-device-up failed"
+# The record outlives its interface: the row now names wlan9, which does not
+# exist. The next apply snapshots it as it is.
+awk -F'|' 'BEGIN { OFS = "|" } $1 == "192.168.43.5" { $4 = "wlan9" } { print }' \
+    "$STATE/data/qos.devices.up" > "$STATE/data/qos.devices.up.new" && mv "$STATE/data/qos.devices.up.new" "$STATE/data/qos.devices.up"
+assert_contains "$(cat "$STATE/data/qos.devices.up")" "wlan9" "M26 the record names a missing interface"
+ping_seq pass pass fail fail pass
+run_script qos_engine.sh apply-device-up 192.168.43.5 256 wlan1 >/dev/null 2>&1 && fail "M26 the second apply succeeded despite the post-apply connectivity failure" || pass "M26 the apply fails when connectivity breaks after it"
+assert_contains "$(snap_section qos.devices.up)" "wlan9" "M26 the snapshot carries the row as it stood"
+assert_not_contains "$(cat "$LOG")" "restore_ok=1" "M26 a row the check cannot verify is not reported as restored"
+assert_contains "$(cat "$LOG")" "restore_ok=partial partial=192.168.43.5(upload,iface-missing)" "M26 the row with a missing interface is named in the partial list"
+assert_not_contains "$(cat "$LOG")" "fail open to no-limit" "M26 a missing interface does not fail open"
+assert_contains "$(cat "$STATE/data/qos.error")" "iface-missing" "M26 qos.error names the unverifiable row"
+pass "M26: a recorded row whose interface is gone is named, never silently restored"
+
 finish
