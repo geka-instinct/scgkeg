@@ -276,10 +276,14 @@ repairs it — or tries and fails — it records a structured event in
 2026-12-04 11:40:10|global|root-changed|iface=wlan1 rate=512kps|lost
 ```
 
-`scope` is `global`, `device` or `upload`; `reason` is `root-missing` (no
-root qdisc at all), `root-changed` (a different root is installed),
-`rate-mismatch` (the root is ours but the rate drifted), `device-policy-lost`,
-`upload-policy-lost`, or `repair-failed` (the re-apply itself was refused).
+`scope` is `global`, `device`, `upload` or `upload-ipv6`; `reason` is
+`root-missing` (no root qdisc at all), `root-changed` (a different root is
+installed), `rate-mismatch` (the root is ours but the rate drifted),
+`device-policy-lost`, `upload-policy-lost`, `upload-ipv6-lost` (the IPv6
+catch-all is missing while IPv4 is in place, so IPv6 upload is open), or
+`repair-failed` (the re-apply itself was refused). The IPv6 catch-all has its
+own scope because the IPv4 upload check is what clears `upload`: one shared
+scope would mark an IPv6 gap restored on a tick where only IPv4 was verified.
 `state` is `lost` until reconcile verifies the limit back in place, then
 `restored`; removing the limit deliberately clears its open events too.
 An open loss is recorded once, not once per supervisor tick, and the file

@@ -17,6 +17,23 @@
 
 ### Fixed
 
+- **The IPv6 upload retry is no longer one-shot, and an IPv6 gap is a
+  recorded loss.** `reconcile_up_ipv6` wrote `run/up-ipv6.tried` before
+  attempting the retry and never cleared it, so after a successful repair a
+  second loss in the same boot (a `tc` flush, a rebuilt clsact) was never
+  retried until reboot: a guard that looked right and made the recovery
+  one-shot. The marker is now cleared when the retry succeeds and kept when
+  it fails, so a permanent failure still fires once per boot and a repeat
+  loss gets its own attempt. The gap is also recorded in `data/qos.events`
+  as `upload-ipv6|upload-ipv6-lost|<iface> rate=<kbps>kps|lost` and cleared
+  when the node is verified back, so the bundle and status can show
+  lost-then-restored for IPv6 instead of silence; the IPv4-only
+  `upload-policy-lost` path never covered it. The duplicated failure-logging
+  block in `apply_global_up` and the retry is now one helper
+  (`record_up_v6_failure`), so the two messages cannot drift. `IPV6=` in
+  `data/global.up.conf` is documented as the record of what an apply
+  installed, not as state: tc is the only source of truth for whether the
+  node is there. Simulation only, not verified on hardware.
 - **Supervisor lifecycle (PID/heartbeat, verified uninstall death):**
 the supervisor now records its PID in `run/service.pid` and a
 heartbeat epoch in `run/service.heartbeat`, rewritten at the top of
