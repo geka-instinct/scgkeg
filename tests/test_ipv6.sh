@@ -317,10 +317,26 @@ rm -f "$TC_STATE/fail-ipv6"
 run_script qos_engine.sh reconcile >/dev/null 2>&1
 assert_eq "$(v6nodes)" "1" "g3: the first reconcile after a failed apply retries and installs the IPv6 node"
 assert_eq "$(v4nodes)" "$v4_before" "g3: the IPv4 node is untouched by the IPv6 retry"
-assert_eq "$(cat "$UPRUN" 2>/dev/null)" "wlan1|512" "g3: the retry records the attempt once per (iface, rate)"
+assert_eq "$([ -f "$UPRUN" ] && echo present || echo absent)" "absent" "g3: a retry that worked clears the attempt marker"
 assert_eq "$(v4nodes)" "$v4_before" "g3: the IPv4 node is untouched by the IPv6 retry"
 assert_contains "$(cat "$STATE/data/global.up.conf")" 'IPV6=full' "g3: the policy file records the repaired state"
 assert_contains "$(cat "$SCGKEG_LOG_FILE" 2>/dev/null)" 'upload IPv6 catch-all restored' "g3: the repair is logged"
+# The gap is a lost limit, not silence: the bundle can show lost then
+# restored for IPv6 the way it already did for IPv4.
+assert_contains "$(cat "$STATE/data/qos.events" 2>/dev/null)" 'upload-ipv6|upload-ipv6-lost|iface=wlan1 rate=512kps|restored' "g3: the IPv6 gap is recorded and cleared when the node is back"
+
+# (g4) A second loss in the same boot gets its own retry. The marker exists
+# to stop a FAILING retry from running every tick; a guard that also blocked
+# the retry after a successful repair would make the recovery one-shot.
+ev_before=$(grep -c 'upload-ipv6|upload-ipv6-lost|iface=wlan1 rate=512kps' "$STATE/data/qos.events" 2>/dev/null || true)
+grep -v 'protocol ipv6.*999' "$TC_STATE/ingressfilters.wlan1" > "$TC_STATE/f.new" 2>/dev/null; mv "$TC_STATE/f.new" "$TC_STATE/ingressfilters.wlan1"
+assert_eq "$(v6nodes)" "0" "g4: the IPv6 node is gone again in the same boot"
+: > "$SCGKEG_LOG_FILE"
+run_script qos_engine.sh reconcile >/dev/null 2>&1
+assert_eq "$(v6nodes)" "1" "g4: a second loss is repaired without a reboot"
+assert_contains "$(cat "$SCGKEG_LOG_FILE" 2>/dev/null)" 'upload IPv6 catch-all restored' "g4: the second repair is logged"
+assert_eq "$([ -f "$UPRUN" ] && echo present || echo absent)" "absent" "g4: and the marker is cleared again"
+assert_eq "$(( $(grep -c 'upload-ipv6|upload-ipv6-lost|iface=wlan1 rate=512kps' "$STATE/data/qos.events" 2>/dev/null || true) - ev_before ))" "1" "g4: the second loss is recorded as its own event"
 # A retry that fails is logged once per signature, not on every tick.
 rm -f "$TC_STATE/ingressfilters.wlan1" "$UPRUN"
 run_script qos_engine.sh apply-global-up 512 wlan1 >/dev/null 2>&1

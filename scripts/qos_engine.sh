@@ -1637,6 +1637,31 @@ ingress_device_single() (
         END { exit found ? 0 : 1 }'
 )
 
+# One IPv6 catch-all failure, recorded the same way by the apply and by the
+# reconcile retry: keep tc's own words before anything clears them
+# (ERROR_FILE holds the stderr of the failed add), snapshot the ingress
+# filter list for the bundle, drop any half-installed v6 node, log the
+# warning and write the data file. The two call sites had their own copy of
+# this block and had already drifted, so there is one helper now. CONTEXT is
+# the verb phrase that genuinely differs between them; SUFFIX is appended to
+# the log line.
+record_up_v6_failure() (
+    iface="$1"; kbps="$2"; context="$3"; suffix="${4:-}"
+    reason=$("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null | "$SCGKEG_TR" '\n' ' ' | "$SCGKEG_CUT" -c1-200)
+    [ -n "$reason" ] || reason="no tc error output (add returned success or read-back found no single ipv6 node)"
+    scgkeg_set_ingress_parent "$iface"
+    # shellcheck disable=SC2086
+    listing=$(scgkeg_tc filter show dev "$iface" $SCGKEG_INGRESS_PARENT 2>&1 | "$SCGKEG_HEAD" -n 40)
+    scgkeg_ingress_del "$iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" ipv6 2>/dev/null || true
+    scgkeg_log "WARNING: IPv6 upload catch-all $context on $iface; global upload is IPv4-only (tc: $reason)$suffix"
+    scgkeg_atomic_write "$UP_V6_ERROR_FILE" "iface=$iface
+rate_kbps=$kbps
+ts=$(scgkeg_now)
+tc_error=$reason
+ingress_filters_at_failure:
+$listing" 2>/dev/null || true
+)
+
 # The upload health check is protocol-blind by itself: ingress_global_matches
 # defaults to IPv4, so an apply that installed only the IPv4 catch-all reads
 # as healthy every tick and the IPv6 gap is never looked at again. This step
@@ -1644,37 +1669,41 @@ ingress_device_single() (
 # the verified IPv4 node. Guards, in order, so a device that cannot do it is
 # not retried forever and the tick does not turn into noise:
 #   1. a verified IPv6 node at the policy rate: nothing to do;
-#   2. this (iface, rate) was already attempted since boot: nothing to do;
+#   2. this (iface, rate) was already attempted and failed since the last
+#      successful install: nothing to do;
 #   3. the capability must say IPv6 is supported (the probe runs at most
 #      once per signature, because it is only reached after 1 and 2).
+# A gap is also a lost limit, so it is recorded as an upload-ipv6 event and
+# cleared when the node is back: the bundle can then show lost-then-restored
+# for IPv6 the way it already does for IPv4.
 reconcile_up_ipv6() (
     iface="$1"; kbps="$2"
-    ingress_global_matches "$iface" "$kbps" ipv6 && return 0
+    if ingress_global_matches "$iface" "$kbps" ipv6; then
+        clear_limit_lost upload-ipv6
+        return 0
+    fi
     sig="$iface|$kbps"
     [ "$("$SCGKEG_CAT" "$UP_V6_TRIED_FILE" 2>/dev/null || true)" = "$sig" ] && return 0
-    scgkeg_atomic_write "$UP_V6_TRIED_FILE" "$sig" 2>/dev/null || true
     scgkeg_tc_ipv6 "$iface" || return 0
+    scgkeg_atomic_write "$UP_V6_TRIED_FILE" "$sig" 2>/dev/null || true
+    record_limit_lost upload-ipv6 upload-ipv6-lost "iface=$iface rate=${kbps}kps"
     scgkeg_set_ingress_parent "$iface"
     burst=$(scgkeg_police_burst_bytes "$kbps")
     scgkeg_ingress_del "$iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" ipv6 2>/dev/null || true
     if install_global_up_filter6 "$iface" "$kbps" "$burst" && ingress_global_single "$iface" "$kbps" ipv6; then
         scgkeg_set_config "$POLICY_UP_FILE" IPV6 full 2>/dev/null || true
         "$SCGKEG_RM" -f "$UP_V6_ERROR_FILE" 2>/dev/null || true
+        # The attempt marker is there to stop a FAILING retry from running
+        # every tick, not to make the recovery one-shot. A retry that worked
+        # clears it, so a second loss in the same boot (a tc flush, a rebuilt
+        # clsact) gets its own attempt instead of waiting for a reboot. A
+        # retry that failed keeps it, so a permanent failure still fires once.
+        "$SCGKEG_RM" -f "$UP_V6_TRIED_FILE" 2>/dev/null || true
+        clear_limit_lost upload-ipv6
         scgkeg_log "upload IPv6 catch-all restored: iface=$iface rate=${kbps}kps (the IPv4 node was untouched)"
         return 0
     fi
-    reason=$("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null | "$SCGKEG_TR" '\n' ' ' | "$SCGKEG_CUT" -c1-200)
-    [ -n "$reason" ] || reason="no tc error output (add returned success or read-back found no single ipv6 node)"
-    # shellcheck disable=SC2086
-    listing=$(scgkeg_tc filter show dev "$iface" $SCGKEG_INGRESS_PARENT 2>&1 | "$SCGKEG_HEAD" -n 40)
-    scgkeg_ingress_del "$iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" ipv6 2>/dev/null || true
-    scgkeg_log "WARNING: IPv6 upload catch-all retry failed on $iface; global upload is still IPv4-only (tc: $reason); not retried again for this rate until reboot"
-    scgkeg_atomic_write "$UP_V6_ERROR_FILE" "iface=$iface
-rate_kbps=$kbps
-ts=$(scgkeg_now)
-tc_error=$reason
-ingress_filters_at_failure:
-$listing" 2>/dev/null || true
+    record_up_v6_failure "$iface" "$kbps" "retry failed" " (not retried again for this rate until reboot)"
     clear_error
     return 0
 )
@@ -1742,24 +1771,15 @@ apply_global_up() (
         if install_global_up_filter6 "$iface" "$kbps" "$burst" && ingress_global_single "$iface" "$kbps" ipv6; then
             up_v6=full
             "$SCGKEG_RM" -f "$UP_V6_ERROR_FILE" 2>/dev/null || true
+            clear_limit_lost upload-ipv6
         else
-            # Keep tc's own words before anything clears them: ERROR_FILE
-            # holds the stderr of the failed add, and clear_error below
-            # removes it. Diagnostics only, no behaviour change.
-            v6_reason=$("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null | "$SCGKEG_TR" '\n' ' ' | "$SCGKEG_CUT" -c1-200)
-            [ -n "$v6_reason" ] || v6_reason="no tc error output (add returned success or read-back found no single ipv6 node)"
-            scgkeg_set_ingress_parent "$iface"
-            # shellcheck disable=SC2086
-            v6_listing=$(scgkeg_tc filter show dev "$iface" $SCGKEG_INGRESS_PARENT 2>&1 | "$SCGKEG_HEAD" -n 40)
-            scgkeg_ingress_del "$iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" ipv6 2>/dev/null || true
             up_v6=partial-ipv6
-            scgkeg_log "WARNING: IPv6 upload catch-all could not be installed on $iface; global upload is IPv4-only (tc: $v6_reason)"
-            scgkeg_atomic_write "$UP_V6_ERROR_FILE" "iface=$iface
-rate_kbps=$kbps
-ts=$(scgkeg_now)
-tc_error=$v6_reason
-ingress_filters_at_failure:
-$v6_listing" 2>/dev/null || true
+            record_up_v6_failure "$iface" "$kbps" "could not be installed"
+            # IPv6 upload is open right now, and that is a lost limit like
+            # any other: record it once so status, the WebUI and the bundle
+            # show lost-then-restored for IPv6 instead of silence. The next
+            # successful install or reconcile retry clears it.
+            record_limit_lost upload-ipv6 upload-ipv6-lost "iface=$iface rate=${kbps}kps"
         fi
     else
         [ "$?" = "1" ] && up_v6=unsupported || up_v6=unknown
@@ -1767,6 +1787,10 @@ $v6_listing" 2>/dev/null || true
     fi
 
     save_owner_up "$iface" || { write_error "could not save upload ownership state"; return 1; }
+    # IPV6= is a record of what this apply managed to install, kept for the
+    # diagnostic bundle. Nothing reads it back as state: the authoritative
+    # answer to "is the IPv6 node there" is tc itself (ingress_global_matches
+    # with the ipv6 selector), which is what the reconcile retry asks.
     scgkeg_atomic_write "$POLICY_UP_FILE" "LIMIT_KPS=$kbps
 LIMIT_KBIT=${kbps}kbit
 IFACE=$iface
@@ -2793,8 +2817,9 @@ reconcile_ipv6() (
 # structured event in data/qos.events so the user can see it, in status()
 # and in the diagnostic bundle:
 #   timestamp|scope|reason|detail|state
-# scope is global, device or upload; reason is root-missing, root-changed,
-# rate-mismatch, device-policy-lost, upload-policy-lost or repair-failed;
+# scope is global, device, upload or upload-ipv6; reason is root-missing,
+# root-changed, rate-mismatch, device-policy-lost, upload-policy-lost,
+# upload-ipv6-lost or repair-failed;
 # state is lost until the limit is verified back in place, then restored.
 # The file is bounded to the last SCGKEG_EVENTS_MAX events (default 20),
 # pruned like analytics. A loss that is still unresolved is recorded once,
@@ -2819,8 +2844,8 @@ events_prune() (
 # to fail the repair that found it.
 record_limit_lost() (
     scope="$1"; reason="$2"; detail="$3"
-    case "$scope" in global|device|upload) ;; *) return 0 ;; esac
-    case "$reason" in root-missing|root-changed|rate-mismatch|device-policy-lost|upload-policy-lost|repair-failed) ;; *) return 0 ;; esac
+    case "$scope" in global|device|upload|upload-ipv6) ;; *) return 0 ;; esac
+    case "$reason" in root-missing|root-changed|rate-mismatch|device-policy-lost|upload-policy-lost|upload-ipv6-lost|repair-failed) ;; *) return 0 ;; esac
     [ -n "$detail" ] || return 0
     case "$detail" in *'|'*) return 0 ;; esac
     if [ -f "$EVENTS_FILE" ] && "$SCGKEG_AWK" -F'|' -v s="$scope" -v r="$reason" -v d="$detail" \
