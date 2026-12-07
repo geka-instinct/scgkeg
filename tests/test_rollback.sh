@@ -33,7 +33,7 @@ reset_env() {
     rm -rf "$TC_STATE" "$STATE/data" "$STATE/config/settings.conf"
     mkdir -p "$TC_STATE" "$STATE/data" "$STATE/config" "$STATE/log"
     rm -f "$PING_STATE/sequence" "$PING_STATE/usage-error" "$PING_STATE/hang"
-    rm -f "$TC_STATE/wrong-rate" "$TC_STATE/fail-rate"
+    rm -f "$TC_STATE/wrong-rate" "$TC_STATE/fail-rate" "$TC_STATE/fail-ipv6"
     : > "$STATE/log/scgkeg.log" 2>/dev/null || true
     : > "$LOG" 2>/dev/null || true
     printf 'default via 192.168.1.1 dev wlan0 proto dhcp metric 600\n' > "$FIXTURE/routes.all"
@@ -537,5 +537,37 @@ assert_not_contains "$(cat "$LOG")" "rollback failed" "M22 the rollback did not 
 assert_not_contains "$(cat "$LOG")" "fail open to no-limit" "M22 the rollback did not fail open"
 assert_not_contains "$(cat "$LOG")" "ABSENT" "M22 no ABSENT row is applied as a device address"
 pass "M22: a missing IPv6 sibling is restored, not failed open"
+
+# --- M24: a v6 node that cannot be reinstalled is partial, never a fail-open ---
+# The snapshot records the device's v6 upload sibling. The restore runs on a
+# kernel where the v6 install fails (fail-ipv6): apply_device_up_v6 installs
+# nothing, records nothing and still exits 0, so the restore reads it as
+# success. The live-check then demands the v6 node the snapshot recorded, gets
+# a mismatch, and the rollback clears the IPv4 rules too (fail open to
+# no-limit) — the limit disappears from a device that had one. A node that
+# cannot be reinstalled is a partial-coverage fact, not a restore failure:
+# keep the IPv4 rules, mark the device partial, and never fail open.
+reset_env
+run_script qos_engine.sh apply-global-up 512 wlan1 >/dev/null 2>&1 || fail "M24 setup apply-global-up failed"
+printf '192.168.43.5|aa:bb:cc:dd:ee:01|REACHABLE||\n2001:db8::5|aa:bb:cc:dd:ee:01|REACHABLE|wlan1|ipv6\n' > "$STATE/data/clients.snapshot"
+run_script qos_engine.sh apply-device-up 192.168.43.5 128 wlan1 >/dev/null 2>&1 || fail "M24 setup apply-device-up failed"
+dprio24=$(sed -n '1s/^[^|]*|[^|]*|\([^|]*\)|.*/\1/p' "$STATE/data/qos.devices.up")
+[ -n "$dprio24" ] || fail "M24 no device upload record"
+assert_contains "$(cat "$STATE/data/qos.devices.up.v6")" "2001:0db8:0000:0000:0000:0000:0000:0005" "M24 the v6 address is recorded for the device"
+# The v6 node is gone (a tc flush, a failed reinstall) and from here the
+# kernel cannot install an IPv6 filter at all, so the restore cannot put the
+# recorded sibling back: the snapshot says the policy had it, the kernel
+# cannot have it.
+grep -v "protocol ipv6" "$TC_STATE/ingressfilters.wlan1" > "$TC_STATE/ingressfilters.wlan1.tmp" && mv "$TC_STATE/ingressfilters.wlan1.tmp" "$TC_STATE/ingressfilters.wlan1"
+assert_eq "$(grep -c "protocol ipv6" "$TC_STATE/ingressfilters.wlan1")" "0" "M24 the v6 sibling is gone before the rollback"
+: > "$TC_STATE/fail-ipv6"
+ping_seq pass pass fail fail pass
+run_script qos_engine.sh apply-global-up 256 wlan1 >/dev/null 2>&1 && fail "M24 apply-global-up succeeded despite the post-apply connectivity failure" || pass "M24 apply-global-up fails when connectivity breaks after it"
+assert_eq "$(grep -c "pref $dprio24" "$TC_STATE/ingressfilters.wlan1")" "1" "M24 the device prio still holds exactly its IPv4 node"
+assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "match ip src 192.168.43.5/32 police rate 128Kbit" "M24 the IPv4 upload rule survives a v6 reinstall failure"
+assert_not_contains "$(cat "$LOG")" "fail open to no-limit" "M24 a v6 node that cannot be reinstalled does not fail open"
+assert_not_contains "$(cat "$LOG")" "restore_ok=1" "M24 a partial restore is not reported as restored"
+assert_contains "$(cat "$LOG")" "restore_ok=partial" "M24 the rollback reports the partial restore"
+pass "M24: a v6 node that cannot be reinstalled stays partial and keeps the IPv4 rules"
 
 finish
