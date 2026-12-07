@@ -209,7 +209,7 @@ police_sample() {
         $1 == "Sent" && cur == want {
             dropped = 0
             for (i = 1; i <= NF; i++) if ($i ~ /dropped/) { d = $(i + 1); gsub(/[^0-9]/, "", d); dropped = d + 0 }
-            print $2, dropped
+            print $2, $4, dropped
             exit
         }'
 }
@@ -336,8 +336,9 @@ probe_cmd() {
         probe_inconclusive "no upload police at pref $_pc_pref on $_pc_iface"
         return 2
     fi
-    _pc_a1_bytes=${_pc_a1_text%% *}; _pc_a1_dropped=${_pc_a1_text#* }
-    if ! scgkeg_valid_uint "$_pc_a1_bytes" || ! scgkeg_valid_uint "$_pc_a1_dropped"; then
+    _pc_a1_bytes=${_pc_a1_text%% *}; _pc_a1_rest=${_pc_a1_text#* }
+    _pc_a1_pkts=${_pc_a1_rest%% *}; _pc_a1_dropped=${_pc_a1_rest#* }
+    if ! scgkeg_valid_uint "$_pc_a1_bytes" || ! scgkeg_valid_uint "$_pc_a1_pkts" || ! scgkeg_valid_uint "$_pc_a1_dropped"; then
         probe_inconclusive "cannot read police counters at pref $_pc_pref on $_pc_iface"
         return 2
     fi
@@ -362,8 +363,9 @@ probe_cmd() {
         probe_inconclusive "upload police at pref $_pc_pref disappeared mid-window"
         return 2
     fi
-    _pc_a2_bytes=${_pc_a2_text%% *}; _pc_a2_dropped=${_pc_a2_text#* }
-    if ! scgkeg_valid_uint "$_pc_a2_bytes" || ! scgkeg_valid_uint "$_pc_a2_dropped"; then
+    _pc_a2_bytes=${_pc_a2_text%% *}; _pc_a2_rest=${_pc_a2_text#* }
+    _pc_a2_pkts=${_pc_a2_rest%% *}; _pc_a2_dropped=${_pc_a2_rest#* }
+    if ! scgkeg_valid_uint "$_pc_a2_bytes" || ! scgkeg_valid_uint "$_pc_a2_pkts" || ! scgkeg_valid_uint "$_pc_a2_dropped"; then
         probe_inconclusive "cannot read police counters at pref $_pc_pref on $_pc_iface"
         return 2
     fi
@@ -379,6 +381,7 @@ probe_cmd() {
     fi
 
     _pc_a=$((_pc_a2_bytes - _pc_a1_bytes))
+    _pc_p=$((_pc_a2_pkts - _pc_a1_pkts))
     _pc_b=$((_pc_b2 - _pc_b1))
     _pc_d=$((_pc_a2_dropped - _pc_a1_dropped))
     if [ "$_pc_c_ok" = "1" ]; then _pc_c=$((_pc_c2 - _pc_c1)); else _pc_c=""; fi
@@ -387,8 +390,8 @@ probe_cmd() {
     # police was re-installed) mid-window: the window is discarded, never
     # judged. A negative drop delta is the same event seen from the
     # police side.
-    if [ "$_pc_a" -lt 0 ] || [ "$_pc_b" -lt 0 ] || [ "$_pc_d" -lt 0 ] || { [ -n "$_pc_c" ] && [ "$_pc_c" -lt 0 ]; }; then
-        _pc_a=""; _pc_b=""; _pc_c=""; _pc_d=""; _pc_fraction=""
+    if [ "$_pc_a" -lt 0 ] || [ "$_pc_p" -lt 0 ] || [ "$_pc_b" -lt 0 ] || [ "$_pc_d" -lt 0 ] || { [ -n "$_pc_c" ] && [ "$_pc_c" -lt 0 ]; }; then
+        _pc_a=""; _pc_p=""; _pc_b=""; _pc_c=""; _pc_d=""; _pc_fraction=""
         probe_inconclusive "counters reset mid-window (interface restarted?)"
         return 2
     fi
@@ -397,16 +400,31 @@ probe_cmd() {
         probe_inconclusive "idle: only $_pc_b bytes of interface RX in ${_pc_window}s"
         return 2
     fi
-    _pc_fraction=$((_pc_a * 100 / _pc_b))
+    _pc_fraction=$((_pc_a * 100 / _pc_b)
+    # Branch S (confirmed on-device 2026-12-07): Sent counts the bytes the
+    # police saw, so A/B is the seen fraction. Split enforced by whether the
+    # police is actively limiting, and withhold bypassed when an IPv6 client
+    # makes B an unreliable denominator.
+    _pc_limiting=0
+    _pc_handled=$((_pc_p + _pc_d))
+    if [ "$_pc_d" -ge 10 ] && [ $((_pc_d * 20)) -ge "$_pc_handled" ] 2>/dev/null; then
+        _pc_limiting=1
+        fi    
+        _pc_reason=""
     if [ $((_pc_a * 5)) -ge $((_pc_b * 4)) ]; then
         _pc_verdict=enforced
+        if [ "$_pc_limiting" = "1" ]; then _pc_reason="rate-limited"; else _pc_reason="not-exceeded"; fi
     elif [ $((_pc_a * 2)) -lt "$_pc_b" ]; then
-        _pc_verdict=bypassed
+        if [ "$_pc_ipv6" = "1" ]; then
+            _pc_verdict=partial
+        else
+            _pc_verdict=bypassed
+        fi
     else
         _pc_verdict=partial
     fi
 
-    probe_write_state "$_pc_verdict" "" "$_pc_iface" "$_pc_upstream" "$_pc_pref" "$_pc_window" \
+    probe_write_state "$_pc_verdict" "$_pc_reason" "$_pc_iface" "$_pc_upstream" "$_pc_pref" "$_pc_window" \
         "$_pc_a" "$_pc_b" "$_pc_c" "$_pc_d" "$_pc_nodes" "$_pc_fraction" \
         "$_pc_soc" "$_pc_kbps" "$_pc_ipv6" "$_pc_signature"
     scgkeg_log "upload probe: $_pc_verdict (police +${_pc_a}B of interface +${_pc_b}B = ${_pc_fraction}%, pref $_pc_pref, ${_pc_window}s)"
