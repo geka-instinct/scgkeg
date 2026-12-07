@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **The diagnostic bundle no longer carries an always-missing "analytics log" section.** No code ever wrote `analytics.log`: the analytics data lives in `analytics.daily` / `analytics.devices` and is already exported via `analytics.sh status` and the data-file dump.
+
 ## v1.4.3 (2026-12-07)
 
 ### Changed
