@@ -1773,9 +1773,10 @@ IFACE=$iface
 MODE=ingress-police
 IPV6=$up_v6
 TS=$(scgkeg_now)" || return 1
-    # This apply already tried the IPv6 node for this (iface, rate), so the
-    # reconcile retry below does not repeat the attempt every tick.
-    scgkeg_atomic_write "$UP_V6_TRIED_FILE" "$iface|$kbps" 2>/dev/null || true
+    # Deliberately NOT recording the attempt here: the reconcile retry is what
+    # records it, so an apply that left the IPv6 node missing still gets its
+    # one retry this boot. Recording it here made the retry unreachable on a
+    # device, because the first apply after boot is the one that writes it.
     clear_error
     scgkeg_log "upload policy applied: iface=$iface rate=${kbps}kps mode=ingress-police ipv6=$up_v6"
     case "$up_v6" in
