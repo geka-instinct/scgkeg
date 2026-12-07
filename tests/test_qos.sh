@@ -306,6 +306,51 @@ grep -q 'qdisc del dev wlan1 ingress' "$TC_STATE/calls" \
 [ -f "$STATE/data/qos.owner.up" ] && fail "upload ownership survived cleanup on shared clsact" || pass "upload ownership removed by cleanup on shared clsact"
 [ -f "$STATE/data/qos.devices.up" ] && fail "device upload records survived cleanup on shared clsact" || pass "device upload records removed by cleanup on shared clsact"
 
+
+# --- 5.1: a failed per-device upload apply deletes the unverified filter ----
+# Layer 1: with rollback disabled (rollback_auto=0) no sweep runs, so the
+# delete-before-return in apply_device_up is the only thing standing
+# between a failed apply and a live, unrecorded cap. The wrong-rate marker
+# makes the install land at 1kbit, so verification fails; the filter must
+# be gone before the apply returns, and a second apply with the marker
+# disarmed must then succeed with exactly one node at prio 10.
+mkdir -p "$STATE/config"
+printf 'rollback_auto=0\n' > "$STATE/config/settings.conf"
+printf 'qdisc clsact ffff: parent ffff:fff1\n' > "$TC_STATE/ingress.wlan1"
+printf '128' > "$TC_STATE/wrong-rate"
+run_script qos_engine.sh apply-device-up 10.0.0.5 128 wlan1 >/dev/null 2>&1 && fail "5.1 apply-device-up with the wrong rate succeeded" || pass "5.1 apply-device-up fails when verification fails"
+up_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && up_count=$(grep -c "pref 10" "$TC_STATE/ingressfilters.wlan1" || true)
+assert_eq "$up_count" "0" "5.1 no node remains at prio 10 after a failed apply"
+rm -f "$TC_STATE/wrong-rate"
+run_script qos_engine.sh apply-device-up 10.0.0.5 128 wlan1 >/dev/null 2>&1 || fail "5.1 second apply-device-up failed"
+up_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && up_count=$(grep -c "pref 10" "$TC_STATE/ingressfilters.wlan1" || true)
+assert_eq "$up_count" "1" "5.1 second apply leaves exactly one node at prio 10"
+assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "police rate 128Kbit" "5.1 second apply node carries 128Kbit"
+run_script qos_engine.sh remove-device-up 10.0.0.5 >/dev/null 2>&1 || fail "5.1 cleanup remove-device-up failed"
+rm -f "$STATE/config/settings.conf"
+
+# --- 5.2: reconcile repairs a lost IPv6 catch-all (global only) --------------
+# With no device upload records, reconcile's upload branch checks the
+# global catch-all in both protocols: losing the IPv6 node must make the
+# branch reinstall the global upload limit (both protocols). The
+# per-device ipv6 lines were dropped from commit 5: the IPv4 record has
+# no IPv6 node to check, so per-device IPv6 lives in the dedicated v6 paths.
+run_script qos_engine.sh apply-global-up 256 wlan1 >/dev/null 2>&1 && pass "5.2 global upload applied" || fail "5.2 global upload failed"
+up6_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && up6_count=$(grep -c "protocol ipv6 .*police" "$TC_STATE/ingressfilters.wlan1" || true)
+assert_eq "$up6_count" "1" "5.2 IPv6 catch-all installed before the loss"
+grep -v "protocol ipv6" "$TC_STATE/ingressfilters.wlan1" > "$TC_STATE/ingressfilters.wlan1.tmp" && mv "$TC_STATE/ingressfilters.wlan1.tmp" "$TC_STATE/ingressfilters.wlan1"
+up6_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && up6_count=$(grep -c "protocol ipv6 .*police" "$TC_STATE/ingressfilters.wlan1" || true)
+assert_eq "$up6_count" "0" "5.2 IPv6 catch-all is gone before reconcile"
+rm -f "$TC_STATE/calls"
+run_script qos_engine.sh reconcile >/dev/null 2>&1
+up6_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && up6_count=$(grep -c "protocol ipv6 .*police" "$TC_STATE/ingressfilters.wlan1" || true)
+assert_eq "$up6_count" "1" "5.2 reconcile reinstalls the lost IPv6 catch-all"
+after6=$(grep -c 'filter add.*protocol ipv6.*pref 999' "$TC_STATE/calls" 2>/dev/null || true)
+assert_eq "$after6" "1" "5.2 reconcile adds the IPv6 catch-all back"
+up_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && up_count=$(grep -c "protocol ip .*police" "$TC_STATE/ingressfilters.wlan1" || true)
+assert_eq "$up_count" "1" "5.2 IPv4 catch-all still present after the repair"
+run_script qos_engine.sh clear-global-up >/dev/null 2>&1 && pass "5.2 cleanup clear-global-up succeeds" || fail "5.2 cleanup clear-global-up failed"
+
 # --- a re-apply leaves exactly one node at the pref -----------------------
 # The capability probe is pinned on for the upload tests below, so the IPv6
 # catch-all behaviour is deterministic instead of depending on whatever
