@@ -1657,10 +1657,10 @@ scgkeg_probe_signature() {
 }
 
 # Estimated delivered bytes from a police counter triple (Branch S, fix #4):
-# seen bytes minus dropped packets at the mean passed-packet size. Guards:
-# never below 0, never above the seen bytes; dropped=0 or no passed
+# seen bytes minus dropped packets at the mean seen-packet size. Guards:
+# never below 0, never above the seen bytes; dropped=0 or no seen
 # packets means the seen bytes exactly. $1 = seen bytes, $2 = dropped
-# packets, $3 = passed packets.
+# packets, $3 = seen packets (Sent pkts).
 scgkeg_let_through() {
     "$SCGKEG_AWK" -v seen="${1:-0}" -v drops="${2:-0}" -v pkts="${3:-0}" 'BEGIN {
         delivered = seen + 0
@@ -1825,10 +1825,11 @@ scgkeg_class_counters() {
 # `prio|src_ip|bytes|drops` line per per-device police slot (prio
 # SCGKEG_INGRESS_PRIO_MIN..MAX). Sent bytes are the bytes the police saw
 # (Branch S, confirmed on-device 2026-12-07); `bytes` here is the estimated
-# delivered bytes — seen minus dropped packets at the mean passed-packet
+# delivered bytes — seen minus dropped packets at the mean seen-packet
 # size — and `drops` is the packet count the police dropped, reported
-# separately. The estimate overstates delivered bytes slightly (dropped
-# packets skew larger), the safe direction for a quota. The catch-all slot
+# separately. The estimate overstates delivered bytes slightly on the
+# assumption that dropped packets skew larger, the safe direction for a
+# quota. The catch-all slot
 # (pref 999) and netd's BPF slots (pref 2/3) are outside the range and never
 # produce a row. A block with no Sent line (no counters) produces no row.
 scgkeg_ingress_counters() {
@@ -1869,8 +1870,8 @@ scgkeg_ingress_counters() {
                 }
                 # Branch S: Sent counts seen bytes, so report estimated
                 # delivered bytes — seen minus dropped packets at the mean
-                # passed-packet size. Guards: never below 0, never above
-                # the seen bytes; no passed packets means no estimate.
+                # seen-packet size. Guards: never below 0, never above
+                # the seen bytes; no seen packets means no estimate.
                 delivered = $2
                 if (drops > 0 && $4 + 0 > 0) {
                     delivered = int($2 - drops * ($2 / $4))
