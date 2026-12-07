@@ -1720,6 +1720,8 @@ scgkeg_upload_limit_line() {
     _ul_police=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" police_bytes 2>/dev/null || true)
     _ul_rx=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" iface_rx_bytes 2>/dev/null || true)
     _ul_reason=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" reason 2>/dev/null || true)
+    _ul_dropped=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" police_dropped 2>/dev/null || true)
+    _ul_pkts=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" police_pkts 2>/dev/null || true)
     _ul_ipv6=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" ipv6_caveat 2>/dev/null || true)
     _ul_ipv6_note=""
     if [ "$_ul_ipv6" = "1" ]; then
@@ -1727,7 +1729,13 @@ scgkeg_upload_limit_line() {
     fi
     case "$_ul_verdict" in
         enforced)
-            printf 'Upload limit: %s — enforced (probe: police saw %s%% of the upload, pref %s%s)\n' "$_ul_configured" "${_ul_fraction:-?}" "${_ul_pref:-?}" "$_ul_ipv6_note"
+            if [ -n "$_ul_reason" ]; then _ul_reason_text=" ($_ul_reason)"; else _ul_reason_text=""; fi
+            if [ -n "$_ul_dropped" ] && [ "$_ul_dropped" -gt 0 ] 2>/dev/null; then
+                _ul_let_through=$(scgkeg_let_through "${_ul_police:-0}" "$_ul_dropped" "${_ul_pkts:-0}")
+                printf 'Upload limit: %s — enforced%s (probe: offered %s B, let-through ≈ %s B, %s packets dropped, pref %s%s)\n' "$_ul_configured" "$_ul_reason_text" "${_ul_police:-?}" "${_ul_let_through:-?}" "$_ul_dropped" "${_ul_pref:-?}" "$_ul_ipv6_note"
+            else
+                printf 'Upload limit: %s — enforced%s (probe: police saw %s%% of the upload, pref %s%s)\n' "$_ul_configured" "$_ul_reason_text" "${_ul_fraction:-?}" "${_ul_pref:-?}" "$_ul_ipv6_note"
+            fi
             ;;
         bypassed)
             printf 'Upload limit: %s — NOT enforced (bypassed): police saw %s%% of the upload (police +%s B of interface +%s B, pref %s%s); the police stays installed — it only caps the non-offloaded residue\n' "$_ul_configured" "${_ul_fraction:-?}" "${_ul_police:-?}" "${_ul_rx:-?}" "${_ul_pref:-?}" "$_ul_ipv6_note"
