@@ -272,7 +272,10 @@ printf 'rollback_auto=0\n' > "$STATE/config/settings.conf"
 run_script qos_engine.sh apply-global 512 wlan1 >/dev/null 2>&1 || fail "M12 setup apply failed"
 printf '1024' > "$TC_STATE/wrong-rate"
 run_script qos_engine.sh apply-global 1024 wlan1 >/dev/null 2>&1 && fail "M12 apply with the wrong rate succeeded" || pass "M12 apply with the wrong rate fails"
-assert_contains "$(cat "$TC_STATE/classes.wlan1")" "rate 1Kbit" "M12 half-installed 1Kbit classes stay: no rollback ran"
+# 3.5 layer 1: the failed apply itself deletes the root before returning,
+# so the half-installed classes are gone even though no rollback ran.
+# What proves rollback_auto=0 here is the missing rollback log below.
+[ ! -f "$TC_STATE/qdisc.wlan1" ] && pass "M12 failed apply leaves no root (layer 1 deleted it)" || fail "M12 failed apply left a root behind"
 [ ! -f "$STATE/data/qos.rollback.log" ] && pass "M12 no rollback log when rollback_auto=0" || fail "M12 rolled back despite rollback_auto=0"
 assert_contains "$(cat "$STATE/data/qos.error")" "verification failed" "M12 qos.error keeps the verification failure"
 
