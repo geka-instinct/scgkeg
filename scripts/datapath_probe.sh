@@ -400,7 +400,7 @@ probe_cmd() {
         probe_inconclusive "idle: only $_pc_b bytes of interface RX in ${_pc_window}s"
         return 2
     fi
-    _pc_fraction=$((_pc_a * 100 / _pc_b)
+    _pc_fraction=$((_pc_a * 100 / _pc_b))
     # Branch S (confirmed on-device 2026-12-07): Sent counts the bytes the
     # police saw, so A/B is the seen fraction. Split enforced by whether the
     # police is actively limiting, and withhold bypassed when an IPv6 client
@@ -409,8 +409,8 @@ probe_cmd() {
     _pc_handled=$((_pc_p + _pc_d))
     if [ "$_pc_d" -ge 10 ] && [ $((_pc_d * 20)) -ge "$_pc_handled" ] 2>/dev/null; then
         _pc_limiting=1
-        fi    
-        _pc_reason=""
+    fi
+    _pc_reason=""
     if [ $((_pc_a * 5)) -ge $((_pc_b * 4)) ]; then
         _pc_verdict=enforced
         if [ "$_pc_limiting" = "1" ]; then _pc_reason="rate-limited"; else _pc_reason="not-exceeded"; fi
