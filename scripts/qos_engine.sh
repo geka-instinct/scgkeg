@@ -377,7 +377,7 @@ qos_live_snapshot_state() (
             # cannot be verified either way. That is a named coverage fact,
             # never a silent pass and never a reason to clear the rules that
             # are still in place on another interface.
-            st_v6_gap "$st_partial_file" "global(upload,iface-missing)" || return 1
+            st_v6_gap "$st_partial_file" "global(upload,iface-missing:$snap_up_iface)" || return 1
             snap_up_iface=""
         fi
         [ -z "$snap_up_iface" ] || ingress_global_single "$snap_up_iface" "$snap_up_rate" || return 1
@@ -404,7 +404,7 @@ qos_live_snapshot_state() (
                     # A recorded device row whose interface is gone: the same
                     # named coverage fact as the global branch, not a silent
                     # skip and not a reason to clear the rules that remain.
-                    st_v6_gap "$st_partial_file" "$up_ip(upload,iface-missing)" || return 1
+                    st_v6_gap "$st_partial_file" "$up_ip(upload,iface-missing:$up_if)" || return 1
                     continue
                 fi
                 ingress_device_single "$up_if" "$up_prio" "$up_ip" "$up_kbps" || return 1
@@ -440,7 +440,7 @@ qos_live_snapshot_state() (
             if ! scgkeg_iface_exists "$up_if"; then
                 # Same condition as the global branch above: name it, do not
                 # skip it silently, and do not fail the restore over it.
-                st_v6_gap "$st_partial_file" "$up_ip(upload,iface-missing)" || return 1
+                st_v6_gap "$st_partial_file" "$up_ip(upload,iface-missing:$up_if)" || return 1
                 continue
             fi
             ingress_device_single "$up_if" "$up_prio" "$up_ip" "$up_kbps" || return 1

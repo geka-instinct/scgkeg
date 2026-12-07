@@ -822,7 +822,47 @@ check_rollback() {
     rollback_log="$SCGKEG_DATA_DIR/qos.rollback.log"
     if [ -s "$rollback_log" ]; then
         last=$("$SCGKEG_TAIL" -n 1 "$rollback_log" 2>/dev/null | "$SCGKEG_CUT" -c1-200)
-        warn rollback-log "last rollback: ${last:-unreadable}"
+        # The last field is 1 (full), partial, or 0 (failed). A partial
+        # restore is not a failure and it is not a full restore: it gets
+        # its own line, in words, naming what could not be put back.
+        last_state=$("$SCGKEG_TAIL" -n 1 "$rollback_log" 2>/dev/null | "$SCGKEG_AWK" -F'|' 'END { print $NF }')
+        if [ "$last_state" = "partial" ]; then
+            partial_list=$("$SCGKEG_TAIL" -n 1 "$rollback_log" 2>/dev/null | "$SCGKEG_AWK" -F'|' '{ n = split($6, a, "; partial: "); if (n > 1) print a[2] }')
+            rb_partial_lines=0
+            # Entries are separated by ", "; the comma inside "(upload,v6)"
+            # belongs to the entry, so a plain tr would split it in half.
+            for rb_entry in $(printf '%s\n' "$partial_list" | "$SCGKEG_AWK" -F', ' '{ for (i = 1; i <= NF; i++) print $i }'); do
+                [ -n "$rb_entry" ] || continue
+                rb_partial_lines=$((rb_partial_lines + 1))
+                [ "$rb_partial_lines" -le 3 ] || continue
+                rb_ip=${rb_entry%%(*}
+                rb_why=${rb_entry#*(}; rb_why=${rb_why%)}
+                case "$rb_why" in
+                    upload,iface-missing:*)
+                        rb_if=${rb_why#upload,iface-missing:}
+                        if [ "$rb_ip" = "global" ]; then
+                            warn rollback-partial "the last rollback could not verify the global upload limit: it was recorded on $rb_if, which no longer exists. The upload limit is unconfirmed until the hotspot comes back"
+                        else
+                            warn rollback-partial "the last rollback could not verify the upload limit recorded for $rb_ip: it was recorded on $rb_if, which no longer exists. That device's upload limit is unconfirmed until it connects again"
+                        fi
+                        ;;
+                    upload,v6)
+                        if [ "$rb_ip" = "global" ]; then
+                            warn rollback-partial "the last rollback kept the IPv4 limits but could not reinstall the global IPv6 upload filter (this kernel rejected an IPv6 filter). The IPv4 limit is active; IPv6 upload is not limited"
+                        else
+                            warn rollback-partial "the last rollback kept the IPv4 limits but could not reinstall the IPv6 upload filter for $rb_ip (this kernel rejected an IPv6 filter). The IPv4 limit is active; IPv6 upload from that device is not limited"
+                        fi
+                        ;;
+                    *)
+                        warn rollback-partial "the last rollback restored the IPv4 rules but could not restore everything: $rb_entry"
+                        ;;
+                esac
+            done
+            [ "$rb_partial_lines" -gt 0 ] || warn rollback-partial "the last rollback restored the IPv4 rules but reported partial coverage: ${last:-unreadable}"
+            warn rollback-log "last rollback: ${last:-unreadable}"
+        else
+            warn rollback-log "last rollback: ${last:-unreadable}"
+        fi
     else
         ok rollback-log "no rollback recorded"
     fi

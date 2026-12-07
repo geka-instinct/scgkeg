@@ -576,6 +576,9 @@ assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "match ip src 192.168.
 assert_not_contains "$(cat "$LOG")" "fail open to no-limit" "M24 a v6 node that cannot be reinstalled does not fail open"
 assert_not_contains "$(cat "$LOG")" "restore_ok=1" "M24 a partial restore is not reported as restored"
 assert_contains "$(cat "$LOG")" "restore_ok=partial" "M24 the rollback reports the partial restore"
+doc=$(run_script doctor.sh 2>&1 || true)
+assert_contains "$doc" "WARN rollback-partial: the last rollback kept the IPv4 limits but could not reinstall the IPv6 upload filter for 192.168.43.5 (this kernel rejected an IPv6 filter). The IPv4 limit is active; IPv6 upload from that device is not limited" "M24 doctor says in words what a partial rollback means"
+assert_not_contains "$doc" "FAIL rollback-partial" "M24 the partial rollback is a warning, not a failure"
 pass "M24: a v6 node that cannot be reinstalled stays partial and keeps the IPv4 rules"
 
 # --- M26: a recorded row whose interface is gone is named, not skipped ------
@@ -597,9 +600,11 @@ ping_seq pass pass fail fail pass
 run_script qos_engine.sh apply-device-up 192.168.43.5 256 wlan1 >/dev/null 2>&1 && fail "M26 the second apply succeeded despite the post-apply connectivity failure" || pass "M26 the apply fails when connectivity breaks after it"
 assert_contains "$(snap_section qos.devices.up)" "wlan9" "M26 the snapshot carries the row as it stood"
 assert_not_contains "$(cat "$LOG")" "restore_ok=1" "M26 a row the check cannot verify is not reported as restored"
-assert_contains "$(cat "$LOG")" "restore_ok=partial partial=192.168.43.5(upload,iface-missing)" "M26 the row with a missing interface is named in the partial list"
+assert_contains "$(cat "$LOG")" "restore_ok=partial partial=192.168.43.5(upload,iface-missing:wlan9)" "M26 the row with a missing interface is named in the partial list"
 assert_not_contains "$(cat "$LOG")" "fail open to no-limit" "M26 a missing interface does not fail open"
 assert_contains "$(cat "$STATE/data/qos.error")" "iface-missing" "M26 qos.error names the unverifiable row"
+doc=$(run_script doctor.sh 2>&1 || true)
+assert_contains "$doc" "WARN rollback-partial: the last rollback could not verify the upload limit recorded for 192.168.43.5: it was recorded on wlan9, which no longer exists. That device's upload limit is unconfirmed until it connects again" "M26 doctor says the unverifiable limit is unconfirmed, and what to do about it"
 pass "M26: a recorded row whose interface is gone is named, never silently restored"
 
 finish
