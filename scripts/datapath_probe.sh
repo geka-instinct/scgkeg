@@ -192,35 +192,37 @@ probe_signature() {
     printf '%s|%s|%s|%s\n' "$_sg_iface" "$_sg_pref" "$_sg_kbps" "$_sg_devices"
 }
 
-# "bytes dropped" of the FIRST police node at PREF on IFACE (the first
-# node is the effective limiter — the v1.3.5 duplicate-filter lesson —
-# and it is also the node every upload packet reaching the pref meets).
-# Prints nothing and returns 1 when no police node at that pref carries
-# counters. Reads both tc layouts: real tc prints the Sent line under
-# the filter record, the test mock prints it right after the filter line.
+# "bytes pkts dropped" summed over EVERY police node of one protocol at
+# PREF on IFACE (a v4 and a v6 node share the pref by design, and
+# duplicates happen when the delete-then-add invariant breaks).
+#   police_sample IFACE PREF [PROTO] — PROTO is `ip` (default), `ipv6`,
+#   or `any` (both protocols summed). The probe passes `any` when an IPv6
+#   node exists at the pref (caveat decision, solution 1: the IPv6
+#   traffic is policed by that node, so its Sent belongs in A), else
+#   `ip`. Prints nothing and returns 1 when no matching police node at
+# that pref carries counters. Reads both tc layouts: real tc prints the
+# Sent line under the filter record, the test mock prints it right after
+# the filter line.
 police_sample() {
-    _ps_iface="$1"; _ps_pref="$2"
+    _ps_iface="$1"; _ps_pref="$2"; _ps_proto="${3:-ip}"
     scgkeg_set_ingress_parent "$_ps_iface" 2>/dev/null
     # shellcheck disable=SC2086
     _ps_listing=$(scgkeg_tc -s filter show dev "$_ps_iface" $SCGKEG_INGRESS_PARENT 2>/dev/null | scgkeg_strip_noise)
     [ -n "$_ps_listing" ] || return 1
-    printf '%s\n' "$_ps_listing" | "$SCGKEG_AWK" -v want="$_ps_pref" '
-        /^filter / { cur = ""; for (i = 1; i <= NF; i++) if ($i == "pref" || $i == "prio") cur = $(i + 1) }
-        $1 == "Sent" && cur == want {
-            dropped = 0
-            for (i = 1; i <= NF; i++) if ($i ~ /dropped/) { d = $(i + 1); gsub(/[^0-9]/, "", d); dropped = d + 0 }
-            print $2, dropped
-            exit
-        }'
+    printf '%s\n' "$_ps_listing" | "$SCGKEG_AWK" -v want="$_ps_pref" -v want_proto="$_ps_proto" '
+        /^filter / { cur = ""; proto = ""; for (i = 1; i <= NF; i++) { if ($i == "pref" || $i == "prio") cur = $(i + 1); if ($i == "protocol") proto = $(i + 1) } }
+        $1 == "Sent" && cur == want && (want_proto == "any" || proto == want_proto) {
+            d = 0
+            for (i = 1; i <= NF; i++) if ($i ~ /dropped/) { dd = $(i + 1); gsub(/[^0-9]/, "", dd); d = dd + 0 }
+            bytes += $2; pkts += $4; dropped += d; found = 1 }
+        END { if (found) print bytes + 0, pkts + 0, dropped + 0; else exit 1 }'
 }
 
 # Number of IPv4 police nodes at PREF on IFACE. The IPv6 catch-all
 # (PR #13) sits at the same pref as a separate node by design, so an
 # unscoped count reads 2 on a dual-stack interface; the probe measures
 # the IPv4 police, so only its nodes are counted here. More than one
-# IPv4 node means the delete-then-add invariant broke; the first node's
-# counters are still the traffic reaching the pref, so the probe keeps
-# working.
+# IPv4 node means the delete-then-add invariant broke; police_sample sums every matching node's counters, so the probe keeps working.
 police_node_count() {
     _pn_iface="$1"; _pn_pref="$2"
     scgkeg_ingress_police_count "$_pn_iface" "$_pn_pref" ip 2>/dev/null || true
@@ -260,7 +262,8 @@ probe_write_state() {
     # $1 verdict, $2 reason, $3 iface, $4 upstream, $5 pref, $6 window,
     # $7 police_bytes, $8 iface_rx_bytes, $9 upstream_bytes,
     # ${10} police_dropped, ${11} police_nodes, ${12} fraction_percent,
-    # ${13} soc, ${14} configured_kbps, ${15} ipv6_caveat, ${16} signature
+    # ${13} soc, ${14} configured_kbps, ${15} ipv6_caveat, ${16} signature,
+    # ${17} police_pkts
     _ws_content="verdict=$1
 reason=$2
 iface=$3
@@ -277,6 +280,7 @@ soc=${13}
 configured_kbps=${14}
 ipv6_caveat=${15}
 signature=${16}
+police_pkts=${17}
 ts=$(scgkeg_now)"
     scgkeg_atomic_write "$PROBE_FILE" "$_ws_content"
 }
@@ -319,8 +323,23 @@ probe_cmd() {
     _pc_soc=$(probe_soc)
     _pc_kbps=$(probe_configured_kbps)
     _pc_signature=$(probe_signature "$_pc_iface" "$_pc_pref")
+    # The caveat fires only when IPv6 clients exist AND no IPv6 police node covers them at this pref: a client with an IPv6 address is not by itself proof that IPv6 is unshaped — when the IPv6 node is installed, the IPv6 traffic is policed (by that node) and the bypassed reading stands on its own evidence. An unreadable node count fails safe: the caveat fires, withholding bypassed.
+    # The same node count decides what police_sample measures: when an
+    # IPv6 node exists at the pref, A aggregates the IPv4 and IPv6 police
+    # Sent together (caveat decision, solution 1); otherwise A is IPv4
+    # only. An unreadable count samples IPv4 only, the prior behaviour.
+    _pc_ipv6_nodes=$(scgkeg_ingress_police_count "$_pc_iface" "$_pc_pref" ipv6 2>/dev/null || true)
+    case "${_pc_ipv6_nodes:-0}" in
+        ''|*[!0-9]*|0) _pc_proto=ip ;;
+        *) _pc_proto=any ;;
+    esac
     _pc_ipv6=0
-    [ -n "$(scgkeg_ipv6_unshaped 2>/dev/null || true)" ] && _pc_ipv6=1
+    if [ -n "$(scgkeg_ipv6_unshaped 2>/dev/null || true)" ]; then
+        case "${_pc_ipv6_nodes:-0}" in
+            0) _pc_ipv6=1 ;;
+            *[!0-9]*) _pc_ipv6=1 ;;
+        esac
+    fi
 
     # The running marker stops two probes (supervisor + hand-run) from
     # measuring the same window and overwriting each other's result.
@@ -331,13 +350,14 @@ probe_cmd() {
     printf '%s\n' "$$" > "$RUNNING_FILE" 2>/dev/null || true
     trap probe_cleanup_marker EXIT INT TERM HUP
 
-    _pc_a1_text=$(police_sample "$_pc_iface" "$_pc_pref" 2>/dev/null) || _pc_a1_text=""
+    _pc_a1_text=$(police_sample "$_pc_iface" "$_pc_pref" "$_pc_proto" 2>/dev/null) || _pc_a1_text=""
     if [ -z "$_pc_a1_text" ]; then
         probe_inconclusive "no upload police at pref $_pc_pref on $_pc_iface"
         return 2
     fi
-    _pc_a1_bytes=${_pc_a1_text%% *}; _pc_a1_dropped=${_pc_a1_text#* }
-    if ! scgkeg_valid_uint "$_pc_a1_bytes" || ! scgkeg_valid_uint "$_pc_a1_dropped"; then
+    _pc_a1_bytes=${_pc_a1_text%% *}; _pc_a1_rest=${_pc_a1_text#* }
+    _pc_a1_pkts=${_pc_a1_rest%% *}; _pc_a1_dropped=${_pc_a1_rest#* }
+    if ! scgkeg_valid_uint "$_pc_a1_bytes" || ! scgkeg_valid_uint "$_pc_a1_pkts" || ! scgkeg_valid_uint "$_pc_a1_dropped"; then
         probe_inconclusive "cannot read police counters at pref $_pc_pref on $_pc_iface"
         return 2
     fi
@@ -357,13 +377,14 @@ probe_cmd() {
 
     scgkeg_sleep "$_pc_window"
 
-    _pc_a2_text=$(police_sample "$_pc_iface" "$_pc_pref" 2>/dev/null) || _pc_a2_text=""
+    _pc_a2_text=$(police_sample "$_pc_iface" "$_pc_pref" "$_pc_proto" 2>/dev/null) || _pc_a2_text=""
     if [ -z "$_pc_a2_text" ]; then
         probe_inconclusive "upload police at pref $_pc_pref disappeared mid-window"
         return 2
     fi
-    _pc_a2_bytes=${_pc_a2_text%% *}; _pc_a2_dropped=${_pc_a2_text#* }
-    if ! scgkeg_valid_uint "$_pc_a2_bytes" || ! scgkeg_valid_uint "$_pc_a2_dropped"; then
+    _pc_a2_bytes=${_pc_a2_text%% *}; _pc_a2_rest=${_pc_a2_text#* }
+    _pc_a2_pkts=${_pc_a2_rest%% *}; _pc_a2_dropped=${_pc_a2_rest#* }
+    if ! scgkeg_valid_uint "$_pc_a2_bytes" || ! scgkeg_valid_uint "$_pc_a2_pkts" || ! scgkeg_valid_uint "$_pc_a2_dropped"; then
         probe_inconclusive "cannot read police counters at pref $_pc_pref on $_pc_iface"
         return 2
     fi
@@ -379,6 +400,7 @@ probe_cmd() {
     fi
 
     _pc_a=$((_pc_a2_bytes - _pc_a1_bytes))
+    _pc_p=$((_pc_a2_pkts - _pc_a1_pkts))
     _pc_b=$((_pc_b2 - _pc_b1))
     _pc_d=$((_pc_a2_dropped - _pc_a1_dropped))
     if [ "$_pc_c_ok" = "1" ]; then _pc_c=$((_pc_c2 - _pc_c1)); else _pc_c=""; fi
@@ -387,8 +409,8 @@ probe_cmd() {
     # police was re-installed) mid-window: the window is discarded, never
     # judged. A negative drop delta is the same event seen from the
     # police side.
-    if [ "$_pc_a" -lt 0 ] || [ "$_pc_b" -lt 0 ] || [ "$_pc_d" -lt 0 ] || { [ -n "$_pc_c" ] && [ "$_pc_c" -lt 0 ]; }; then
-        _pc_a=""; _pc_b=""; _pc_c=""; _pc_d=""; _pc_fraction=""
+    if [ "$_pc_a" -lt 0 ] || [ "$_pc_p" -lt 0 ] || [ "$_pc_b" -lt 0 ] || [ "$_pc_d" -lt 0 ] || { [ -n "$_pc_c" ] && [ "$_pc_c" -lt 0 ]; }; then
+        _pc_a=""; _pc_p=""; _pc_b=""; _pc_c=""; _pc_d=""; _pc_fraction=""
         probe_inconclusive "counters reset mid-window (interface restarted?)"
         return 2
     fi
@@ -398,17 +420,34 @@ probe_cmd() {
         return 2
     fi
     _pc_fraction=$((_pc_a * 100 / _pc_b))
+    # Branch S (confirmed on-device 2026-12-07): Sent counts the bytes the
+    # police saw, so A/B is the seen fraction. Split enforced by whether the
+    # police is actively limiting, and withhold bypassed when IPv6 clients
+    # exist but no IPv6 police node covers them (B then mixes IPv6 traffic no
+    # police node sees).
+    _pc_limiting=0
+    # Branch S: Sent pkts already counts every seen packet (passed + dropped), so the handled count IS _pc_p — adding _pc_d again would double-count the dropped packets and under-detect limiting.
+    _pc_handled=$_pc_p
+    if [ "$_pc_d" -ge 10 ] && [ $((_pc_d * 20)) -ge "$_pc_handled" ] 2>/dev/null; then
+        _pc_limiting=1
+    fi
+    _pc_reason=""
     if [ $((_pc_a * 5)) -ge $((_pc_b * 4)) ]; then
         _pc_verdict=enforced
+        if [ "$_pc_limiting" = "1" ]; then _pc_reason="rate-limited"; else _pc_reason="not-exceeded"; fi
     elif [ $((_pc_a * 2)) -lt "$_pc_b" ]; then
-        _pc_verdict=bypassed
+        if [ "$_pc_ipv6" = "1" ]; then
+            _pc_verdict=partial
+        else
+            _pc_verdict=bypassed
+        fi
     else
         _pc_verdict=partial
     fi
 
-    probe_write_state "$_pc_verdict" "" "$_pc_iface" "$_pc_upstream" "$_pc_pref" "$_pc_window" \
+    probe_write_state "$_pc_verdict" "$_pc_reason" "$_pc_iface" "$_pc_upstream" "$_pc_pref" "$_pc_window" \
         "$_pc_a" "$_pc_b" "$_pc_c" "$_pc_d" "$_pc_nodes" "$_pc_fraction" \
-        "$_pc_soc" "$_pc_kbps" "$_pc_ipv6" "$_pc_signature"
+        "$_pc_soc" "$_pc_kbps" "$_pc_ipv6" "$_pc_signature" "$_pc_p"
     scgkeg_log "upload probe: $_pc_verdict (police +${_pc_a}B of interface +${_pc_b}B = ${_pc_fraction}%, pref $_pc_pref, ${_pc_window}s)"
     printf 'Upload probe: %s\n' "$_pc_verdict"
     printf 'Hotspot interface: %s (police pref %s, %ss window)\n' "$_pc_iface" "$_pc_pref" "$_pc_window"
@@ -422,7 +461,7 @@ probe_cmd() {
     printf 'Police saw %s%% of the upload\n' "$_pc_fraction"
     printf 'Configured upload: %s kbit/s; SoC: %s\n' "$_pc_kbps" "$_pc_soc"
     if [ "$_pc_ipv6" = "1" ]; then
-        printf 'Note: a client has a global IPv6 address; the police matches IPv4 only, so the fraction above is a lower bound for total upload.\n'
+        printf 'Note: a client has a global IPv6 address but no IPv6 police node is installed; the police matches IPv4 only, so the fraction above is a lower bound for total upload.\n'
     fi
     case "$_pc_verdict" in
         enforced)

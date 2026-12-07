@@ -234,11 +234,13 @@ mutation, e.g. a foreign qdisc) does nothing and reports the refusal.
 Reconcile's own repairs are not guarded: reconcile re-applies the saved
 policy, which already passed verification when installed.
 
+**Orphaned global rules (audit 3.5).** A global apply that fails after installing its kernel rule but before saving the owner record leaves an ownerless rule the next apply refuses as foreign: an upload police filter at pref 999 (the second verification, or the owner/policy save, returns without deleting it) or an htb root with no owner file. The apply itself is the primary defence: it deletes the filter (both protocols, looping until none remains, bounded at 3 attempts) or the root before returning on any failure after the install. The rollback sweep is the second chance, with two new steps gated on proof the failed apply added the rule: step 5 removes a pref-999 police filter when the snapshot has no global upload policy and the markers show the apply added a node; step 6 removes an htb root when the snapshot has no global policy, the root appeared across the apply, and no owner file exists. A foreign filter fails both gates (the guard refuses before mutating, so the markers do not move), so it is never touched. The markers and the live-check count both protocols, fail-open checks the 999 count even with no owner record (so it cannot claim the rules are cleared while an orphan still enforces), and the doctor reports an orphan as FAIL with the exact manual delete command. Orphans created before this fix, or by a crash, are recovered only by the sweep (when a guarded apply fails) or by the manual delete the doctor prints; reconcile never deletes an ownerless rule on its own, because it has no evidence the rule is the module's.
+
 **If the restore itself fails.** The fallback is fail open to no-limit,
 loudly: the owned kernel rules are cleared and verified gone, `qos.error`
 says the rollback failed and the rules were cleared, and the policy files
 keep describing the previous policy so the next supervisor tick retries
-the restore. This is PROVISIONAL — a safety trade-off (a half-installed
+the restore. Fail-open verifies the pref-999 count on the fail-open interface even when no owner record exists, so it cannot report success while an orphaned police filter still enforces. This is PROVISIONAL — a safety trade-off (a half-installed
 tree of unknown shape is worse than no shaping), pending the user's
 explicit call.
 
@@ -462,13 +464,14 @@ Deltas are folded into `data/analytics.devices` (`day|mac|down_bytes|
 up_bytes|up_drops`, 30-day retention, same atomic-write + backup discipline
 as the other state files) against the last sample in
 `run/analytics.devices.last` (`mac|dl_class|dl_bytes|up_prio|up_bytes|
-up_drops`). A counter that went backwards — a qdisc rebuild zeroes the
+up_drops`). A download counter that went backwards — a qdisc rebuild zeroes the
 counters — or a class/prio that changed re-baselines that direction instead
-of counting as negative usage or a huge jump. `up_drops` is the packet count
-the police dropped. Sent bytes are taken as the bytes the police let through
-and drops are reported separately, never added to usage; this reading of the
-police counters must be confirmed on-device against a known upload (see the
-V2-A PR's verification list).
+of counting as negative usage or a huge jump. The computed upload bytes are
+different: the let-through estimate is not monotonic, so a nonzero dip in
+`up_bytes` at the same prio keeps the old baseline (delta 0) instead of
+re-baselining — only a prio change or a reset of `up_bytes` to zero
+re-baselines the upload direction. `up_drops` is the packet count
+the police dropped. Sent bytes are the bytes the police saw (the offered upload), not the bytes it let through — confirmed on-device 2026-12-07 by the loopback police test (fix #4 design §3). `up_bytes` is therefore the estimated delivered bytes: Sent minus dropped packets at the mean packet size, clamped to [0, Sent]. The estimate is biased slightly up on the assumption that dropped packets skew larger than passed ones, so the subtraction is too small; that is the safe direction for a quota (it can only over-count usage slightly, never under-count it). `up_drops` is the packet count the police dropped, reported separately and never added to usage.
 The catch-all upload slot (pref 999) and netd's BPF slots (pref 2/3) are
 outside the per-device range and never produce a row. With only BusyBox tc
 there are no class counters, so `device-counters` prints a warning and no
@@ -655,8 +658,10 @@ Decisions that follow from it:
   policy, because a user may cap only one direction. Reconcile only acts on
   drift, so a matching policy costs no `tc` calls and no flash writes.
 - **Drops are counted by the kernel.** `tc -s filter show dev <if> ingress`
-  reports dropped packets and bytes per slot, which is the raw material for
+  reports dropped packets per slot (there is no dropped-bytes field — only a dropped-packet count), which is the raw material for
   per-device upload accounting in a later version.
+
+**Probe verdict.** `scripts/datapath_probe.sh` judges whether the installed upload police actually sees the client upload, by comparing police Sent bytes against hotspot interface RX bytes over a window: `enforced` (police sees ≥80%), `bypassed` (<50%), `partial` (50–80%), or `inconclusive` (idle traffic or a counter reset). The fraction is the share of the upload the police SAW, not the share it let through — confirmed on-device 2026-12-07 (Branch S, fix #4). An `enforced` verdict carries a reason: `rate-limited` when the dropped-packet count shows the police is actively limiting, else `not-exceeded`. When IPv6 clients exist but no IPv6 police node is installed at the pref, a `bypassed` reading is withheld to `partial`, because the interface RX counter mixes IPv6 traffic no police node sees. The probe sums the Sent counters of every police node at the pref: IPv4 always, plus the IPv6 sibling node when one is installed there (duplicate nodes are summed, not read as the first block only).
 
 IFB-based shaping is the upgrade path if drop-on-excess turns out to be too
 harsh on a device: it needs `modprobe ifb` (or a built-in `ifb` driver) and a

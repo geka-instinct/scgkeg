@@ -376,7 +376,8 @@ qos_live_matches_snapshot() (
             ingress_recorded_filters_gone "$up_iface" "$snap_up_owner" || return 1
         done
         if [ -n "$check_iface" ] && scgkeg_iface_exists "$check_iface" && ingress_present "$check_iface" 2>/dev/null; then
-            [ "$(scgkeg_ingress_police_count "$check_iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" 2>/dev/null)" = "0" ] || return 1
+            [ "$(scgkeg_ingress_police_count "$check_iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" ip 2>/dev/null || echo 1)" = "0" ] || return 1
+            [ "$(scgkeg_ingress_police_count "$check_iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" ipv6 2>/dev/null || echo 1)" = "0" ] || return 1
         fi
     fi
     return 0
@@ -550,6 +551,33 @@ qos_rollback_sweep() (
             esac
         fi
     fi
+    # 5. Same-interface global-upload orphan: the apply installed the
+    #    catch-all police filter but failed before saving ownership, so
+    #    no policy file exists to restore and the guard would refuse the
+    #    next apply. Fire only when the snapshot has no global upload
+    #    policy and the markers prove this apply added a node at the
+    #    global prio (a foreign filter fails the marker gate, because
+    #    the guard refuses before mutating, so pre == post).
+    if [ "$sw_trigger" = "apply-global-up" ] && ! qos_snapshot_has global.up.conf 2>/dev/null && [ "${sw_post_up:-0}" -gt "${sw_pre_up:-0}" ] 2>/dev/null; then
+        if [ "$(scgkeg_ingress_police_count "$sw_iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" ip 2>/dev/null || echo 0)" != "0" ] || [ "$(scgkeg_ingress_police_count "$sw_iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" ipv6 2>/dev/null || echo 0)" != "0" ]; then
+            scgkeg_ingress_del_pref "$sw_iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" 2>/dev/null || true
+            scgkeg_log "rollback: removed the failed apply's orphaned upload police filter at prio $SCGKEG_INGRESS_GLOBAL_PRIO from $sw_iface"
+        fi
+    fi
+    # 6. Same-interface download-root orphan: the apply installed an htb
+    #    root but failed before saving ownership, so no policy file exists
+    #    to restore. Fire only when the snapshot has no global policy, the
+    #    root appeared across the apply, it is our htb root with handle 1:,
+    #    and no owner file exists (a foreign root fails the root-change
+    #    gate, because the apply refuses before mutating).
+    if [ "$sw_trigger" = "apply-global" ] && ! qos_snapshot_has global.conf 2>/dev/null && [ "$sw_pre_root" != "$sw_post_root" ] && [ ! -f "$OWNER_FILE" ]; then
+        sw_kind=$(scgkeg_root_qdisc_kind "$sw_iface" 2>/dev/null || true)
+        sw_handle=$(scgkeg_root_handle "$sw_iface" 2>/dev/null || true)
+        if [ "$sw_kind" = "htb" ] && [ "$sw_handle" = "$SCGKEG_ROOT_HANDLE" ]; then
+            scgkeg_tc qdisc del dev "$sw_iface" root 2>/dev/null || true
+            scgkeg_log "rollback: removed the failed apply's orphaned htb root from $sw_iface"
+        fi
+    fi
     return 0
 )
 
@@ -579,6 +607,14 @@ qos_fail_open() (
     fi
     if [ -n "$fo_up_owner" ] && scgkeg_iface_exists "$fo_up_owner" && ingress_present "$fo_up_owner" 2>/dev/null; then
         ingress_recorded_filters_gone "$fo_up_owner" "$fo_up_owner" 2>/dev/null || fo_ok=0
+    fi
+    # Owner-independent: a 999 node with no owner record is still an
+    # enforcing police filter (3.5 orphan). The owner-gated check above
+    # skips it, so without this the "owned rules cleared" claim would
+    # be false while the orphan police still enforces.
+    if scgkeg_iface_exists "$fo_iface" && ingress_present "$fo_iface" 2>/dev/null; then
+        [ "$(scgkeg_ingress_police_count "$fo_iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" ip 2>/dev/null || echo 1)" = "0" ] || fo_ok=0
+        [ "$(scgkeg_ingress_police_count "$fo_iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" ipv6 2>/dev/null || echo 1)" = "0" ] || fo_ok=0
     fi
     if [ "$fo_ok" = "1" ]; then
         scgkeg_error "rollback failed; owned rules cleared (fail open to no-limit): $fo_reason — the previous policy is still recorded, the next supervisor tick retries restoring it"
@@ -741,12 +777,12 @@ qos_guarded_apply() (
         apply-device-up)
             ga_prio=$(device_up_prio_for "$ga_key" 2>/dev/null || true)
             [ -n "$ga_prio" ] || ga_prio=$(device_up_alloc_prio 2>/dev/null || true)
-            ga_pre_up=$(scgkeg_ingress_police_count "$ga_iface" "$ga_prio" 2>/dev/null || true)
+            ga_pre_up=$(( $(scgkeg_ingress_police_count "$ga_iface" "$ga_prio" ip 2>/dev/null || echo 0) + $(scgkeg_ingress_police_count "$ga_iface" "$ga_prio" ipv6 2>/dev/null || echo 0) ))
             [ -n "$ga_pre_up" ] || ga_pre_up=0
             ;;
         apply-global-up)
             ga_prio="$SCGKEG_INGRESS_GLOBAL_PRIO"
-            ga_pre_up=$(scgkeg_ingress_police_count "$ga_iface" "$ga_prio" 2>/dev/null || true)
+            ga_pre_up=$(( $(scgkeg_ingress_police_count "$ga_iface" "$ga_prio" ip 2>/dev/null || echo 0) + $(scgkeg_ingress_police_count "$ga_iface" "$ga_prio" ipv6 2>/dev/null || echo 0) ))
             [ -n "$ga_pre_up" ] || ga_pre_up=0
             ;;
     esac
@@ -759,7 +795,7 @@ qos_guarded_apply() (
             [ -n "$ga_post_down" ] || ga_post_down=0
             ;;
         apply-device-up|apply-global-up)
-            ga_post_up=$(scgkeg_ingress_police_count "$ga_iface" "$ga_prio" 2>/dev/null || true)
+            ga_post_up=$(( $(scgkeg_ingress_police_count "$ga_iface" "$ga_prio" ip 2>/dev/null || echo 0) + $(scgkeg_ingress_police_count "$ga_iface" "$ga_prio" ipv6 2>/dev/null || echo 0) ))
             [ -n "$ga_post_up" ] || ga_post_up=0
             ;;
     esac
@@ -1299,6 +1335,7 @@ apply_root_htb() (
         installed=$(scgkeg_root_qdisc_kind "$iface" 2>/dev/null || true)
         if [ "$installed" != "htb" ]; then
             write_error "verification failed: root qdisc on $iface is ${installed:-unknown}, expected htb"
+            scgkeg_tc qdisc del dev "$iface" root 2>/dev/null || true
             return 1
         fi
     fi
@@ -1309,12 +1346,13 @@ apply_root_htb() (
     # capped by HTB at the parent's ceil, so 1:1 must hold the sum of
     # all configured caps.
     total=$(scgkeg_total_ceiling_kbps "$iface" "$kbps" 2>/dev/null || true)
-    scgkeg_valid_uint "$total" || { write_error "cannot compute the total ceiling on $iface"; return 1; }
+    scgkeg_valid_uint "$total" || { write_error "cannot compute the total ceiling on $iface"; scgkeg_tc qdisc del dev "$iface" root 2>/dev/null || true; return 1; }
     scgkeg_tc class replace dev "$iface" parent "$SCGKEG_ROOT_HANDLE" \
         classid "1:$SCGKEG_TOTAL_CLASS" htb rate "${total}kbit" ceil "${total}kbit" \
         quantum "$SCGKEG_HTB_QUANTUM_BYTES" \
         2>"$ERROR_FILE" || {
         write_error "failed to install the total htb class on $iface: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
+        scgkeg_tc qdisc del dev "$iface" root 2>/dev/null || true
         return 1
     }
     scgkeg_tc class replace dev "$iface" parent "1:$SCGKEG_TOTAL_CLASS" \
@@ -1322,14 +1360,17 @@ apply_root_htb() (
         quantum "$SCGKEG_HTB_QUANTUM_BYTES" \
         2>"$ERROR_FILE" || {
         write_error "failed to install global htb class on $iface: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
+        scgkeg_tc qdisc del dev "$iface" root 2>/dev/null || true
         return 1
     }
     if ! scgkeg_class_rate_ok "$iface" "1:$SCGKEG_TOTAL_CLASS" "$total"; then
         write_error "verification failed: total class 1:$SCGKEG_TOTAL_CLASS on $iface is not ${total}kbit"
+        scgkeg_tc qdisc del dev "$iface" root 2>/dev/null || true
         return 1
     fi
     if ! scgkeg_class_rate_ok "$iface" "1:$SCGKEG_GLOBAL_CLASS" "$kbps"; then
         write_error "verification failed: default class 1:$SCGKEG_GLOBAL_CLASS on $iface is not ${kbps}kbit"
+        scgkeg_tc qdisc del dev "$iface" root 2>/dev/null || true
         return 1
     fi
     # The default class carries the leaf too: unmatched traffic gets the
@@ -1351,6 +1392,7 @@ apply_root_tbf() (
     }
     if ! scgkeg_qdisc_rate_ok "$iface" "$kbps"; then
         write_error "verification failed: tbf root on $iface does not carry ${kbps}kbit"
+        scgkeg_tc qdisc del dev "$iface" root 2>/dev/null || true
         return 1
     fi
     return 0
@@ -1755,6 +1797,13 @@ apply_global_up() (
             return 1
         fi
         if ! ingress_global_single "$iface" "$kbps"; then
+            # The reinstalled node is live but unverified: delete it before
+            # returning, or the next apply is refused by the foreign-filter
+            # guard (3.5). Both protocols: the IPv6 catch-all is not installed
+            # yet here, but a stale v6 node from an earlier partial state
+            # must not survive either.
+            scgkeg_ingress_del_pref "$iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" || \
+                scgkeg_log "WARNING: could not delete the unverified upload police filter on $iface pref $SCGKEG_INGRESS_GLOBAL_PRIO; the next apply may be refused — delete it by hand: tc filter del dev $iface ingress pref $SCGKEG_INGRESS_GLOBAL_PRIO"
             write_error "verification failed: upload police filter on $iface is not a single ${kbps}kbit node at pref $SCGKEG_INGRESS_GLOBAL_PRIO"
             return 1
         fi
@@ -1786,7 +1835,7 @@ apply_global_up() (
         scgkeg_log "IPv6 upload catch-all not installed on $iface (capability: $up_v6); global upload is IPv4-only"
     fi
 
-    save_owner_up "$iface" || { write_error "could not save upload ownership state"; return 1; }
+    save_owner_up "$iface" || { write_error "could not save upload ownership state"; scgkeg_ingress_del_pref "$iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" 2>/dev/null || scgkeg_log "WARNING: could not delete the orphaned upload police filter on $iface pref $SCGKEG_INGRESS_GLOBAL_PRIO; the next apply may be refused — delete it by hand: tc filter del dev $iface ingress pref $SCGKEG_INGRESS_GLOBAL_PRIO"; return 1; }
     # IPV6= is a record of what this apply managed to install, kept for the
     # diagnostic bundle. Nothing reads it back as state: the authoritative
     # answer to "is the IPv6 node there" is tc itself (ingress_global_matches
@@ -1796,7 +1845,7 @@ LIMIT_KBIT=${kbps}kbit
 IFACE=$iface
 MODE=ingress-police
 IPV6=$up_v6
-TS=$(scgkeg_now)" || return 1
+TS=$(scgkeg_now)" || { scgkeg_ingress_del_pref "$iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" 2>/dev/null || scgkeg_log "WARNING: could not delete the orphaned upload police filter on $iface pref $SCGKEG_INGRESS_GLOBAL_PRIO; the next apply may be refused — delete it by hand: tc filter del dev $iface ingress pref $SCGKEG_INGRESS_GLOBAL_PRIO"; return 1; }
     # Deliberately NOT recording the attempt here: the reconcile retry is what
     # records it, so an apply that left the IPv6 node missing still gets its
     # one retry this boot. Recording it here made the retry unreachable on a
@@ -3161,6 +3210,27 @@ status() (
                     fi
                 done
             done
+            # Orphan (3.5): a node at the global prio with no owner record,
+            # or an htb root with no owner record, blocks the next apply;
+            # say so plainly instead of leaving the listing to speak.
+            # shellcheck disable=SC2086
+            for orphan_proto in ip ipv6; do
+                orphan_count=$(scgkeg_ingress_police_count "$active" "$SCGKEG_INGRESS_GLOBAL_PRIO" "$orphan_proto" 2>/dev/null || echo 0)
+                if [ -n "$orphan_count" ] && [ "$orphan_count" != "0" ]; then
+                    orphan_owner=$(scgkeg_get_config "$OWNER_UP_FILE" iface 2>/dev/null || true)
+                    if [ "$orphan_owner" != "$active" ]; then
+                        printf 'Upload orphan: WARNING — police filter at pref %s (%s) on %s has no owner record (orphaned by a failed apply); delete it by hand: tc filter del dev %s ingress pref %s\n' "$SCGKEG_INGRESS_GLOBAL_PRIO" "$orphan_proto" "$active" "$active" "$SCGKEG_INGRESS_GLOBAL_PRIO"
+                    fi
+                fi
+            done
+            orphan_kind=$(scgkeg_root_qdisc_kind "$active" 2>/dev/null || true)
+            orphan_handle=$(scgkeg_root_handle "$active" 2>/dev/null || true)
+            if [ "$orphan_kind" = "htb" ] && [ "$orphan_handle" = "$SCGKEG_ROOT_HANDLE" ]; then
+                orphan_owner=$(scgkeg_get_config "$OWNER_FILE" iface 2>/dev/null || true)
+                if [ "$orphan_owner" != "$active" ]; then
+                    printf 'Download orphan: WARNING — htb root on %s has no owner record (orphaned by a failed apply); delete it by hand: tc qdisc del dev %s root\n' "$active" "$active"
+                fi
+            fi
         else
             printf 'Ingress qdisc: none\n'
         fi
@@ -3379,10 +3449,12 @@ case "${1:-status}" in
     remove-device-up) remove_device_up "${2:-}"; rc=$?; bind_drop up "${2:-}"; offload_guard; exit "$rc" ;;
     cleanup) cleanup; offload_guard ;;
     emergency-cleanup) emergency_cleanup ;;
+    rollback-sweep) qos_rollback_sweep "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" "${10}" "${11}" "${12}" "${13}" ;;
+    fail-open) qos_fail_open "$2" "$3" ;;
     status) status ;;
     device-counters) device_counters "${2:-}" ;;
     *)
-        printf 'Usage: %s {capabilities|apply-global RATE [IFACE]|clear-global|apply-global-up RATE [IFACE]|clear-global-up|apply-device IP RATE [IFACE]|remove-device IP|apply-device-up IP RATE [IFACE]|remove-device-up IP|reconcile|cleanup|emergency-cleanup|status|device-counters [IFACE]}\n' "$0" >&2
+        printf 'Usage: %s {capabilities|apply-global RATE [IFACE]|clear-global|apply-global-up RATE [IFACE]|clear-global-up|apply-device IP RATE [IFACE]|remove-device IP|apply-device-up IP RATE [IFACE]|remove-device-up IP|reconcile|cleanup|emergency-cleanup|rollback-sweep|fail-open|status|device-counters [IFACE]}\n' "$0" >&2
         exit 2
         ;;
 esac

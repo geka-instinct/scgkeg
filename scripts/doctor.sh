@@ -296,10 +296,20 @@ check_filter_duplicates() {
             effective=${rest%%|*}; rest=${rest#*|}
             recorded=${rest%%|*}; rest=${rest#*|}
             ip=${rest%%|*}
-            if [ -n "$ip" ]; then
-                warn upload-duplicates "pref $prio holds $count police nodes for $ip; effective ${effective:-unknown} kbit/s (recorded ${recorded:-unknown} kbit/s) — re-apply the limit to leave exactly one node"
+            if [ "$prio" = "$SCGKEG_INGRESS_GLOBAL_PRIO" ]; then
+                dup_owner=$(scgkeg_get_config "$SCGKEG_DATA_DIR/qos.owner.up" iface 2>/dev/null || true)
+                if [ "$dup_owner" = "$iface" ]; then
+                    dup_advice="re-apply the limit to leave exactly one node"
+                else
+                    dup_advice="the limit cannot be re-applied while no owner record exists — delete the node by hand first: tc filter del dev $iface ingress pref $SCGKEG_INGRESS_GLOBAL_PRIO"
+                fi
             else
-                warn upload-duplicates "pref $prio holds $count police nodes; effective ${effective:-unknown} kbit/s (recorded ${recorded:-unknown} kbit/s) — re-apply the limit to leave exactly one node"
+                dup_advice="re-apply the limit to leave exactly one node"
+            fi
+            if [ -n "$ip" ]; then
+                warn upload-duplicates "pref $prio holds $count police nodes for $ip; effective ${effective:-unknown} kbit/s (recorded ${recorded:-unknown} kbit/s) — $dup_advice"
+            else
+                warn upload-duplicates "pref $prio holds $count police nodes; effective ${effective:-unknown} kbit/s (recorded ${recorded:-unknown} kbit/s) — $dup_advice"
             fi
         done
     done
@@ -316,6 +326,40 @@ check_filter_duplicates() {
             warn device-duplicates "pref $prio holds $count filter nodes for $ip (class $classid, ${recorded:-unknown} kbit/s) — re-apply the limit to leave exactly one node"
         done
     done
+}
+
+# A police node at the global prio (999) with no owner record, or an htb
+# root with handle 1: with no owner record, is an orphan left by a failed
+# apply (3.5): the next apply is refused by the foreign-filter guard, so
+# this is FAIL, not a warning. The only recovery is the manual delete
+# (or a reboot); reconcile and cleanup must never delete an unowned node
+# on their own, because the only evidence it is ours is gone.
+check_orphan() {
+    [ -n "$iface" ] || return
+    scgkeg_tc_ready || return
+    # shellcheck disable=SC2086
+    for orphan_proto in ip ipv6; do
+        orphan_count=$(scgkeg_ingress_police_count "$iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" "$orphan_proto" 2>/dev/null || echo 0)
+        if [ -n "$orphan_count" ] && [ "$orphan_count" != "0" ]; then
+            orphan_owner=$(scgkeg_get_config "$SCGKEG_DATA_DIR/qos.owner.up" iface 2>/dev/null || true)
+            if [ "$orphan_owner" != "$iface" ]; then
+                if [ "$orphan_proto" = "ipv6" ]; then
+                    orphan_del="tc filter del dev $iface ingress protocol ipv6 pref $SCGKEG_INGRESS_GLOBAL_PRIO"
+                else
+                    orphan_del="tc filter del dev $iface ingress pref $SCGKEG_INGRESS_GLOBAL_PRIO"
+                fi
+                bad upload-orphan "police filter at pref $SCGKEG_INGRESS_GLOBAL_PRIO ($orphan_proto) on $iface has no owner record (orphaned by a failed apply); re-apply is refused until it is removed — delete it by hand: $orphan_del"
+            fi
+        fi
+    done
+    orphan_kind=$(scgkeg_root_qdisc_kind "$iface" 2>/dev/null || true)
+    orphan_handle=$(scgkeg_root_handle "$iface" 2>/dev/null || true)
+    if [ "$orphan_kind" = "htb" ] && [ "$orphan_handle" = "$SCGKEG_ROOT_HANDLE" ]; then
+        orphan_owner=$(scgkeg_get_config "$SCGKEG_DATA_DIR/qos.owner" iface 2>/dev/null || true)
+        if [ "$orphan_owner" != "$iface" ]; then
+            bad download-orphan "htb root on $iface has no owner record (orphaned by a failed apply); re-apply is refused until it is removed — delete it by hand: tc qdisc del dev $iface root"
+        fi
+    fi
 }
 
 check_interface() {
@@ -693,6 +737,8 @@ check_probe() {
     police=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" police_bytes 2>/dev/null)
     tx=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" iface_rx_bytes 2>/dev/null)
     reason=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" reason 2>/dev/null)
+    dropped=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" police_dropped 2>/dev/null)
+    pkts=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" police_pkts 2>/dev/null)
     # With no upload limit installed the last verdict is history, not
     # the current state — say so instead of presenting it as current.
     if [ ! -s "$SCGKEG_DATA_DIR/global.up.conf" ] && [ ! -s "$SCGKEG_DATA_DIR/qos.devices.up" ]; then
@@ -720,7 +766,15 @@ check_probe() {
         *) kbps_text="configured ${kbps} kbit/s" ;;
     esac
     case "$verdict" in
-        enforced) ok upload-probe "enforced — ${kbps_text}; the police sees ${fraction:-?}% of the upload (pref ${pref:-?})" ;;
+        enforced)
+            if [ -n "$reason" ]; then _reason_text=" (${reason})"; else _reason_text=""; fi
+            if [ -n "$dropped" ] && [ "$dropped" -gt 0 ] 2>/dev/null; then
+                _let_through=$(scgkeg_let_through "${police:-0}" "$dropped" "${pkts:-0}")
+                ok upload-probe "enforced${_reason_text} — ${kbps_text}; offered ${police:-?} B, let-through ≈ ${_let_through:-?} B (${dropped} packets dropped, pref ${pref:-?})"
+            else
+                ok upload-probe "enforced${_reason_text} — ${kbps_text}; the police sees ${fraction:-?}% of the upload (pref ${pref:-?})"
+            fi
+            ;;
         bypassed|partial) warn upload-probe "$verdict — ${kbps_text} — NOT enforced: the police saw only ${fraction:-?}% of the upload (police +${police:-?} B of interface +${tx:-?} B, pref ${pref:-?}); the police stays installed and caps only the non-offloaded residue" ;;
         inconclusive) ok upload-probe "inconclusive — ${reason:-not enough traffic to judge}; run a client speed test, then re-probe" ;;
         *) warn upload-probe "unrecognised probe verdict: ${verdict:-<empty>}" ;;
@@ -815,6 +869,7 @@ check_interface
 check_ingress
 check_tc_ipv6
 check_filter_duplicates
+check_orphan
 check_qdisc
 check_fq_codel
 check_policy

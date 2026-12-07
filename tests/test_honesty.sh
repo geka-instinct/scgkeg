@@ -50,7 +50,11 @@ assert_not_contains "$line" "enforced" "no probe: never claims enforcement"
 write_probe enforced 90 900000 1000000 "wlan1|999|256|0" ""
 line=$(up_line)
 assert_contains "$line" "256 kbit/s — enforced" "enforced: limit shown as enforced"
-assert_contains "$line" "police saw 90% of the upload" "enforced: fraction shown"
+assert_contains "$line" "offered 900000 B, let-through ≈ 900000 B, 10 packets dropped" "enforced: offered and let-through shown (drops present)"
+# With no drops the enforced line keeps the fraction wording.
+sed -i 's/^police_dropped=10$/police_dropped=0/' "$D/offload.probe"
+line=$(up_line)
+assert_contains "$line" "police saw 90% of the upload" "enforced no drops: fraction shown"
 assert_contains "$line" "pref 999" "enforced: pref shown"
 
 # --- bypassed --------------------------------------------------------------
@@ -111,7 +115,11 @@ assert_contains "$doc" "police stays installed" "doctor bypassed: police stays i
 write_probe enforced 90 900000 1000000 "wlan1|999|256|0" ""
 doc=$(run_script doctor.sh 2>&1 || true)
 assert_contains "$doc" "OK   upload-probe: enforced — configured 256 kbit/s" "doctor enforced: verdict with the configured rate"
-assert_contains "$doc" "police sees 90% of the upload" "doctor enforced: fraction shown"
+assert_contains "$doc" "offered 900000 B, let-through ≈ 900000 B (10 packets dropped, pref 999)" "doctor enforced: offered and let-through shown (drops present)"
+# With no drops the doctor keeps the fraction wording.
+sed -i 's/^police_dropped=10$/police_dropped=0/' "$D/offload.probe"
+doc=$(run_script doctor.sh 2>&1 || true)
+assert_contains "$doc" "police sees 90% of the upload" "doctor enforced no drops: fraction shown"
 
 # --- per-device-only upload limits -----------------------------------------
 run_script qos_engine.sh clear-global-up >/dev/null 2>&1

@@ -349,6 +349,43 @@ dev_up_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && dev_up_count=$(grep -
 assert_eq "$dev_up_count" "1" "re-applying a device upload limit leaves exactly one node at its prio"
 assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "512Kbit" "the device upload node carries the newest rate"
 
+# --- a failed upload apply leaves no orphan at pref 999 (3.5) -------------
+# Arm wrong-rate so the first install lands at 1kbit: the second
+# verification fails (the node is installed but at the wrong rate).
+# Layer 1 must delete the node before returning, so the guard does not
+# refuse the next apply. Before the fix the node stayed and the second
+# apply was refused with "prio 999 ... does not own".
+printf 'qdisc clsact ffff: parent ffff:fff1\n' > "$TC_STATE/ingress.wlan1"
+rm -f "$TC_STATE/ingressfilters.wlan1" "$TC_STATE/calls" "$STATE/data/qos.owner.up" "$STATE/data/global.up.conf" "$STATE/data/qos.devices.up"
+printf '256' > "$TC_STATE/wrong-rate"
+run_script qos_engine.sh apply-global-up 256 wlan1 >/dev/null 2>&1 && fail "upload apply with the wrong rate succeeded" || pass "upload apply with the wrong rate fails"
+rm -f "$TC_STATE/wrong-rate"
+up_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && up_count=$(grep -c "protocol ip pref 999" "$TC_STATE/ingressfilters.wlan1" || true)
+assert_eq "$up_count" "0" "failed upload apply leaves zero IPv4 nodes at pref 999"
+up6_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && up6_count=$(grep -c "protocol ipv6 pref 999" "$TC_STATE/ingressfilters.wlan1" || true)
+assert_eq "$up6_count" "0" "failed upload apply leaves zero IPv6 nodes at pref 999"
+run_script qos_engine.sh apply-global-up 256 wlan1 >/dev/null 2>&1 && pass "second upload apply succeeds after the failed one" || fail "second upload apply refused after the failed one"
+up_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && up_count=$(grep -c "protocol ip pref 999" "$TC_STATE/ingressfilters.wlan1" || true)
+assert_eq "$up_count" "1" "second apply leaves exactly one IPv4 node at pref 999"
+assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "256Kbit" "the one remaining node carries the requested rate"
+rm -f "$TC_STATE/ingressfilters.wlan1" "$STATE/data/qos.owner.up" "$STATE/data/global.up.conf" "$STATE/data/qos.devices.up"
+
+# --- a failed download apply leaves no orphaned htb root (3.5) ------------
+# Arm wrong-rate so the total-class install lands at 1kbit: the class
+# read-back verification fails. Layer 1 must delete the root before
+# returning, so the next apply is not refused as a "foreign root".
+# (The rollback cannot clean this up: with no owner file the root is
+# not owned, so qos_clear_owned_down_kernel skips it.)
+rm -f "$TC_STATE/qdisc.wlan1" "$TC_STATE/classes.wlan1" "$STATE/data/qos.owner" "$STATE/data/global.conf" "$STATE/data/qos.devices" "$TC_STATE/ingress.wlan1"
+printf '512' > "$TC_STATE/wrong-rate"
+run_script qos_engine.sh apply-global 512 wlan1 >/dev/null 2>&1 && fail "download apply with the wrong rate succeeded" || pass "download apply with the wrong rate fails"
+rm -f "$TC_STATE/wrong-rate"
+[ -f "$TC_STATE/qdisc.wlan1" ] && fail "failed download apply left an htb root behind" || pass "failed download apply leaves no root"
+run_script qos_engine.sh apply-global 512 wlan1 >/dev/null 2>&1 && pass "second download apply succeeds after the failed one" || fail "second download apply refused after the failed one"
+assert_contains "$(cat "$TC_STATE/qdisc.wlan1")" "htb" "second apply installs an htb root"
+assert_contains "$(cat "$TC_STATE/classes.wlan1")" "512Kbit" "second apply installs the total class at the requested rate"
+rm -f "$TC_STATE/qdisc.wlan1" "$TC_STATE/classes.wlan1" "$STATE/data/qos.owner" "$STATE/data/global.conf" "$STATE/data/qos.devices"
+
 # --- doctor and status report duplicate nodes ----------------------------
 # Plant the pre-fix kernel state by hand (the fixed engine never creates
 # it): two pref-999 nodes, the oldest enforcing 256 while the record says
@@ -373,6 +410,20 @@ assert_contains "$doc" "pref 100 holds 2 filter nodes for 192.168.43.5" "doctor 
 st=$(run_script qos_engine.sh status 2>&1)
 assert_contains "$st" "2 filter nodes at pref 100 for 192.168.43.5" "status warns about duplicate device filters"
 rm -f "$TC_STATE/ingressfilters.wlan1" "$TC_STATE/filters.wlan1" "$STATE/data/global.up.conf" "$STATE/data/qos.owner.up" "$STATE/data/qos.devices"
+
+# --- the doctor reports a single orphaned node as a failure (3.5) ---------
+# One pref-999 node with NO owner/policy files: a failed apply left it
+# behind and the guard refuses the next apply. This is FAIL with the
+# manual delete command — not a duplicate warning (the duplicates test
+# above plants TWO nodes WITH owner/policy files, which a re-apply fixes).
+printf 'qdisc clsact ffff: parent ffff:fff1\n' > "$TC_STATE/ingress.wlan1"
+printf 'filter parent ffff: protocol ip pref 999 u32 match u32 0x0 0x0 police rate 256Kbit burst 3000b drop flowid :1\n' > "$TC_STATE/ingressfilters.wlan1"
+rm -f "$STATE/data/qos.owner.up" "$STATE/data/global.up.conf" "$STATE/data/qos.owner" "$STATE/data/global.conf" "$TC_STATE/qdisc.wlan1" "$TC_STATE/classes.wlan1"
+doc=$(run_script doctor.sh 2>&1 || true)
+assert_contains "$doc" "FAIL upload-orphan" "doctor reports the orphan as a failure, not a warning"
+assert_contains "$doc" "tc filter del dev wlan1 ingress pref 999" "doctor prints the manual delete command for the orphan"
+assert_not_contains "$doc" "download-orphan" "an upload-only orphan does not trigger the download check"
+rm -f "$TC_STATE/ingressfilters.wlan1"
 
 # --- a foreign filter in 10-99 does not block cleanup ---------------------
 # The old verification failed whenever ANY filter sat at a prio in
