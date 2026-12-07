@@ -1799,11 +1799,14 @@ scgkeg_class_counters() {
 
 # Parse `tc -s filter show dev IF ingress` and print one
 # `prio|src_ip|bytes|drops` line per per-device police slot (prio
-# SCGKEG_INGRESS_PRIO_MIN..MAX). Sent bytes are the bytes the police let
-# through; drops is the packet count the police dropped, reported
-# separately from usage. The catch-all slot (pref 999) and netd's BPF slots
-# (pref 2/3) are outside the range and never produce a row. A block with no
-# Sent line (no counters) produces no row.
+# SCGKEG_INGRESS_PRIO_MIN..MAX). Sent bytes are the bytes the police saw
+# (Branch S, confirmed on-device 2026-12-07); `bytes` here is the estimated
+# delivered bytes — seen minus dropped packets at the mean passed-packet
+# size — and `drops` is the packet count the police dropped, reported
+# separately. The estimate overstates delivered bytes slightly (dropped
+# packets skew larger), the safe direction for a quota. The catch-all slot
+# (pref 999) and netd's BPF slots (pref 2/3) are outside the range and never
+# produce a row. A block with no Sent line (no counters) produces no row.
 scgkeg_ingress_counters() {
     "$SCGKEG_AWK" -v min="$SCGKEG_INGRESS_PRIO_MIN" \
         -v max="$SCGKEG_INGRESS_PRIO_MAX" '
@@ -1840,7 +1843,17 @@ scgkeg_ingress_counters() {
                 for (i = 1; i <= NF; i++) {
                     if ($i == "(dropped" || $i == "dropped") drops = $(i + 1) + 0
                 }
-                print pref "|" src "|" $2 "|" drops
+                # Branch S: Sent counts seen bytes, so report estimated
+                # delivered bytes — seen minus dropped packets at the mean
+                # passed-packet size. Guards: never below 0, never above
+                # the seen bytes; no passed packets means no estimate.
+                delivered = $2
+                if (drops > 0 && $4 + 0 > 0) {
+                    delivered = int($2 - drops * ($2 / $4))
+                    if (delivered < 0) delivered = 0
+                    if (delivered > $2) delivered = $2
+                }
+                print pref "|" src "|" delivered "|" drops
             }
             pref = ""; src = ""
         }'
