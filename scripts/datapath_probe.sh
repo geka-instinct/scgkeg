@@ -192,23 +192,26 @@ probe_signature() {
     printf '%s|%s|%s|%s\n' "$_sg_iface" "$_sg_pref" "$_sg_kbps" "$_sg_devices"
 }
 
-# "bytes pkts dropped" summed over EVERY IPv4 police node at PREF on IFACE
-# (a v4 and a v6 node share the pref by design, and duplicates happen when
-# the delete-then-add invariant breaks). The IPv6 node at the same pref is
-# excluded — its counters belong to the IPv6 police, not to the IPv4 fraction
-# this probe measures.
-# Prints nothing and returns 1 when no IPv4 police node at that pref carries
-# counters. Reads both tc layouts: real tc prints the Sent line under
-# the filter record, the test mock prints it right after the filter line.
+# "bytes pkts dropped" summed over EVERY police node of one protocol at
+# PREF on IFACE (a v4 and a v6 node share the pref by design, and
+# duplicates happen when the delete-then-add invariant breaks).
+#   police_sample IFACE PREF [PROTO] — PROTO is `ip` (default), `ipv6`,
+#   or `any` (both protocols summed). The probe passes `any` when an IPv6
+#   node exists at the pref (caveat decision, solution 1: the IPv6
+#   traffic is policed by that node, so its Sent belongs in A), else
+#   `ip`. Prints nothing and returns 1 when no matching police node at
+# that pref carries counters. Reads both tc layouts: real tc prints the
+# Sent line under the filter record, the test mock prints it right after
+# the filter line.
 police_sample() {
-    _ps_iface="$1"; _ps_pref="$2"
+    _ps_iface="$1"; _ps_pref="$2"; _ps_proto="${3:-ip}"
     scgkeg_set_ingress_parent "$_ps_iface" 2>/dev/null
     # shellcheck disable=SC2086
     _ps_listing=$(scgkeg_tc -s filter show dev "$_ps_iface" $SCGKEG_INGRESS_PARENT 2>/dev/null | scgkeg_strip_noise)
     [ -n "$_ps_listing" ] || return 1
-    printf '%s\n' "$_ps_listing" | "$SCGKEG_AWK" -v want="$_ps_pref" '
+    printf '%s\n' "$_ps_listing" | "$SCGKEG_AWK" -v want="$_ps_pref" -v want_proto="$_ps_proto" '
         /^filter / { cur = ""; proto = ""; for (i = 1; i <= NF; i++) { if ($i == "pref" || $i == "prio") cur = $(i + 1); if ($i == "protocol") proto = $(i + 1) } }
-        $1 == "Sent" && cur == want && proto == "ip" {
+        $1 == "Sent" && cur == want && (want_proto == "any" || proto == want_proto) {
             d = 0
             for (i = 1; i <= NF; i++) if ($i ~ /dropped/) { dd = $(i + 1); gsub(/[^0-9]/, "", dd); d = dd + 0 }
             bytes += $2; pkts += $4; dropped += d; found = 1 }
@@ -219,7 +222,7 @@ police_sample() {
 # (PR #13) sits at the same pref as a separate node by design, so an
 # unscoped count reads 2 on a dual-stack interface; the probe measures
 # the IPv4 police, so only its nodes are counted here. More than one
-# IPv4 node means the delete-then-add invariant broke; police_sample sums every IPv4 node's counters, so the probe keeps working.
+# IPv4 node means the delete-then-add invariant broke; police_sample sums every matching node's counters, so the probe keeps working.
 police_node_count() {
     _pn_iface="$1"; _pn_pref="$2"
     scgkeg_ingress_police_count "$_pn_iface" "$_pn_pref" ip 2>/dev/null || true
@@ -321,9 +324,17 @@ probe_cmd() {
     _pc_kbps=$(probe_configured_kbps)
     _pc_signature=$(probe_signature "$_pc_iface" "$_pc_pref")
     # The caveat fires only when IPv6 clients exist AND no IPv6 police node covers them at this pref: a client with an IPv6 address is not by itself proof that IPv6 is unshaped — when the IPv6 node is installed, the IPv6 traffic is policed (by that node) and the bypassed reading stands on its own evidence. An unreadable node count fails safe: the caveat fires, withholding bypassed.
+    # The same node count decides what police_sample measures: when an
+    # IPv6 node exists at the pref, A aggregates the IPv4 and IPv6 police
+    # Sent together (caveat decision, solution 1); otherwise A is IPv4
+    # only. An unreadable count samples IPv4 only, the prior behaviour.
+    _pc_ipv6_nodes=$(scgkeg_ingress_police_count "$_pc_iface" "$_pc_pref" ipv6 2>/dev/null || true)
+    case "${_pc_ipv6_nodes:-0}" in
+        ''|*[!0-9]*|0) _pc_proto=ip ;;
+        *) _pc_proto=any ;;
+    esac
     _pc_ipv6=0
     if [ -n "$(scgkeg_ipv6_unshaped 2>/dev/null || true)" ]; then
-        _pc_ipv6_nodes=$(scgkeg_ingress_police_count "$_pc_iface" "$_pc_pref" ipv6 2>/dev/null || true)
         case "${_pc_ipv6_nodes:-0}" in
             0) _pc_ipv6=1 ;;
             *[!0-9]*) _pc_ipv6=1 ;;
@@ -339,7 +350,7 @@ probe_cmd() {
     printf '%s\n' "$$" > "$RUNNING_FILE" 2>/dev/null || true
     trap probe_cleanup_marker EXIT INT TERM HUP
 
-    _pc_a1_text=$(police_sample "$_pc_iface" "$_pc_pref" 2>/dev/null) || _pc_a1_text=""
+    _pc_a1_text=$(police_sample "$_pc_iface" "$_pc_pref" "$_pc_proto" 2>/dev/null) || _pc_a1_text=""
     if [ -z "$_pc_a1_text" ]; then
         probe_inconclusive "no upload police at pref $_pc_pref on $_pc_iface"
         return 2
@@ -366,7 +377,7 @@ probe_cmd() {
 
     scgkeg_sleep "$_pc_window"
 
-    _pc_a2_text=$(police_sample "$_pc_iface" "$_pc_pref" 2>/dev/null) || _pc_a2_text=""
+    _pc_a2_text=$(police_sample "$_pc_iface" "$_pc_pref" "$_pc_proto" 2>/dev/null) || _pc_a2_text=""
     if [ -z "$_pc_a2_text" ]; then
         probe_inconclusive "upload police at pref $_pc_pref disappeared mid-window"
         return 2
