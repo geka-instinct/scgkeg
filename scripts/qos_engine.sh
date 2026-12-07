@@ -512,13 +512,11 @@ qos_rollback_sweep() (
     if [ "$sw_iface" != "$sw_snap_up" ] && [ -n "$sw_up_prio" ] && scgkeg_iface_exists "$sw_iface" && ingress_present "$sw_iface" 2>/dev/null; then
         if [ "$sw_apply_rc" = "0" ] || [ "${sw_post_up:-0}" -gt "${sw_pre_up:-0}" ] 2>/dev/null; then
             if [ "$sw_trigger" = "apply-device-up" ]; then
-                sw_listing=$(scgkeg_ingress_listing "$sw_iface" 2>/dev/null || true)
-                case "$sw_listing" in
-                    *"src $sw_key"*)
-                        scgkeg_ingress_del "$sw_iface" "$sw_up_prio" 2>/dev/null || true
-                        scgkeg_log "rollback: removed the apply's upload filter for $sw_key from $sw_iface"
-                        ;;
-                esac
+                if scgkeg_ingress_has_ip "$sw_iface" "$sw_up_prio" "$sw_key" ip 2>/dev/null; then
+                    scgkeg_ingress_del_pref "$sw_iface" "$sw_up_prio" 2>/dev/null || \
+                        scgkeg_log "WARNING: rollback sweep could not delete the apply's upload filter for $sw_key at prio $sw_up_prio from $sw_iface — delete it by hand: tc filter del dev $sw_iface ingress pref $sw_up_prio"
+                    scgkeg_log "rollback: removed the apply's upload filter for $sw_key from $sw_iface"
+                fi
             else
                 scgkeg_ingress_del "$sw_iface" "$sw_up_prio" 2>/dev/null || true
                 scgkeg_log "rollback: removed the apply's upload filter at prio $sw_up_prio from $sw_iface"
@@ -542,13 +540,11 @@ qos_rollback_sweep() (
     if [ "$sw_trigger" = "apply-device-up" ] && [ -n "$sw_key" ] && [ -n "$sw_up_prio" ]; then
         sw_has_row=$(qos_snapshot_section qos.devices.up 2>/dev/null | "$SCGKEG_AWK" -F'|' -v ip="$sw_key" -v p="$sw_up_prio" '$1 == ip && $3 == p { print 1; exit }' 2>/dev/null || true)
         if [ "$sw_has_row" != "1" ] && [ "${sw_post_up:-0}" -gt "${sw_pre_up:-0}" ] 2>/dev/null; then
-            sw_listing=$(scgkeg_ingress_listing "$sw_iface" 2>/dev/null || true)
-            case "$sw_listing" in
-                *"src $sw_key"*)
-                    scgkeg_ingress_del "$sw_iface" "$sw_up_prio" 2>/dev/null || true
-                    scgkeg_log "rollback: removed the apply's unrecorded upload filter for $sw_key from $sw_iface"
-                    ;;
-            esac
+            if scgkeg_ingress_has_ip "$sw_iface" "$sw_up_prio" "$sw_key" ip 2>/dev/null; then
+                scgkeg_ingress_del_pref "$sw_iface" "$sw_up_prio" 2>/dev/null || \
+                    scgkeg_log "WARNING: rollback sweep could not delete the apply's unrecorded upload filter for $sw_key at prio $sw_up_prio from $sw_iface — delete it by hand: tc filter del dev $sw_iface ingress pref $sw_up_prio"
+                scgkeg_log "rollback: removed the apply's unrecorded upload filter for $sw_key from $sw_iface"
+            fi
         fi
     fi
     # 5. Same-interface global-upload orphan: the apply installed the
