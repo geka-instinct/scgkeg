@@ -1745,6 +1745,41 @@ scgkeg_let_through() {
 #   bypassed / partial      Upload limit: 256 kbit/s — NOT enforced (bypassed): ...
 #   inconclusive / no probe / stale
 #                           Upload limit: 256 kbit/s — unverified (...)
+# Devices whose upload limit is IPv4-only: they carry a recorded upload
+# limit, their MAC has a global IPv6 address on the hotspot, and the v6
+# filter for that address is not in the ingress tree. One "ip|reason" per
+# line, in record order. Read-only on purpose: this feeds a status line the
+# WebUI renders often, so it must not install anything (the capability
+# probe installs and removes a filter, so it is only consulted when its
+# answer is already cached in this process). A device with no v6 address is
+# not listed: there is nothing to limit.
+scgkeg_upload_ipv4_only() {
+    _uo_iface="${1:-}"
+    _uo_file="$SCGKEG_DATA_DIR/qos.devices.up"
+    [ -f "$_uo_file" ] || return 0
+    while IFS='|' read -r _uo_ip _uo_kbps _uo_prio _uo_if _uo_ts; do
+        [ -n "$_uo_ip" ] || continue
+        [ -n "$_uo_prio" ] || continue
+        [ -n "$_uo_if" ] || _uo_if="$_uo_iface"
+        [ -n "$_uo_if" ] || continue
+        _uo_mac=$("$SCGKEG_AWK" -F'|' -v ip="$_uo_ip" '$1 == ip && $2 ~ /:/ { print tolower($2); exit }' "$SCGKEG_DATA_DIR/clients.snapshot" 2>/dev/null || true)
+        [ -n "$_uo_mac" ] || continue
+        _uo_addrs=$(scgkeg_ipv6_addrs_for_mac "$_uo_mac" 2>/dev/null || true)
+        [ -n "$_uo_addrs" ] || continue
+        _uo_missing=0
+        for _uo_addr in $_uo_addrs; do
+            scgkeg_ingress_has_ip6 "$_uo_if" "$_uo_prio" "$_uo_addr" 2>/dev/null || _uo_missing=1
+        done
+        [ "$_uo_missing" = "1" ] || continue
+        case "${SCGKEG_TC_IPV6:-}" in
+            0) _uo_why="this kernel rejects IPv6 filters" ;;
+            *) _uo_why="no IPv6 filter installed" ;;
+        esac
+        printf '%s|%s\n' "$_uo_ip" "$_uo_why"
+    done < "$_uo_file"
+    return 0
+}
+
 scgkeg_upload_limit_line() {
     _ul_iface="${1:-}"
     if [ -z "$_ul_iface" ]; then
@@ -1764,6 +1799,25 @@ scgkeg_upload_limit_line() {
         _ul_configured="$_ul_kbps kbit/s"
     else
         _ul_configured="<none> (per-device limits only)"
+    fi
+    # A device whose limit is IPv4-only is a partial limit, and this line is
+    # the one place a user reads it: name the device (up to three) instead of
+    # leaving them to hunt. The line says what is true and no more.
+    _ul_ipv4_only=$(scgkeg_upload_ipv4_only "$_ul_iface" 2>/dev/null || true)
+    if [ -n "$_ul_ipv4_only" ]; then
+        _ul_only_count=$(printf '%s\n' "$_ul_ipv4_only" | "$SCGKEG_WC" -l | "$SCGKEG_TR" -d ' ')
+        [ -n "$_ul_only_count" ] || _ul_only_count=0
+        _ul_only_names=$(printf '%s\n' "$_ul_ipv4_only" | "$SCGKEG_HEAD" -n 3 | "$SCGKEG_AWK" -F'|' '!seen[$1]++ { if (n++) printf ", "; printf "%s", $1 } END { if (n) print "" }')
+        if [ "$_ul_only_count" = "1" ]; then
+            _ul_only_why=$(printf '%s\n' "$_ul_ipv4_only" | "$SCGKEG_AWK" -F'|' 'NR == 1 { print $2 }')
+            _ul_configured="$_ul_configured — IPv4 only: 1 device not limited on IPv6 ($_ul_only_names: $_ul_only_why)"
+        else
+            _ul_only_rest=$((_ul_only_count - 3))
+            if [ "$_ul_only_rest" -gt 0 ] 2>/dev/null; then
+                _ul_only_names="$_ul_only_names, +$_ul_only_rest more"
+            fi
+            _ul_configured="$_ul_configured — IPv4 only: $_ul_only_count devices not limited on IPv6 ($_ul_only_names)"
+        fi
     fi
     if [ ! -f "$SCGKEG_DATA_DIR/offload.probe" ]; then
         printf 'Upload limit: %s — unverified (no probe result yet — run a speed test, then re-probe)\n' "$_ul_configured"

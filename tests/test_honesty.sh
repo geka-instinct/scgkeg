@@ -148,4 +148,26 @@ rm -f "$D/offload.probe"
 doc=$(run_script doctor.sh 2>&1 || true)
 assert_contains "$doc" "OK   upload-probe: no probe result yet" "doctor no-probe: says so plainly"
 
+# --- a device whose limit is IPv4-only is named in the line ----------------
+# The status line said the limit was in place and said nothing about a device
+# that is only limited on IPv4: the user had to read tc to find out. The line
+# names the device (up to three, then counts the rest) and says why.
+printf '192.168.43.5|aa:bb:cc:dd:ee:01|REACHABLE||\n2001:db8::5|aa:bb:cc:dd:ee:01|REACHABLE|wlan1|ipv6\n' > "$D/clients.snapshot"
+run_script qos_engine.sh apply-device-up 192.168.43.5 128 wlan1 >/dev/null 2>&1
+grep -v "protocol ipv6" "$TC_STATE/ingressfilters.wlan1" > "$TC_STATE/if.new" 2>/dev/null; mv "$TC_STATE/if.new" "$TC_STATE/ingressfilters.wlan1"
+: > "$TC_STATE/fail-ipv6"
+line=$(up_line)
+assert_contains "$line" "IPv4 only: 1 device not limited on IPv6 (192.168.43.5: no IPv6 filter installed)" "one IPv4-only device: named, with the reason"
+for n in 6 7 8; do
+    printf '192.168.43.%s|aa:bb:cc:dd:ee:0%s|REACHABLE||\n2001:db8::%s|aa:bb:cc:dd:ee:0%s|REACHABLE|wlan1|ipv6\n' "$n" "$n" "$n" "$n" >> "$D/clients.snapshot"
+    run_script qos_engine.sh apply-device-up "192.168.43.$n" 128 wlan1 >/dev/null 2>&1
+done
+line=$(up_line)
+assert_contains "$line" "IPv4 only: 4 devices not limited on IPv6 (192.168.43.5, 192.168.43.6, 192.168.43.7, +1 more)" "four IPv4-only devices: three named, the rest counted"
+assert_not_contains "$line" "192.168.43.8:" "four devices: the fourth is counted, not named with a reason"
+rm -f "$TC_STATE/fail-ipv6"
+for n in 5 6 7 8; do run_script qos_engine.sh apply-device-up "192.168.43.$n" 128 wlan1 >/dev/null 2>&1; done
+line=$(up_line)
+assert_not_contains "$line" "IPv4 only" "fully covered: no IPv4-only segment"
+
 finish
