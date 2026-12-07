@@ -737,6 +737,8 @@ check_probe() {
     police=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" police_bytes 2>/dev/null)
     tx=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" iface_rx_bytes 2>/dev/null)
     reason=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" reason 2>/dev/null)
+    dropped=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" police_dropped 2>/dev/null)
+    pkts=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" police_pkts 2>/dev/null)
     # With no upload limit installed the last verdict is history, not
     # the current state — say so instead of presenting it as current.
     if [ ! -s "$SCGKEG_DATA_DIR/global.up.conf" ] && [ ! -s "$SCGKEG_DATA_DIR/qos.devices.up" ]; then
@@ -764,7 +766,15 @@ check_probe() {
         *) kbps_text="configured ${kbps} kbit/s" ;;
     esac
     case "$verdict" in
-        enforced) ok upload-probe "enforced — ${kbps_text}; the police sees ${fraction:-?}% of the upload (pref ${pref:-?})" ;;
+        enforced)
+            if [ -n "$reason" ]; then _reason_text=" (${reason})"; else _reason_text=""; fi
+            if [ -n "$dropped" ] && [ "$dropped" -gt 0 ] 2>/dev/null; then
+                _let_through=$(scgkeg_let_through "${police:-0}" "$dropped" "${pkts:-0}")
+                ok upload-probe "enforced${_reason_text} — ${kbps_text}; offered ${police:-?} B, let-through ≈ ${_let_through:-?} B (${dropped} packets dropped, pref ${pref:-?})"
+            else
+                ok upload-probe "enforced${_reason_text} — ${kbps_text}; the police sees ${fraction:-?}% of the upload (pref ${pref:-?})"
+            fi
+            ;;
         bypassed|partial) warn upload-probe "$verdict — ${kbps_text} — NOT enforced: the police saw only ${fraction:-?}% of the upload (police +${police:-?} B of interface +${tx:-?} B, pref ${pref:-?}); the police stays installed and caps only the non-offloaded residue" ;;
         inconclusive) ok upload-probe "inconclusive — ${reason:-not enough traffic to judge}; run a client speed test, then re-probe" ;;
         *) warn upload-probe "unrecognised probe verdict: ${verdict:-<empty>}" ;;

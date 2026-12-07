@@ -541,13 +541,26 @@ case "$obj:$action" in
                       bytes=$(awk -v p="$pref" '{ gsub("[|]", " "); if ($1 == p) print $2 }' "$state/ingressstats.$dev" 2>/dev/null)
                       pkts=$(awk -v p="$pref" '{ gsub("[|]", " "); if ($1 == p) print (NF >= 4 ? $3 : 10) }' "$state/ingressstats.$dev" 2>/dev/null)
                     drops=$(awk -v p="$pref" '{ gsub("[|]", " "); if ($1 == p) print (NF >= 4 ? $4 : $3) }' "$state/ingressstats.$dev" 2>/dev/null)
-                    # Fallback: probe counters in ingressfilterstats.$dev ("pref bytes dropped").
+                    # Fallback: probe counters in ingressfilterstats.$dev
+                    # ("pref bytes dropped" or "pref bytes pkts dropped",
+                    # shared by both protocols; or "pref proto bytes pkts
+                    # dropped", per-protocol). A shared row belongs to the
+                    # IPv4 node: an IPv6 block with no per-protocol row
+                    # prints no Sent line, so one counter is never summed
+                    # twice when the probe aggregates both protocols.
                     if [ -z "$bytes" ]; then
-                    srow=$(awk -v p="$pref" '$1 == p { print $2, $3; exit }' "$state/ingressfilterstats.$dev" 2>/dev/null)
-                    bytes=${srow%% *}; drops=${srow#* }
+                    srow=$(awk -v p="$pref" -v pr="$proto" '$1 == p && NF >= 5 && $2 == pr { print $3 "|" $4 "|" $5; exit }' "$state/ingressfilterstats.$dev" 2>/dev/null)
+                    if [ -z "$srow" ] && [ "$proto" = "ip" ]; then
+                    srow=$(awk -v p="$pref" '$1 == p && NF < 5 { if (NF >= 4) print $2 "|" $3 "|" $4; else print $2 "||" $3; exit }' "$state/ingressfilterstats.$dev" 2>/dev/null)
+                    fi
+                    bytes=${srow%%|*}; _rest=${srow#*|}
+                    _pkts=${_rest%%|*}; drops=${_rest#*|}
                     case "$bytes" in ''|*[!0-9]*) bytes=;; esac
                     case "$drops" in ''|*[!0-9]*) drops=0;; esac
-                    [ -n "$bytes" ] && pkts=$((bytes / 1500))
+                    case "$_pkts" in ''|*[!0-9]*) _pkts=;; esac
+                    if [ -n "$bytes" ]; then
+                        if [ -n "$_pkts" ]; then pkts=$_pkts; else pkts=$((bytes / 1500)); fi
+                    fi
                     fi
                     printf 'filter protocol %s pref %s u32 chain 0\n' "$proto" "$pref"
                     printf 'filter protocol %s pref %s u32 chain 0 fh 800: ht divisor 1\n' "$proto" "$pref"

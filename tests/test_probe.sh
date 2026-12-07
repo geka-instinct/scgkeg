@@ -21,11 +21,18 @@ chmod 0755 "$BIN/getprop-soc"
 
 # Counter helpers: the mock tc/ip read these files at call time.
 #   set_police PREF BYTES DROPPED — police Sent bytes / dropped packets
+#   set_police PREF BYTES PKTS DROPPED — with an explicit passed-packet count
 #   set_link TX RX                — interface TX / RX bytes (ip -s link);
 #                                   the probe reads RX (client upload), so
 #                                   the fixtures drive RX via the 2nd argument
 #   set_upstream BYTES            — upstream egress Sent bytes
-set_police() { printf '%s %s %s\n' "$1" "$2" "$3" > "$TC_STATE/ingressfilterstats.wlan1"; }
+set_police() {
+    if [ $# -ge 4 ]; then
+        printf '%s %s %s %s\n' "$1" "$2" "$3" "$4" > "$TC_STATE/ingressfilterstats.wlan1"
+    else
+        printf '%s %s %s\n' "$1" "$2" "$3" > "$TC_STATE/ingressfilterstats.wlan1"
+    fi
+}
 set_link() { printf '%s %s\n' "$1" "$2" > "$FIXTURE/linkstats.wlan1"; }
 set_upstream() { printf '%s\n' "$1" > "$TC_STATE/qdiscstats.wlan0"; }
 probe_value() { sed -n "s/^$1=//p" "$D/offload.probe" 2>/dev/null | sed -n '1p'; }
@@ -77,6 +84,7 @@ assert_eq "$(probe_value iface_rx_bytes)" "1000000" "enforced: interface delta r
 assert_eq "$(probe_value upstream_bytes)" "420000" "enforced: upstream delta recorded"
 assert_eq "$(probe_value police_dropped)" "10" "enforced: dropped packets recorded"
 assert_eq "$(probe_value fraction_percent)" "90" "enforced: fraction recorded"
+assert_eq "$(probe_value reason)" "not-exceeded" "enforced: reason is not-exceeded (D=10 is burst drops)"
 assert_eq "$(probe_value pref)" "999" "enforced: pref recorded"
 assert_eq "$(probe_value window)" "2" "enforced: window recorded"
 assert_eq "$(probe_value iface)" "wlan1" "enforced: iface recorded"
@@ -88,6 +96,47 @@ assert_contains "$(run_script datapath_probe.sh show 2>&1)" "police_nodes=1" "sh
 adds_after=$(grep -c -E 'filter (add|del)|qdisc (add|del)' "$TC_STATE/calls" 2>/dev/null || true)
 assert_eq "$adds_after" "$adds_before" "probe installs nothing: no filter/qdisc add or del"
 
+# enforced + rate-limited: same 90% fraction but D=600 of 600 seen
+# packets (every seen packet dropped) — the police is actively limiting.
+set_police 999 0 0; set_link 0 0; set_upstream 0
+( sleep 1; set_police 999 900000 600 600; set_link 0 1000000; set_upstream 420000 ) &
+out=$(probe_soc_run probe 999 2 2>&1); rc=$?; wait
+assert_eq "$rc" "0" "enforced rate-limited: probe exits 0"
+assert_eq "$(probe_value verdict)" "enforced" "enforced rate-limited: state verdict"
+assert_eq "$(probe_value reason)" "rate-limited" "enforced rate-limited: reason recorded"
+assert_eq "$(probe_value police_dropped)" "600" "enforced rate-limited: dropped packets recorded"
+assert_eq "$(probe_value fraction_percent)" "90" "enforced rate-limited: fraction recorded"
+# limiting boundary: D=100 of 1950 seen packets — D is 5.1% of handled,
+# so limiting holds only because handled counts seen packets once
+# (1950), not seen + dropped (2050): D x 20 = 2000 >= 1950 but < 2050.
+# This pins the Branch S handled count against double-counting drops.
+set_police 999 0 0; set_link 0 0; set_upstream 0
+( sleep 1; set_police 999 900000 1950 100; set_link 0 1000000; set_upstream 420000) &
+out=$(probe_soc_run probe 999 2 2>&1); rc=$?; wait
+assert_eq "$rc" "0" "limiting boundary: probe exits 0"
+assert_eq "$(probe_value verdict)" "enforced" "limiting boundary: state verdict"
+assert_eq "$(probe_value reason)" "rate-limited" "limiting boundary: reason is rate-limited (D x 20 >= seen packets)"
+assert_eq "$(probe_value police_dropped)" "100" "limiting boundary: dropped packets recorded"
+assert_eq "$(probe_value fraction_percent)" "90" "limiting boundary: fraction recorded"
+# police_sample sums every IPv4 node at the pref: duplicate the pref-999
+# IPv4 filter line (the mock prints the same Sent row for both blocks,
+# one row per pref) and the probe must read the sum, not the first block.
+# The IPv6 sibling at the same pref is excluded from the sum.
+cp "$TC_STATE/ingressfilters.wlan1" "$TC_STATE/ingressfilters.wlan1.bak"
+grep 'protocol ip pref 999' "$TC_STATE/ingressfilters.wlan1.bak" > "$TC_STATE/ingressfilters.wlan1.dup"
+cat "$TC_STATE/ingressfilters.wlan1.dup" >> "$TC_STATE/ingressfilters.wlan1"
+rm -f "$TC_STATE/ingressfilters.wlan1.dup"
+set_police 999 0 0; set_link 0 0; set_upstream 0
+( sleep 1; set_police 999 450000 0; set_link 0 1000000; set_upstream 420000) &
+out=$(probe_soc_run probe 999 2 2>&1); rc=$?; wait
+assert_eq "$rc" "0" "aggregate sample: probe exits 0"
+assert_eq "$(probe_value verdict)" "enforced" "aggregate sample: state verdict"
+assert_eq "$(probe_value reason)" "not-exceeded" "aggregate sample: no drops, not limiting"
+assert_eq "$(probe_value police_bytes)" "900000" "aggregate sample: both IPv4 blocks summed (450000 x 2)"
+assert_eq "$(probe_value police_pkts)" "600" "aggregate sample: seen-packet counts summed (300 x 2)"
+assert_eq "$(probe_value police_nodes)" "2" "aggregate sample: two IPv4 nodes counted"
+assert_eq "$(probe_value fraction_percent)" "90" "aggregate sample: fraction recorded"
+mv "$TC_STATE/ingressfilters.wlan1.bak" "$TC_STATE/ingressfilters.wlan1"
 # bypassed: police 100000 of interface 1000000 (10%).
 set_police 999 0 0; set_link 0 0; set_upstream 0
 ( sleep 1; set_police 999 100000 500; set_link 0 1000000; set_upstream 420000 ) &
@@ -120,6 +169,16 @@ out=$(run_script datapath_probe.sh probe 999 2 2>&1); rc=$?; wait
 assert_eq "$rc" "1" "exactly 50%: not enforced"
 assert_eq "$(probe_value verdict)" "partial" "exactly 50%: partial, not bypassed"
 
+# Diag-window regression (diag 20261206-115502): A=637238, B=637829,
+# D=108, P=1524 — under Branch S the police is limiting (D is 7.1% of
+# the 1524 seen packets), so the reason is rate-limited.
+set_police 999 0 0; set_link 0 0; set_upstream 0
+( sleep 1; set_police 999 637238 1524 108; set_link 0 637829; set_upstream 0 ) &
+out=$(run_script datapath_probe.sh probe 999 2 2>&1); rc=$?; wait
+assert_eq "$rc" "0" "diag window: probe exits 0"
+assert_eq "$(probe_value verdict)" "enforced" "diag window: state verdict"
+assert_eq "$(probe_value reason)" "rate-limited" "diag window: reason is rate-limited (D=108 is 6.6% of handled)"
+assert_eq "$(probe_value fraction_percent)" "99" "diag window: fraction recorded"
 # --- robustness --------------------------------------------------------------
 # Counter reset mid-window: the writer lowers the counters at 1 s.
 set_police 999 500000 5; set_link 0 500000
@@ -186,6 +245,27 @@ assert_eq "$(probe_value verdict)" "enforced" "no upstream counters: state verdi
 assert_eq "$(probe_value upstream_bytes)" "" "no upstream counters: C recorded empty"
 assert_contains "$out" "Upstream egress: unavailable" "no upstream counters: says so"
 
+# IPv6 node present: with an IPv6 client and an IPv6 node at the same
+# pref, A aggregates the IPv4 and IPv6 police Sent together (caveat
+# decision, solution 1). IPv4 alone would read bypassed (100000 of
+# 1000000 = 10%), but the IPv6 node saw 800000 more, so the fraction
+# is 90% and the verdict is enforced — and the caveat does not fire.
+# The per-protocol rows are written directly: set_police writes one
+# shared row, which the mock attributes to the IPv4 node only.
+printf '192.168.43.5|aa:bb:cc:dd:ee:01|REACHABLE|wlan1|ipv4\n2001:db8::5|aa:bb:cc:dd:ee:01|REACHABLE|wlan1|ipv6\n' > "$D/clients.snapshot"
+printf '999 ip 0 0 0\n999 ipv6 0 0 0\n' > "$TC_STATE/ingressfilterstats.wlan1"
+set_link 0 0; set_upstream 0
+( sleep 1; printf '999 ip 100000 67 0\n999 ipv6 800000 533 0\n' > "$TC_STATE/ingressfilterstats.wlan1"; set_link 0 1000000; set_upstream 420000 ) &
+out=$(run_script datapath_probe.sh probe 999 2 2>&1); rc=$?; wait
+assert_eq "$rc" "0" "IPv6 node present: probe exits 0"
+assert_eq "$(probe_value verdict)" "enforced" "IPv6 node present: aggregated IPv4+IPv6 Sent is enforced"
+assert_eq "$(probe_value police_bytes)" "900000" "IPv6 node present: A sums both protocols"
+assert_eq "$(probe_value fraction_percent)" "90" "IPv6 node present: fraction from aggregated A"
+assert_eq "$(probe_value ipv6_caveat)" "0" "IPv6 node present: no caveat"
+# IPv6 node missing: drop the IPv6 sibling at pref 999. Now the same
+# client makes the caveat fire, and the guard withholds bypassed.
+cp "$TC_STATE/ingressfilters.wlan1" "$TC_STATE/ingressfilters.wlan1.bak"
+grep -v 'protocol ipv6' "$TC_STATE/ingressfilters.wlan1.bak" > "$TC_STATE/ingressfilters.wlan1"
 # IPv6 client: the police is IPv4-only, so the caveat is recorded.
 printf '192.168.43.5|aa:bb:cc:dd:ee:01|REACHABLE|wlan1|ipv4\n2001:db8::5|aa:bb:cc:dd:ee:01|REACHABLE|wlan1|ipv6\n' \
     > "$D/clients.snapshot"
@@ -195,6 +275,19 @@ out=$(run_script datapath_probe.sh probe 999 2 2>&1); rc=$?; wait
 assert_eq "$rc" "0" "IPv6 client: verdict still computed"
 assert_eq "$(probe_value ipv6_caveat)" "1" "IPv6 client: caveat recorded"
 assert_contains "$out" "police matches IPv4 only" "IPv6 client: caveat printed"
+# IPv6 caveat guards bypassed: with an IPv6 client and no IPv6 node,
+# bypassed numbers (10%) are partial, not bypassed — B is an unreliable
+# denominator.
+printf '192.168.43.5|aa:bb:cc:dd:ee:01|REACHABLE|wlan1|ipv4\n2001:db8::5|aa:bb:cc:dd:ee:01|REACHABLE|wlan1|ipv6\n' \
+    > "$D/clients.snapshot"
+set_police 999 0 0; set_link 0 0; set_upstream 0
+( sleep 1; set_police 999 100000 500; set_link 0 1000000; set_upstream 420000 ) &
+out=$(run_script datapath_probe.sh probe 999 2 2>&1); rc=$?; wait
+assert_eq "$rc" "1" "IPv6 guard: probe exits 1"
+assert_eq "$(probe_value verdict)" "partial" "IPv6 guard: bypassed numbers are partial with an IPv6 client and no IPv6 node"
+assert_eq "$(probe_value fraction_percent)" "10" "IPv6 guard: fraction recorded"
+assert_eq "$(probe_value ipv6_caveat)" "1" "IPv6 guard: caveat recorded"
+mv "$TC_STATE/ingressfilters.wlan1.bak" "$TC_STATE/ingressfilters.wlan1"
 
 # --- doctor delegation --------------------------------------------------------
 set_police 999 0 0; set_link 0 0

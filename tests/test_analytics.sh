@@ -162,7 +162,7 @@ printf '1:100 100000\n' > "$TC_STATE/stats.wlan1"
 printf 'qdisc clsact ffff: parent ffff:fff1\n' > "$TC_STATE/ingress.wlan1"
 printf 'filter parent ffff: protocol ip pref 10 u32 match ip src %s/32 police rate 500Kbit burst 3000b drop flowid :1\n' "$IP_A" > "$TC_STATE/ingressfilters.wlan1"
 printf 'filter parent ffff: protocol ip pref 999 u32 match u32 0x0 0x0 police rate 1024Kbit burst 3072b drop flowid :1\n' >> "$TC_STATE/ingressfilters.wlan1"
-printf '10 80000 5\n999 999999 0\n' > "$TC_STATE/ingressstats.wlan1"
+printf '10 80000 80 5\n999 999999 0\n' > "$TC_STATE/ingressstats.wlan1"
 
 # Baseline: the first sample records the counters but folds no usage.
 run_script analytics.sh sample >/dev/null 2>&1 && pass "baseline sample with device counters" || fail "baseline sample failed"
@@ -171,26 +171,26 @@ if [ -f "$STATE/data/analytics.devices" ] && [ -s "$STATE/data/analytics.devices
 else
     pass "baseline sample creates no device row"
 fi
-assert_contains "$(cat "$STATE/run/analytics.devices.last")" "$MAC_A|1:100|100000|10|80000|5" "baseline sample records the last counters"
+assert_contains "$(cat "$STATE/run/analytics.devices.last")" "$MAC_A|1:100|100000|10|75000|5" "baseline sample records the last counters"
 
 # Deltas fold into one daily row per MAC; the catch-all slot adds nothing.
 printf '1:100 250000\n' > "$TC_STATE/stats.wlan1"
-printf '10 130000 9\n999 1999999 0\n' > "$TC_STATE/ingressstats.wlan1"
+printf '10 130000 130 9\n999 1999999 0\n' > "$TC_STATE/ingressstats.wlan1"
 run_script analytics.sh sample >/dev/null 2>&1
-assert_eq "$(awk -F'|' -v m="$MAC_A" '$2 == m { print $3 "|" $4 "|" $5 }' "$STATE/data/analytics.devices")" "150000|50000|4" "device deltas fold into the daily row"
+assert_eq "$(awk -F'|' -v m="$MAC_A" '$2 == m { print $3 "|" $4 "|" $5 }' "$STATE/data/analytics.devices")" "150000|46000|4" "device deltas fold into the daily row"
 assert_eq "$(wc -l < "$STATE/data/analytics.devices" | tr -d ' ')" "1" "catch-all slot creates no device row"
 
 # A counter that went backwards (qdisc rebuild zeroes the counters) must
 # not count as negative usage or a huge jump; sampling resumes from the
 # new baseline.
 printf '1:100 5000\n' > "$TC_STATE/stats.wlan1"
-printf '10 1000 1\n999 2999999 0\n' > "$TC_STATE/ingressstats.wlan1"
+printf '10 1000 1 1\n999 2999999 0\n' > "$TC_STATE/ingressstats.wlan1"
 run_script analytics.sh sample >/dev/null 2>&1
-assert_eq "$(awk -F'|' -v m="$MAC_A" '$2 == m { print $3 "|" $4 "|" $5 }' "$STATE/data/analytics.devices")" "150000|50000|4" "counter reset does not jump the daily row"
+assert_eq "$(awk -F'|' -v m="$MAC_A" '$2 == m { print $3 "|" $4 "|" $5 }' "$STATE/data/analytics.devices")" "150000|46000|4" "counter reset does not jump the daily row"
 printf '1:100 15000\n' > "$TC_STATE/stats.wlan1"
-printf '10 6000 2\n999 3999999 0\n' > "$TC_STATE/ingressstats.wlan1"
+printf '10 6000 6 2\n999 3999999 0\n' > "$TC_STATE/ingressstats.wlan1"
 run_script analytics.sh sample >/dev/null 2>&1
-assert_eq "$(awk -F'|' -v m="$MAC_A" '$2 == m { print $3 "|" $4 "|" $5 }' "$STATE/data/analytics.devices")" "160000|55000|5" "sampling resumes from the reset baseline"
+assert_eq "$(awk -F'|' -v m="$MAC_A" '$2 == m { print $3 "|" $4 "|" $5 }' "$STATE/data/analytics.devices")" "160000|50000|5" "sampling resumes from the reset baseline"
 
 # The device moves to a new address (hotspot subnet change): the same MAC
 # keeps one row, keyed by MAC, not IP.
@@ -202,9 +202,9 @@ printf '%s|%s|REACHABLE|wlan1|ipv4\n' "$IP_B" "$MAC_A" > "$STATE/data/clients.sn
 printf 'filter parent ffff: protocol ip pref 10 u32 match ip src %s/32 police rate 500Kbit burst 3000b drop flowid :1\n' "$IP_B" > "$TC_STATE/ingressfilters.wlan1"
 printf 'filter parent ffff: protocol ip pref 999 u32 match u32 0x0 0x0 police rate 1024Kbit burst 3072b drop flowid :1\n' >> "$TC_STATE/ingressfilters.wlan1"
 printf '1:100 20000\n' > "$TC_STATE/stats.wlan1"
-printf '10 9000 3\n999 4999999 0\n' > "$TC_STATE/ingressstats.wlan1"
+printf '10 9000 9 3\n999 4999999 0\n' > "$TC_STATE/ingressstats.wlan1"
 run_script analytics.sh sample >/dev/null 2>&1
-assert_eq "$(awk -F'|' -v m="$MAC_A" '$2 == m { print $3 "|" $4 "|" $5 }' "$STATE/data/analytics.devices")" "165000|58000|6" "history follows the MAC across an address change"
+assert_eq "$(awk -F'|' -v m="$MAC_A" '$2 == m { print $3 "|" $4 "|" $5 }' "$STATE/data/analytics.devices")" "165000|52000|6" "history follows the MAC across an address change"
 assert_eq "$(wc -l < "$STATE/data/analytics.devices" | tr -d ' ')" "1" "address change adds no second row"
 
 # The class id is reused by a different MAC: the new MAC starts at zero,
@@ -219,11 +219,11 @@ printf '%s|%s|REACHABLE|wlan1|ipv4\n' "$IP_C" "$MAC_B" > "$STATE/data/clients.sn
 printf 'filter parent ffff: protocol ip pref 10 u32 match ip src %s/32 police rate 500Kbit burst 3000b drop flowid :1\n' "$IP_C" > "$TC_STATE/ingressfilters.wlan1"
 printf 'filter parent ffff: protocol ip pref 999 u32 match u32 0x0 0x0 police rate 1024Kbit burst 3072b drop flowid :1\n' >> "$TC_STATE/ingressfilters.wlan1"
 printf '1:100 700000\n' > "$TC_STATE/stats.wlan1"
-printf '10 100000 10\n999 5999999 0\n' > "$TC_STATE/ingressstats.wlan1"
+printf '10 100000 100 10\n999 5999999 0\n' > "$TC_STATE/ingressstats.wlan1"
 run_script analytics.sh sample >/dev/null 2>&1
 assert_eq "$(awk -F'|' -v m="$MAC_B" '$2 == m' "$STATE/data/analytics.devices" | wc -l | tr -d ' ')" "0" "a new MAC on a reused class starts at zero, not at the old MAC's bytes"
-assert_eq "$(awk -F'|' -v m="$MAC_A" '$2 == m { print $3 "|" $4 "|" $5 }' "$STATE/data/analytics.devices")" "165000|58000|6" "the old MAC's history is untouched by class reuse"
-assert_contains "$(cat "$STATE/run/analytics.devices.last")" "$MAC_B|1:100|700000|10|100000|10" "reused class baselines the new MAC"
+assert_eq "$(awk -F'|' -v m="$MAC_A" '$2 == m { print $3 "|" $4 "|" $5 }' "$STATE/data/analytics.devices")" "165000|52000|6" "the old MAC's history is untouched by class reuse"
+assert_contains "$(cat "$STATE/run/analytics.devices.last")" "$MAC_B|1:100|700000|10|90000|10" "reused class baselines the new MAC"
 assert_not_contains "$(cat "$STATE/run/analytics.devices.last")" "$MAC_A" "removed device drops out of the last file"
 
 # An unrecorded class (no qos.devices row, no bind) is skipped, not
@@ -234,7 +234,7 @@ run_script qos_engine.sh device-counters wlan1 >/dev/null 2>&1 \
     && pass "device-counters exits 0 with an unresolvable class" \
     || fail "device-counters failed with an unresolvable class"
 out=$(run_script qos_engine.sh device-counters wlan1 2>/dev/null)
-assert_contains "$out" "$MAC_B|1:100|710000|10|100000|10" "device-counters reports the resolvable device"
+assert_contains "$out" "$MAC_B|1:100|710000|10|90000|10" "device-counters reports the resolvable device"
 assert_not_contains "$out" "1:101" "device-counters skips an unrecorded class"
 run_script analytics.sh sample >/dev/null 2>&1
 assert_eq "$(awk -F'|' -v m="$MAC_B" '$2 == m { print $3 "|" $4 "|" $5 }' "$STATE/data/analytics.devices")" "10000|0|0" "the reused class accrues to the new MAC only"
@@ -248,7 +248,7 @@ assert_contains "$(cat "$STATE/data/analytics.devices")" "$MAC_A" "prune keeps t
 
 # Engine-side data surface: devices, history devices, status.
 devices=$(run_script analytics.sh devices)
-assert_contains "$devices" "$MAC_A|165000|58000|6" "devices prints today's per-device rows"
+assert_contains "$devices" "$MAC_A|165000|52000|6" "devices prints today's per-device rows"
 assert_contains "$devices" "$MAC_B|10000|0|0" "devices prints the second MAC's row"
 hist=$(run_script analytics.sh history devices)
 assert_contains "$hist" "$MAC_A" "history devices prints the per-device rows"
@@ -259,5 +259,40 @@ assert_contains "$status" "Per-device rows: 2" "status counts per-device rows"
 
 # The interface daily row is unaffected by device sampling.
 assert_eq "$(awk -F'|' '{ print $3 }' "$STATE/data/analytics.daily")" "8000" "interface daily row is unaffected by device sampling"
+# Computed up_bytes guard (PR #33 review): the let-through estimate is
+# not monotonic, so a NONZERO dip in up_bytes at the same prio is
+# estimator noise, not a rebuild — delta 0 and the old baseline is kept.
+# Only a prio change or a reset of up_bytes to zero re-baselines.
+# State here: MAC_B baselined at dl 710000, up 90000, drops 10; its
+# daily row is 10000|0|0.
+# Dip: Sent 95000, 95 pkts, 20 drops -> delivered 75000, below 90000.
+printf '1:100 710000\n1:101 12345\n' > "$TC_STATE/stats.wlan1"
+printf '10 95000 95 20\n999 6999999 0\n' > "$TC_STATE/ingressstats.wlan1"
+run_script analytics.sh sample >/dev/null 2>&1
+assert_eq "$(awk -F'|' -v m="$MAC_B" '$2 == m { print $3 "|" $4 "|" $5 }' "$STATE/data/analytics.devices")" "10000|0|0" "up dip: daily row unchanged"
+assert_contains "$(cat "$STATE/run/analytics.devices.last")" "$MAC_B|1:100|710000|10|90000|10" "up dip: baseline keeps the pre-dip value"
+# Still below the old baseline: Sent 98000, 98 pkts, 25 drops ->
+# delivered 73000. Still delta 0, baseline still 90000/10.
+printf '10 98000 98 25\n999 6999999 0\n' > "$TC_STATE/ingressstats.wlan1"
+run_script analytics.sh sample >/dev/null 2>&1
+assert_eq "$(awk -F'|' -v m="$MAC_B" '$2 == m { print $3 "|" $4 "|" $5 }' "$STATE/data/analytics.devices")" "10000|0|0" "up still below baseline: daily row unchanged"
+assert_contains "$(cat "$STATE/run/analytics.devices.last")" "$MAC_B|1:100|710000|10|90000|10" "up still below baseline: baseline unchanged"
+# Recovery above the old baseline: Sent 130000, 130 pkts, 25 drops ->
+# delivered 105000. Only the growth above 90000 counts (15000), and
+# the drops that arrived with the dip count now (25-10=15).
+printf '10 130000 130 25\n999 6999999 0\n' > "$TC_STATE/ingressstats.wlan1"
+run_script analytics.sh sample >/dev/null 2>&1
+assert_eq "$(awk -F'|' -v m="$MAC_B" '$2 == m { print $3 "|" $4 "|" $5 }' "$STATE/data/analytics.devices")" "10000|15000|15" "up recovery: only growth above the old baseline counts"
+assert_contains "$(cat "$STATE/run/analytics.devices.last")" "$MAC_B|1:100|710000|10|105000|25" "up recovery: baseline adopts the recovered value"
+# Reset to zero re-baselines: Sent 1000, 1 pkt, 1 drop -> delivered 0.
+printf '10 1000 1 1\n999 6999999 0\n' > "$TC_STATE/ingressstats.wlan1"
+run_script analytics.sh sample >/dev/null 2>&1
+assert_eq "$(awk -F'|' -v m="$MAC_B" '$2 == m { print $3 "|" $4 "|" $5 }' "$STATE/data/analytics.devices")" "10000|15000|15" "up reset to zero: daily row unchanged"
+assert_contains "$(cat "$STATE/run/analytics.devices.last")" "$MAC_B|1:100|710000|10|0|1" "up reset to zero: baseline adopts zero"
+# Sampling resumes from the zero baseline: Sent 6000, 6 pkts, 2 drops
+# -> delivered 4000, all of it new.
+printf '10 6000 6 2\n999 6999999 0\n' > "$TC_STATE/ingressstats.wlan1"
+run_script analytics.sh sample >/dev/null 2>&1
+assert_eq "$(awk -F'|' -v m="$MAC_B" '$2 == m { print $3 "|" $4 "|" $5 }' "$STATE/data/analytics.devices")" "10000|19000|16" "up resumes from the zero baseline"
 
 finish

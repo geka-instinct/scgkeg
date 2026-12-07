@@ -1656,6 +1656,22 @@ scgkeg_probe_signature() {
     printf '%s|%s|%s|%s\n' "$_sg_iface" "$_sg_pref" "$_sg_kbps" "$_sg_devices"
 }
 
+# Estimated delivered bytes from a police counter triple (Branch S, fix #4):
+# seen bytes minus dropped packets at the mean seen-packet size. Guards:
+# never below 0, never above the seen bytes; dropped=0 or no seen
+# packets means the seen bytes exactly. $1 = seen bytes, $2 = dropped
+# packets, $3 = seen packets (Sent pkts).
+scgkeg_let_through() {
+    "$SCGKEG_AWK" -v seen="${1:-0}" -v drops="${2:-0}" -v pkts="${3:-0}" 'BEGIN {
+        delivered = seen + 0
+        if (drops + 0 > 0 && pkts + 0 > 0) {
+            delivered = int(seen - drops * (seen / pkts))
+            if (delivered < 0) delivered = 0
+            if (delivered > seen) delivered = seen
+        }
+        print delivered
+    }'
+}
 # U2 (Phase 1: Universal Discovery Engine) — the honest one-line
 # rendering of the configured upload limit, from the probe verdict in
 # data/offload.probe (U1). $1 is the hotspot interface (may be empty;
@@ -1704,6 +1720,8 @@ scgkeg_upload_limit_line() {
     _ul_police=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" police_bytes 2>/dev/null || true)
     _ul_rx=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" iface_rx_bytes 2>/dev/null || true)
     _ul_reason=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" reason 2>/dev/null || true)
+    _ul_dropped=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" police_dropped 2>/dev/null || true)
+    _ul_pkts=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" police_pkts 2>/dev/null || true)
     _ul_ipv6=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" ipv6_caveat 2>/dev/null || true)
     _ul_ipv6_note=""
     if [ "$_ul_ipv6" = "1" ]; then
@@ -1711,7 +1729,13 @@ scgkeg_upload_limit_line() {
     fi
     case "$_ul_verdict" in
         enforced)
-            printf 'Upload limit: %s — enforced (probe: police saw %s%% of the upload, pref %s%s)\n' "$_ul_configured" "${_ul_fraction:-?}" "${_ul_pref:-?}" "$_ul_ipv6_note"
+            if [ -n "$_ul_reason" ]; then _ul_reason_text=" ($_ul_reason)"; else _ul_reason_text=""; fi
+            if [ -n "$_ul_dropped" ] && [ "$_ul_dropped" -gt 0 ] 2>/dev/null; then
+                _ul_let_through=$(scgkeg_let_through "${_ul_police:-0}" "$_ul_dropped" "${_ul_pkts:-0}")
+                printf 'Upload limit: %s — enforced%s (probe: offered %s B, let-through ≈ %s B, %s packets dropped, pref %s%s)\n' "$_ul_configured" "$_ul_reason_text" "${_ul_police:-?}" "${_ul_let_through:-?}" "$_ul_dropped" "${_ul_pref:-?}" "$_ul_ipv6_note"
+            else
+                printf 'Upload limit: %s — enforced%s (probe: police saw %s%% of the upload, pref %s%s)\n' "$_ul_configured" "$_ul_reason_text" "${_ul_fraction:-?}" "${_ul_pref:-?}" "$_ul_ipv6_note"
+            fi
             ;;
         bypassed)
             printf 'Upload limit: %s — NOT enforced (bypassed): police saw %s%% of the upload (police +%s B of interface +%s B, pref %s%s); the police stays installed — it only caps the non-offloaded residue\n' "$_ul_configured" "${_ul_fraction:-?}" "${_ul_police:-?}" "${_ul_rx:-?}" "${_ul_pref:-?}" "$_ul_ipv6_note"
@@ -1799,11 +1823,15 @@ scgkeg_class_counters() {
 
 # Parse `tc -s filter show dev IF ingress` and print one
 # `prio|src_ip|bytes|drops` line per per-device police slot (prio
-# SCGKEG_INGRESS_PRIO_MIN..MAX). Sent bytes are the bytes the police let
-# through; drops is the packet count the police dropped, reported
-# separately from usage. The catch-all slot (pref 999) and netd's BPF slots
-# (pref 2/3) are outside the range and never produce a row. A block with no
-# Sent line (no counters) produces no row.
+# SCGKEG_INGRESS_PRIO_MIN..MAX). Sent bytes are the bytes the police saw
+# (Branch S, confirmed on-device 2026-12-07); `bytes` here is the estimated
+# delivered bytes — seen minus dropped packets at the mean seen-packet
+# size — and `drops` is the packet count the police dropped, reported
+# separately. The estimate overstates delivered bytes slightly on the
+# assumption that dropped packets skew larger, the safe direction for a
+# quota. The catch-all slot
+# (pref 999) and netd's BPF slots (pref 2/3) are outside the range and never
+# produce a row. A block with no Sent line (no counters) produces no row.
 scgkeg_ingress_counters() {
     "$SCGKEG_AWK" -v min="$SCGKEG_INGRESS_PRIO_MIN" \
         -v max="$SCGKEG_INGRESS_PRIO_MAX" '
@@ -1840,7 +1868,17 @@ scgkeg_ingress_counters() {
                 for (i = 1; i <= NF; i++) {
                     if ($i == "(dropped" || $i == "dropped") drops = $(i + 1) + 0
                 }
-                print pref "|" src "|" $2 "|" drops
+                # Branch S: Sent counts seen bytes, so report estimated
+                # delivered bytes — seen minus dropped packets at the mean
+                # seen-packet size. Guards: never below 0, never above
+                # the seen bytes; no seen packets means no estimate.
+                delivered = $2
+                if (drops > 0 && $4 + 0 > 0) {
+                    delivered = int($2 - drops * ($2 / $4))
+                    if (delivered < 0) delivered = 0
+                    if (delivered > $2) delivered = $2
+                }
+                print pref "|" src "|" delivered "|" drops
             }
             pref = ""; src = ""
         }'
