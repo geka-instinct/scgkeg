@@ -603,6 +603,14 @@ qos_fail_open() (
     if [ -n "$fo_up_owner" ] && scgkeg_iface_exists "$fo_up_owner" && ingress_present "$fo_up_owner" 2>/dev/null; then
         ingress_recorded_filters_gone "$fo_up_owner" "$fo_up_owner" 2>/dev/null || fo_ok=0
     fi
+    # Owner-independent: a 999 node with no owner record is still an
+    # enforcing police filter (3.5 orphan). The owner-gated check above
+    # skips it, so without this the "owned rules cleared" claim would
+    # be false while the orphan police still enforces.
+    if scgkeg_iface_exists "$fo_iface" && ingress_present "$fo_iface" 2>/dev/null; then
+        [ "$(scgkeg_ingress_police_count "$fo_iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" ip 2>/dev/null || echo 1)" = "0" ] || fo_ok=0
+        [ "$(scgkeg_ingress_police_count "$fo_iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" ipv6 2>/dev/null || echo 1)" = "0" ] || fo_ok=0
+    fi
     if [ "$fo_ok" = "1" ]; then
         scgkeg_error "rollback failed; owned rules cleared (fail open to no-limit): $fo_reason — the previous policy is still recorded, the next supervisor tick retries restoring it"
     else
@@ -3109,6 +3117,27 @@ status() (
                     fi
                 done
             done
+            # Orphan (3.5): a node at the global prio with no owner record,
+            # or an htb root with no owner record, blocks the next apply;
+            # say so plainly instead of leaving the listing to speak.
+            # shellcheck disable=SC2086
+            for orphan_proto in ip ipv6; do
+                orphan_count=$(scgkeg_ingress_police_count "$active" "$SCGKEG_INGRESS_GLOBAL_PRIO" "$orphan_proto" 2>/dev/null || echo 0)
+                if [ -n "$orphan_count" ] && [ "$orphan_count" != "0" ]; then
+                    orphan_owner=$(scgkeg_get_config "$OWNER_UP_FILE" iface 2>/dev/null || true)
+                    if [ "$orphan_owner" != "$active" ]; then
+                        printf 'Upload orphan: WARNING — police filter at pref %s (%s) on %s has no owner record (orphaned by a failed apply); delete it by hand: tc filter del dev %s ingress pref %s\n' "$SCGKEG_INGRESS_GLOBAL_PRIO" "$orphan_proto" "$active" "$active" "$SCGKEG_INGRESS_GLOBAL_PRIO"
+                    fi
+                fi
+            done
+            orphan_kind=$(scgkeg_root_qdisc_kind "$active" 2>/dev/null || true)
+            orphan_handle=$(scgkeg_root_handle "$active" 2>/dev/null || true)
+            if [ "$orphan_kind" = "htb" ] && [ "$orphan_handle" = "$SCGKEG_ROOT_HANDLE" ]; then
+                orphan_owner=$(scgkeg_get_config "$OWNER_FILE" iface 2>/dev/null || true)
+                if [ "$orphan_owner" != "$active" ]; then
+                    printf 'Download orphan: WARNING — htb root on %s has no owner record (orphaned by a failed apply); delete it by hand: tc qdisc del dev %s root\n' "$active" "$active"
+                fi
+            fi
         else
             printf 'Ingress qdisc: none\n'
         fi
