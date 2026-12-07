@@ -418,7 +418,7 @@ rm -f "$TC_STATE/ingressfilters.wlan1" "$TC_STATE/filters.wlan1" "$STATE/data/gl
 # above plants TWO nodes WITH owner/policy files, which a re-apply fixes).
 printf 'qdisc clsact ffff: parent ffff:fff1\n' > "$TC_STATE/ingress.wlan1"
 printf 'filter parent ffff: protocol ip pref 999 u32 match u32 0x0 0x0 police rate 256Kbit burst 3000b drop flowid :1\n' > "$TC_STATE/ingressfilters.wlan1"
-rm -f "$STATE/data/qos.owner.up" "$STATE/data/global.up.conf" "$STATE/data/qos.owner" "$STATE/data/global.conf"
+rm -f "$STATE/data/qos.owner.up" "$STATE/data/global.up.conf" "$STATE/data/qos.owner" "$STATE/data/global.conf" "$TC_STATE/qdisc.wlan1" "$TC_STATE/classes.wlan1"
 doc=$(run_script doctor.sh 2>&1 || true)
 assert_contains "$doc" "FAIL upload-orphan" "doctor reports the orphan as a failure, not a warning"
 assert_contains "$doc" "tc filter del dev wlan1 ingress pref 999" "doctor prints the manual delete command for the orphan"
