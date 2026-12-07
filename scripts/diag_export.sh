@@ -306,7 +306,6 @@ diag_run "doctor.sh" "$SCGKEG_SH" "$SCGKEG_ROOT/scripts/doctor.sh"
 # ---------------------------------------------------------------------------
 diag_section "Analytics"
 diag_run "analytics status" "$SCGKEG_SH" "$SCGKEG_ROOT/scripts/analytics.sh" status
-diag_file "analytics log" "$SCGKEG_DATA_DIR/analytics.log"
 
 # ---------------------------------------------------------------------------
 # 10. logs: module log, logcat, dmesg
