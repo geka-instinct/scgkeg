@@ -461,7 +461,7 @@ probe_cmd() {
     # Per-device caps only (no global limit): there is nothing at the global
     # pref to measure, and the global reading cannot be borrowed for one
     # device. Report each device's own node as a state, not a verdict.
-    if [ ! -f "$SCGKEG_DATA_DIR/global.up.conf" ] && [ -s "$DEVICE_UP_FILE" ]; then
+    if devices_mode; then
         probe_devices_cmd "$_pc_window"
         return $?
     fi
