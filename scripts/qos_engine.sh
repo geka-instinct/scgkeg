@@ -680,6 +680,36 @@ qos_rollback_sweep() (
 # kernel rules and say so loudly. The policy files keep describing the
 # previous policy, so the next supervisor tick retries the restore.
 # Returns 0 when the owned rules are verified gone, 1 otherwise.
+# Whether the owned rules currently in the kernel are coherent enough to
+# leave alone: every recorded rate is a positive number, and an owned root
+# that exists carries a valid total rate. This is the test that decides
+# between "the restore failed but the rules still work, leave them" and
+# "leaving them would break the connection, remove them and say so".
+# Read-only. A rate of 0 or a garbage rate is a queue tc cannot honour, and
+# a limit that cannot exist must not stay in place.
+qos_kernel_coherent() (
+    kc_iface="${1:-}"
+    kc_ok=1
+    kc_owner=$(scgkeg_get_config "$OWNER_FILE" iface 2>/dev/null || true)
+    for kc_cand in "$kc_owner" "$kc_iface"; do
+        [ -n "$kc_cand" ] || continue
+        scgkeg_iface_exists "$kc_cand" || continue
+        is_owned_root "$kc_cand" 2>/dev/null || continue
+        kc_rate=$(scgkeg_class_rate_kbit "$kc_cand" "1:$SCGKEG_TOTAL_CLASS" 2>/dev/null || true)
+        scgkeg_valid_uint "$kc_rate" || kc_ok=0
+        [ "${kc_rate:-0}" -gt 0 ] 2>/dev/null || kc_ok=0
+    done
+    for kc_file in "$DEVICE_FILE" "$DEVICE_UP_FILE"; do
+        [ -f "$kc_file" ] || continue
+        while IFS='|' read -r _kc_ip kc_kbps _kc_slot _kc_if _kc_ts; do
+            [ -n "$_kc_ip" ] || continue
+            scgkeg_valid_uint "$kc_kbps" || kc_ok=0
+            [ "${kc_kbps:-0}" -gt 0 ] 2>/dev/null || kc_ok=0
+        done < "$kc_file"
+    done
+    [ "$kc_ok" = "1" ]
+)
+
 qos_fail_open() (
     fo_iface="$1"
     fo_reason="$2"
@@ -711,9 +741,9 @@ qos_fail_open() (
         [ "$(scgkeg_ingress_police_count "$fo_iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" ipv6 2>/dev/null || echo 1)" = "0" ] || fo_ok=0
     fi
     if [ "$fo_ok" = "1" ]; then
-        scgkeg_error "rollback failed; owned rules cleared (fail open to no-limit): $fo_reason — the previous policy is still recorded, the next supervisor tick retries restoring it"
+        scgkeg_error "limit removed to keep the connection working: $fo_reason — the previous policy is still recorded, the next supervisor tick retries restoring it"
     else
-        scgkeg_error "rollback failed AND owned rules could not be fully cleared: $fo_reason — the previous policy is still recorded; run qos_engine.sh emergency-cleanup or inspect tc state by hand"
+        scgkeg_error "limit could not be removed cleanly and may be in a broken state: $fo_reason — the previous policy is still recorded; run qos_engine.sh emergency-cleanup or inspect tc state by hand"
     fi
     [ "$fo_ok" = "1" ]
 )
@@ -779,8 +809,21 @@ qos_rollback() (
             ;;
         *)
             rb_restore_ok=0
-            qos_fail_open "$rb_iface" "$rb_reason" || true
-            rb_error="rollback failed; owned rules cleared (fail open to no-limit): $rb_reason"
+            # A failed restore is not a licence to hand back unlimited
+            # bandwidth. If the rules in the kernel are coherent, they stay:
+            # the user keeps the limit they have, the policy file still
+            # records the previous policy, and the next tick retries the
+            # restore. Rules are removed only when leaving them would break
+            # the connection, and then the log and qos.error say the limit
+            # was removed and why.
+            if qos_kernel_coherent "$rb_iface"; then
+                rb_error="rollback could not restore the previous policy; the limits that are in place were left as they are: $rb_reason"
+                scgkeg_log "rollback: could not restore the previous policy; kept the rules in place (no limit was removed)"
+            else
+                rb_restore_ok=removed
+                qos_fail_open "$rb_iface" "$rb_reason" || true
+                rb_error="limit removed to keep the connection working: $rb_reason"
+            fi
             ;;
     esac
     offload_guard || true

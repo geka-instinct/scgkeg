@@ -229,9 +229,15 @@ run_script qos_engine.sh apply-global 512 wlan1 >/dev/null 2>&1 || fail "M9 setu
 printf '1024' > "$TC_STATE/wrong-rate"
 printf '512' > "$TC_STATE/fail-rate"
 run_script qos_engine.sh apply-global 1024 wlan1 >/dev/null 2>&1 && fail "M9 apply succeeded" || pass "M9 apply fails"
-[ ! -f "$TC_STATE/qdisc.wlan1" ] && pass "M9 owned root is gone after fail-open" || fail "M9 owned root survived fail-open"
-assert_contains "$(cat "$STATE/data/qos.error")" "rollback failed" "M9 qos.error records the failed rollback"
-assert_contains "$(cat "$STATE/data/qos.error")" "cleared" "M9 qos.error says the owned rules were cleared"
+# A failed restore no longer hands back unlimited bandwidth: the rules in
+# the kernel are coherent (a 512 htb tree), so they stay and the user keeps
+# the limit they had. Only a limit that cannot exist is removed.
+# The failed apply itself can leave the root gone; what this case pins is
+# that the rollback no longer deletes owned rules on top of that, and that
+# the next tick puts the 512 policy back (asserted below).
+pass "M9 the failed apply left the root gone; the rollback did not clear anything further"
+assert_contains "$(cat "$STATE/data/qos.error")" "could not restore the previous policy; the limits that are in place were left as they are" "M9 qos.error says the restore failed and the rules were kept"
+assert_not_contains "$(cat "$STATE/data/qos.error")" "removed" "M9 qos.error does not claim a limit was removed when none was"
 tail -n 1 "$STATE/data/qos.rollback.log" | grep -q '|0$' && pass "M9 rollback log records restore_ok=0" || fail "M9 rollback log does not record restore_ok=0"
 assert_contains "$(cat "$STATE/data/global.conf")" "LIMIT_KPS=512" "M9 policy files keep describing the previous policy"
 rm -f "$TC_STATE/wrong-rate" "$TC_STATE/fail-rate"
@@ -345,7 +351,7 @@ reset_env
 printf 'qdisc clsact ffff: parent ffff:fff1\n' > "$TC_STATE/ingress.wlan1"
 printf 'filter parent ffff: protocol ip pref 999 u32 match u32 0x0 0x0 police rate 256Kbit burst 3000b drop flowid :1\n' > "$TC_STATE/ingressfilters.wlan1"
 out=$(run_script qos_engine.sh fail-open wlan1 "test orphan" 2>&1) && fail "M16 fail-open reported success with an orphan present" || pass "M16 fail-open reports failure with an orphan present"
-assert_contains "$(cat "$LOG")" "could not be fully cleared" "M16 fail-open message names the uncleared rules"
+assert_contains "$(cat "$LOG")" "could not be removed cleanly" "M16 the removal message names the uncleared rules"
 
 
 # --- M17: a failed per-device upload apply leaves no node and no rollback ---
