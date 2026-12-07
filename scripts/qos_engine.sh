@@ -251,6 +251,15 @@ qos_snapshot_has() (
     [ -n "$has_body" ] && [ "$has_body" != "ABSENT" ]
 )
 
+# Row reader for a snapshot section. A section holds the literal ABSENT when the
+# file did not exist at snapshot time; a loop that read the section raw tried to
+# apply "ABSENT" as a device address ("per-device IPv4 address required:
+# ABSENT") and, in the live-check, failed the restore for a section that simply
+# had no rows.
+qos_snapshot_rows() (
+    qos_snapshot_section "$1" 2>/dev/null | "$SCGKEG_AWK" '$0 != "ABSENT"'
+)
+
 # Rewrite one policy file from its snapshot section (atomic temp + rename,
 # mode 0600). An ABSENT or empty section removes the file: "no policy" is
 # a first-class snapshot, and rolling back to it means clearing.
@@ -319,7 +328,7 @@ qos_live_matches_snapshot() (
         [ -n "$snap_rate" ] && [ -n "$snap_iface" ] || return 1
         global_state_ok "$snap_iface" "$snap_rate" || return 1
         if qos_snapshot_has qos.devices; then
-            snap_devices=$(qos_snapshot_section qos.devices 2>/dev/null || true)
+            snap_devices=$(qos_snapshot_rows qos.devices)
             # shellcheck disable=SC2086
             for dev_row in $snap_devices; do
                 dev_ip=${dev_row%%|*}; dev_rest=${dev_row#*|}
@@ -357,8 +366,8 @@ qos_live_matches_snapshot() (
             ingress_global_single "$snap_up_iface" "$snap_up_rate" ipv6 || return 1
         fi
         if qos_snapshot_has qos.devices.up; then
-            snap_up_devices=$(qos_snapshot_section qos.devices.up 2>/dev/null || true)
-            snap_up_dev_v6=$(qos_snapshot_section qos.devices.up.v6 2>/dev/null || true)
+            snap_up_devices=$(qos_snapshot_rows qos.devices.up)
+            snap_up_dev_v6=$(qos_snapshot_rows qos.devices.up.v6)
             # shellcheck disable=SC2086
             for up_row in $snap_up_devices; do
                 up_ip=${up_row%%|*}; up_rest=${up_row#*|}
@@ -386,8 +395,8 @@ qos_live_matches_snapshot() (
         # ARE the previous policy. Demanding they be gone made every
         # per-device-only rollback read as a mismatch and fail open, wiping the
         # cap (review 3.3).
-        snap_up_rows=$(qos_snapshot_section qos.devices.up 2>/dev/null || true)
-        snap_up_dev_v6=$(qos_snapshot_section qos.devices.up.v6 2>/dev/null || true)
+        snap_up_rows=$(qos_snapshot_rows qos.devices.up)
+        snap_up_dev_v6=$(qos_snapshot_rows qos.devices.up.v6)
         # shellcheck disable=SC2086
         for up_row in $snap_up_rows; do
             up_ip=${up_row%%|*}; up_rest=${up_row#*|}
@@ -449,7 +458,7 @@ qos_restore_kernel() (
                 scgkeg_log "rollback: could not re-apply the previous global policy on $rk_siface"
             # apply_global re-applies recorded device classes; repair any
             # it missed instead of assuming it.
-            rk_devices=$(qos_snapshot_section qos.devices 2>/dev/null || true)
+            rk_devices=$(qos_snapshot_rows qos.devices)
             # shellcheck disable=SC2086
             for rk_row in $rk_devices; do
                 rk_ip=${rk_row%%|*}; rk_rest=${rk_row#*|}
@@ -467,7 +476,7 @@ qos_restore_kernel() (
         # A snapshot with device rows but no global policy should not
         # happen (a device limit always builds the tree, recorded as
         # devices-only); restore the rows anyway, through the normal path.
-        rk_devices=$(qos_snapshot_section qos.devices 2>/dev/null || true)
+        rk_devices=$(qos_snapshot_rows qos.devices)
         # shellcheck disable=SC2086
         for rk_row in $rk_devices; do
             rk_ip=${rk_row%%|*}; rk_rest=${rk_row#*|}
@@ -489,7 +498,7 @@ qos_restore_kernel() (
         rk_up_owner=$(qos_snapshot_section qos.owner.up 2>/dev/null | "$SCGKEG_SED" -n 's/^iface=//p')
         remove_owned_upload_filters "$rk_up_owner" >/dev/null 2>&1 || true
     fi
-    rk_up_devices=$(qos_snapshot_section qos.devices.up 2>/dev/null || true)
+    rk_up_devices=$(qos_snapshot_rows qos.devices.up)
     # shellcheck disable=SC2086
     for rk_row in $rk_up_devices; do
         rk_ip=${rk_row%%|*}; rk_rest=${rk_row#*|}
@@ -497,7 +506,11 @@ qos_restore_kernel() (
         rk_prio=${rk_rest%%|*}; rk_rest=${rk_rest#*|}
         rk_dif=${rk_rest%%|*}
         [ -n "$rk_ip" ] || continue
-        ingress_device_single "$rk_dif" "$rk_prio" "$rk_ip" "$rk_kbps" 2>/dev/null || \
+        # device_up_matches, not ingress_device_single: the recorded policy is
+        # the IPv4 node plus one v6 node per recorded v6 address, so a device
+        # whose v6 sibling is missing gets repaired here instead of reading as
+        # "already restored" (which failed the live-check and failed open).
+        device_up_matches "$rk_dif" "$rk_prio" "$rk_ip" "$rk_kbps" 2>/dev/null || \
             apply_device_up "$rk_ip" "$rk_kbps" "$rk_dif" >/dev/null 2>&1 || \
             scgkeg_log "rollback: could not re-apply the previous upload limit of $rk_ip"
     done
@@ -674,6 +687,11 @@ qos_rollback() (
     qos_snapshot_restore_file qos.devices "$DEVICE_FILE" || true
     qos_snapshot_restore_file global.up.conf "$POLICY_UP_FILE" || true
     qos_snapshot_restore_file qos.devices.up "$DEVICE_UP_FILE" || true
+    # The device's IPv6 upload records are part of the previous policy too.
+    # Without them the restore cannot know which v6 siblings to reinstall, and
+    # the failed apply's own rewrite of that file (only what IT managed to
+    # install) would stand in for the policy it replaced.
+    qos_snapshot_restore_file qos.devices.up.v6 "$DEVICE_UP_V6_FILE" || true
     qos_snapshot_restore_file qos.owner "$OWNER_FILE" || true
     qos_snapshot_restore_file qos.owner.up "$OWNER_UP_FILE" || true
     qos_snapshot_restore_file device.bind "$BIND_FILE" || true

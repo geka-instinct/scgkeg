@@ -506,4 +506,36 @@ assert_not_contains "$(cat "$LOG")" "rollback failed" "M21 the rollback did not 
 assert_not_contains "$(cat "$LOG")" "fail-open" "M21 the rollback did not fail open"
 assert_not_contains "$(cat "$LOG")" "FAIL-OPEN" "M21 no fail-open marker in the log"
 
+# --- M22: a rollback restores the device's IPv6 upload siblings ------------
+# The snapshot records the device's v6 addresses (qos.devices.up.v6) but the
+# restore only ever looked at the IPv4 node: with v4 already right and the v6
+# sibling missing, the live-check failed, the rollback took the fail-open path
+# and wiped the cap while the device file still said 128. Two silent failures
+# ride on this: a device with no v6 node has its limit applied to v4 only with
+# nothing telling the user, and a failed per-device apply clears the v6 filters
+# together with the v4 rules.
+reset_env
+# A global upload policy exists, so the snapshot holds global.up.conf and the
+# restore takes the apply_global_up path, which leaves the per-device filters
+# alone: that is the case where a missing v6 sibling was never repaired.
+run_script qos_engine.sh apply-global-up 512 wlan1 >/dev/null 2>&1 || fail "M22 setup apply-global-up failed"
+printf '192.168.43.5|aa:bb:cc:dd:ee:01|REACHABLE||\n2001:db8::5|aa:bb:cc:dd:ee:01|REACHABLE|wlan1|ipv6\n' > "$STATE/data/clients.snapshot"
+run_script qos_engine.sh apply-device-up 192.168.43.5 128 wlan1 >/dev/null 2>&1 || fail "M22 setup apply-device-up failed"
+dprio22=$(sed -n '1s/^[^|]*|[^|]*|\([^|]*\)|.*/\1/p' "$STATE/data/qos.devices.up")
+[ -n "$dprio22" ] || fail "M22 no device upload record"
+assert_contains "$(cat "$STATE/data/qos.devices.up.v6")" "2001:0db8:0000:0000:0000:0000:0000:0005" "M22 the v6 address is recorded for the device"
+assert_eq "$(grep -c "protocol ipv6 .*match ip6 src 2001:0db8:0000:0000:0000:0000:0000:0005/128 police rate 128Kbit" "$TC_STATE/ingressfilters.wlan1")" "1" "M22 the v6 sibling is installed at the device prio"
+# The v6 node is lost (a failed v6 install, a tc flush); the IPv4 node stays.
+grep -v "protocol ipv6" "$TC_STATE/ingressfilters.wlan1" > "$TC_STATE/ingressfilters.wlan1.tmp" && mv "$TC_STATE/ingressfilters.wlan1.tmp" "$TC_STATE/ingressfilters.wlan1"
+assert_eq "$(grep -c "protocol ipv6" "$TC_STATE/ingressfilters.wlan1")" "0" "M22 the v6 sibling is gone before the rollback"
+ping_seq pass pass fail fail pass
+run_script qos_engine.sh apply-global-up 256 wlan1 >/dev/null 2>&1 && fail "M22 apply-global-up succeeded despite the post-apply connectivity failure" || pass "M22 apply-global-up fails when connectivity breaks after it"
+assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "match ip6 src 2001:0db8:0000:0000:0000:0000:0000:0005/128 police rate 128Kbit" "M22 the rollback reinstalls the v6 sibling at the old 128Kbit"
+assert_eq "$(grep -c "pref $dprio22" "$TC_STATE/ingressfilters.wlan1")" "2" "M22 the device prio holds the v4 node and the v6 sibling again"
+assert_contains "$(cat "$LOG")" "restore_ok=1" "M22 the rollback restored the previous policy"
+assert_not_contains "$(cat "$LOG")" "rollback failed" "M22 the rollback did not report a failure"
+assert_not_contains "$(cat "$LOG")" "fail open to no-limit" "M22 the rollback did not fail open"
+assert_not_contains "$(cat "$LOG")" "ABSENT" "M22 no ABSENT row is applied as a device address"
+pass "M22: a missing IPv6 sibling is restored, not failed open"
+
 finish
