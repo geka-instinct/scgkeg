@@ -296,10 +296,20 @@ check_filter_duplicates() {
             effective=${rest%%|*}; rest=${rest#*|}
             recorded=${rest%%|*}; rest=${rest#*|}
             ip=${rest%%|*}
-            if [ -n "$ip" ]; then
-                warn upload-duplicates "pref $prio holds $count police nodes for $ip; effective ${effective:-unknown} kbit/s (recorded ${recorded:-unknown} kbit/s) — re-apply the limit to leave exactly one node"
+            if [ "$prio" = "$SCGKEG_INGRESS_GLOBAL_PRIO" ]; then
+                dup_owner=$(scgkeg_get_config "$SCGKEG_DATA_DIR/qos.owner.up" iface 2>/dev/null || true)
+                if [ "$dup_owner" = "$iface" ]; then
+                    dup_advice="re-apply the limit to leave exactly one node"
+                else
+                    dup_advice="the limit cannot be re-applied while no owner record exists — delete the node by hand first: tc filter del dev $iface ingress pref $SCGKEG_INGRESS_GLOBAL_PRIO"
+                fi
             else
-                warn upload-duplicates "pref $prio holds $count police nodes; effective ${effective:-unknown} kbit/s (recorded ${recorded:-unknown} kbit/s) — re-apply the limit to leave exactly one node"
+                dup_advice="re-apply the limit to leave exactly one node"
+            fi
+            if [ -n "$ip" ]; then
+                warn upload-duplicates "pref $prio holds $count police nodes for $ip; effective ${effective:-unknown} kbit/s (recorded ${recorded:-unknown} kbit/s) — $dup_advice"
+            else
+                warn upload-duplicates "pref $prio holds $count police nodes; effective ${effective:-unknown} kbit/s (recorded ${recorded:-unknown} kbit/s) — $dup_advice"
             fi
         done
     done
@@ -316,6 +326,40 @@ check_filter_duplicates() {
             warn device-duplicates "pref $prio holds $count filter nodes for $ip (class $classid, ${recorded:-unknown} kbit/s) — re-apply the limit to leave exactly one node"
         done
     done
+}
+
+# A police node at the global prio (999) with no owner record, or an htb
+# root with handle 1: with no owner record, is an orphan left by a failed
+# apply (3.5): the next apply is refused by the foreign-filter guard, so
+# this is FAIL, not a warning. The only recovery is the manual delete
+# (or a reboot); reconcile and cleanup must never delete an unowned node
+# on their own, because the only evidence it is ours is gone.
+check_orphan() {
+    [ -n "$iface" ] || return
+    scgkeg_tc_ready || return
+    # shellcheck disable=SC2086
+    for orphan_proto in ip ipv6; do
+        orphan_count=$(scgkeg_ingress_police_count "$iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" "$orphan_proto" 2>/dev/null || echo 0)
+        if [ -n "$orphan_count" ] && [ "$orphan_count" != "0" ]; then
+            orphan_owner=$(scgkeg_get_config "$SCGKEG_DATA_DIR/qos.owner.up" iface 2>/dev/null || true)
+            if [ "$orphan_owner" != "$iface" ]; then
+                if [ "$orphan_proto" = "ipv6" ]; then
+                    orphan_del="tc filter del dev $iface ingress protocol ipv6 pref $SCGKEG_INGRESS_GLOBAL_PRIO"
+                else
+                    orphan_del="tc filter del dev $iface ingress pref $SCGKEG_INGRESS_GLOBAL_PRIO"
+                fi
+                bad upload-orphan "police filter at pref $SCGKEG_INGRESS_GLOBAL_PRIO ($orphan_proto) on $iface has no owner record (orphaned by a failed apply); re-apply is refused until it is removed — delete it by hand: $orphan_del"
+            fi
+        fi
+    done
+    orphan_kind=$(scgkeg_root_qdisc_kind "$iface" 2>/dev/null || true)
+    orphan_handle=$(scgkeg_root_handle "$iface" 2>/dev/null || true)
+    if [ "$orphan_kind" = "htb" ] && [ "$orphan_handle" = "$SCGKEG_ROOT_HANDLE" ]; then
+        orphan_owner=$(scgkeg_get_config "$SCGKEG_DATA_DIR/qos.owner" iface 2>/dev/null || true)
+        if [ "$orphan_owner" != "$iface" ]; then
+            bad download-orphan "htb root on $iface has no owner record (orphaned by a failed apply); re-apply is refused until it is removed — delete it by hand: tc qdisc del dev $iface root"
+        fi
+    fi
 }
 
 check_interface() {
@@ -815,6 +859,7 @@ check_interface
 check_ingress
 check_tc_ipv6
 check_filter_duplicates
+check_orphan
 check_qdisc
 check_fq_codel
 check_policy
