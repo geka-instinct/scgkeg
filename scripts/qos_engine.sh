@@ -2197,6 +2197,8 @@ apply_device_up() (
         fi
         if ! ingress_device_single "$iface" "$prio" "$address" "$kbps"; then
             write_error "verification failed: upload filter on $iface for $address is not a single ${kbps}kbit node at prio $prio"
+            scgkeg_ingress_del_pref "$iface" "$prio" 2>/dev/null || \
+                scgkeg_log "WARNING: could not delete the unverified upload filter for $address on $iface prio $prio; the next apply may be refused — delete it by hand: tc filter del dev $iface ingress pref $prio"
             return 1
         fi
     fi
