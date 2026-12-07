@@ -232,13 +232,15 @@ run_script qos_engine.sh apply-global 1024 wlan1 >/dev/null 2>&1 && fail "M9 app
 # A failed restore no longer hands back unlimited bandwidth: the rules in
 # the kernel are coherent (a 512 htb tree), so they stay and the user keeps
 # the limit they had. Only a limit that cannot exist is removed.
-# The failed apply itself can leave the root gone; what this case pins is
-# that the rollback no longer deletes owned rules on top of that, and that
-# the next tick puts the 512 policy back (asserted below).
-pass "M9 the failed apply left the root gone; the rollback did not clear anything further"
-assert_contains "$(cat "$STATE/data/qos.error")" "could not restore the previous policy; the limits that are in place were left as they are" "M9 qos.error says the restore failed and the rules were kept"
-assert_not_contains "$(cat "$STATE/data/qos.error")" "removed" "M9 qos.error does not claim a limit was removed when none was"
-tail -n 1 "$STATE/data/qos.rollback.log" | grep -q '|0$' && pass "M9 rollback log records restore_ok=0" || fail "M9 rollback log does not record restore_ok=0"
+# The failed apply leaves the kernel with no owned root. The rollback must
+# read that from the kernel and say so: no limit is in place. It must not
+# claim the limits "in place" were kept — there are none — and it must not
+# remove anything further.
+[ ! -f "$TC_STATE/qdisc.wlan1" ] && pass "M9 the kernel holds no owned root after the failed apply" || fail "M9 the kernel still holds a root the failed apply should have removed"
+assert_contains "$(cat "$STATE/data/qos.error")" "the limit is not in place: nothing was restored and nothing was removed" "M9 qos.error says no limit is in place, in those words"
+assert_not_contains "$(cat "$STATE/data/qos.error")" "the kernel still holds the limits" "M9 qos.error does not claim a limit is in place when the kernel holds none"
+assert_not_contains "$(cat "$STATE/data/qos.error")" "limit removed to keep" "M9 qos.error does not claim a limit was removed when none was"
+tail -n 1 "$STATE/data/qos.rollback.log" | grep -q '|none-in-place$' && pass "M9 rollback log records none-in-place" || fail "M9 rollback log does not record none-in-place: $(tail -n 1 "$STATE/data/qos.rollback.log")"
 assert_contains "$(cat "$STATE/data/global.conf")" "LIMIT_KPS=512" "M9 policy files keep describing the previous policy"
 rm -f "$TC_STATE/wrong-rate" "$TC_STATE/fail-rate"
 run_script qos_engine.sh reconcile >/dev/null 2>&1 && pass "M9 reconcile succeeds" || fail "M9 reconcile failed"
@@ -612,5 +614,27 @@ assert_contains "$(cat "$STATE/data/qos.error")" "iface-missing" "M26 qos.error 
 doc=$(run_script doctor.sh 2>&1 || true)
 assert_contains "$doc" "WARN rollback-partial: the last rollback could not verify the upload limit recorded for 192.168.43.5: it was recorded on wlan9, which no longer exists. That device's upload limit is unconfirmed until it connects again" "M26 doctor says the unverifiable limit is unconfirmed, and what to do about it"
 pass "M26: a recorded row whose interface is gone is named, never silently restored"
+
+# --- M27: a snapshot that records partial IPv6 upload restores as partial ----
+# When the recorded policy itself says IPV6=partial-ipv6 (the kernel refused
+# the v6 catch-all when it was applied), the live-check did not require a v6
+# node at all, so the rollback reported a full restore while IPv6 upload was
+# open. Restoring a policy that was never fully installed cannot be a full
+# restore: it is partial, and doctor says which limit is affected.
+reset_env
+printf 'qdisc clsact ffff: parent ffff:fff1\n' > "$TC_STATE/ingress.wlan1"
+: > "$TC_STATE/fail-ipv6"
+run_script qos_engine.sh apply-global-up 512 wlan1 >/dev/null 2>&1
+grep -q "^IPV6=partial-ipv6$\|^IPV6=unsupported$" "$STATE/data/global.up.conf" && pass "M27 the recorded policy says IPv6 upload is not full" || fail "M27 the recorded policy does not record partial IPv6: $(cat "$STATE/data/global.up.conf")"
+ping_seq pass pass fail fail pass
+run_script qos_engine.sh apply-global-up 256 wlan1 >/dev/null 2>&1 && fail "M27 the second apply succeeded despite the post-apply connectivity failure" || pass "M27 the apply fails when connectivity breaks after it"
+assert_not_contains "$(cat "$LOG")" "restore_ok=1" "M27 a policy recorded as partial-ipv6 is not restored as full"
+assert_contains "$(cat "$LOG")" "restore_ok=partial" "M27 the rollback reports the partial restore"
+assert_contains "$(cat "$LOG")" "partial=global(upload,v6)" "M27 the partial list names the IPv6 catch-all"
+assert_not_contains "$(cat "$LOG")" "removed" "M27 the partial restore removes no rule"
+assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "police rate 512Kbit" "M27 the IPv4 catch-all is back at the previous rate"
+doc=$(run_script doctor.sh 2>&1 || true)
+assert_contains "$doc" "rollback-partial" "M27 doctor surfaces the partial restore"
+pass "M27: a partial-ipv6 snapshot restores as partial, never as full"
 
 finish

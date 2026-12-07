@@ -386,10 +386,23 @@ qos_live_snapshot_state() (
         # and demanding a node for it made every rollback read as "did not
         # match" and fail open (review 3.3).
         snap_up_v6=$(qos_snapshot_section global.up.conf 2>/dev/null | "$SCGKEG_SED" -n 's/^IPV6=//p')
-        if [ "$snap_up_v6" = "full" ]; then
-            ingress_global_single "$snap_up_iface" "$snap_up_rate" ipv6 || \
-                st_v6_gap "$st_partial_file" "global(upload,v6)" || return 1
-        fi
+        case "$snap_up_v6" in
+            full)
+                ingress_global_single "$snap_up_iface" "$snap_up_rate" ipv6 || \
+                    st_v6_gap "$st_partial_file" "global(upload,v6)" || return 1
+                ;;
+            partial-ipv6|unsupported)
+                # The snapshot itself records that IPv6 upload was never fully
+                # installed on this kernel. Restoring it cannot make it full,
+                # so the restore is partial by definition — it used to read as
+                # full because the v6 node was simply not required. Binary
+                # mode (the wrapper's "did the apply change anything" test)
+                # keeps its old answer: the coverage is what it was.
+                if [ -n "$st_partial_file" ]; then
+                    st_v6_gap "$st_partial_file" "global(upload,v6)" || return 1
+                fi
+                ;;
+        esac
         if qos_snapshot_has qos.devices.up; then
             snap_up_devices=$(qos_snapshot_rows qos.devices.up)
             snap_up_dev_v6=$(qos_snapshot_rows qos.devices.up.v6)
@@ -462,12 +475,6 @@ qos_live_snapshot_state() (
         printf 'full\n'
     fi
     return 0
-)
-
-# Binary form for callers that need yes/no (the wrapper's "the apply
-# changed nothing" test): true only on a full match.
-qos_live_matches_snapshot() (
-    [ "$(qos_live_snapshot_state "${1:-}" 2>/dev/null || printf 'failed\n')" = "full" ]
 )
 
 # Kernel only: remove the recorded device classes/filters and the owned
@@ -680,34 +687,77 @@ qos_rollback_sweep() (
 # kernel rules and say so loudly. The policy files keep describing the
 # previous policy, so the next supervisor tick retries the restore.
 # Returns 0 when the owned rules are verified gone, 1 otherwise.
-# Whether the owned rules currently in the kernel are coherent enough to
-# leave alone: every recorded rate is a positive number, and an owned root
-# that exists carries a valid total rate. This is the test that decides
-# between "the restore failed but the rules still work, leave them" and
-# "leaving them would break the connection, remove them and say so".
-# Read-only. A rate of 0 or a garbage rate is a queue tc cannot honour, and
-# a limit that cannot exist must not stay in place.
-qos_kernel_coherent() (
-    kc_iface="${1:-}"
-    kc_ok=1
-    kc_owner=$(scgkeg_get_config "$OWNER_FILE" iface 2>/dev/null || true)
-    for kc_cand in "$kc_owner" "$kc_iface"; do
-        [ -n "$kc_cand" ] || continue
-        scgkeg_iface_exists "$kc_cand" || continue
-        is_owned_root "$kc_cand" 2>/dev/null || continue
-        kc_rate=$(scgkeg_class_rate_kbit "$kc_cand" "1:$SCGKEG_TOTAL_CLASS" 2>/dev/null || true)
-        scgkeg_valid_uint "$kc_rate" || kc_ok=0
-        [ "${kc_rate:-0}" -gt 0 ] 2>/dev/null || kc_ok=0
+# What the kernel actually holds for this module, read from the kernel and
+# never from the policy files. A policy file that describes a limit the
+# kernel does not hold is exactly the claim this must not make.
+#   kept    at least one owned rule is present, and every owned rule the
+#           kernel shows is valid (a rate it can honour, a filter that points
+#           at a class that exists)
+#   none    the kernel holds no owned rule at all; nothing was restored and
+#           nothing is in place
+#   broken  owned rules are present but at least one is not valid (rate 0 or
+#           garbage, a filter with no class) — leaving them would break the
+#           connection
+# Read-only.
+qos_kernel_rules_state() (
+    ks_iface="${1:-}"
+    ks_found=0
+    ks_ok=1
+    for ks_cand in "$(scgkeg_get_config "$OWNER_FILE" iface 2>/dev/null || true)" "$ks_iface"; do
+        [ -n "$ks_cand" ] || continue
+        scgkeg_iface_exists "$ks_cand" || continue
+        is_owned_root "$ks_cand" 2>/dev/null || continue
+        ks_found=1
+        ks_rate=$(scgkeg_class_rate_kbit "$ks_cand" "1:$SCGKEG_TOTAL_CLASS" 2>/dev/null || true)
+        scgkeg_valid_uint "$ks_rate" || ks_ok=0
+        [ "${ks_rate:-0}" -gt 0 ] 2>/dev/null || ks_ok=0
     done
-    for kc_file in "$DEVICE_FILE" "$DEVICE_UP_FILE"; do
-        [ -f "$kc_file" ] || continue
-        while IFS='|' read -r _kc_ip kc_kbps _kc_slot _kc_if _kc_ts; do
-            [ -n "$_kc_ip" ] || continue
-            scgkeg_valid_uint "$kc_kbps" || kc_ok=0
-            [ "${kc_kbps:-0}" -gt 0 ] 2>/dev/null || kc_ok=0
-        done < "$kc_file"
-    done
-    [ "$kc_ok" = "1" ]
+    if [ -f "$POLICY_UP_FILE" ]; then
+        ks_up_iface=$(scgkeg_get_config "$POLICY_UP_FILE" IFACE 2>/dev/null || true)
+        ks_up_rate=$(scgkeg_get_config "$POLICY_UP_FILE" LIMIT_KPS 2>/dev/null || true)
+        if [ -n "$ks_up_iface" ] && scgkeg_iface_exists "$ks_up_iface"; then
+            if [ "$(scgkeg_ingress_police_count "$ks_up_iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" ip 2>/dev/null || echo 0)" != "0" ]; then
+                ks_found=1
+                if [ -z "$ks_up_rate" ] || ! ingress_global_single "$ks_up_iface" "$ks_up_rate"; then
+                    ks_ok=0
+                fi
+            fi
+        fi
+    fi
+    if [ -f "$DEVICE_FILE" ]; then
+        while IFS='|' read -r ks_ip ks_kbps ks_class ks_dev_if _ks_ts; do
+            [ -n "$ks_ip" ] || continue
+            [ -n "$ks_class" ] || { ks_ok=0; continue; }
+            scgkeg_valid_uint "$ks_kbps" && [ "${ks_kbps:-0}" -gt 0 ] 2>/dev/null || ks_ok=0
+            if [ -n "$ks_dev_if" ] && scgkeg_iface_exists "$ks_dev_if"; then
+                if scgkeg_filter_has_ip "$ks_dev_if" "$SCGKEG_ROOT_HANDLE" "$ks_ip" "$ks_class" 2>/dev/null; then
+                    ks_found=1
+                fi
+                device_state_ok "$ks_dev_if" "$ks_ip" "$ks_class" "$ks_kbps" 2>/dev/null || ks_ok=0
+            fi
+        done < "$DEVICE_FILE"
+    fi
+    if [ -f "$DEVICE_UP_FILE" ]; then
+        while IFS='|' read -r ks_ip ks_kbps ks_prio ks_dev_if _ks_ts; do
+            [ -n "$ks_ip" ] || continue
+            [ -n "$ks_prio" ] || { ks_ok=0; continue; }
+            scgkeg_valid_uint "$ks_kbps" && [ "${ks_kbps:-0}" -gt 0 ] 2>/dev/null || ks_ok=0
+            if [ -n "$ks_dev_if" ] && scgkeg_iface_exists "$ks_dev_if"; then
+                if ingress_device_single "$ks_dev_if" "$ks_prio" "$ks_ip" "$ks_kbps" 2>/dev/null; then
+                    ks_found=1
+                else
+                    ks_ok=0
+                fi
+            fi
+        done < "$DEVICE_UP_FILE"
+    fi
+    if [ "$ks_found" != "1" ]; then
+        printf 'none\n'
+    elif [ "$ks_ok" = "1" ]; then
+        printf 'kept\n'
+    else
+        printf 'broken\n'
+    fi
 )
 
 qos_fail_open() (
@@ -816,14 +866,23 @@ qos_rollback() (
             # restore. Rules are removed only when leaving them would break
             # the connection, and then the log and qos.error say the limit
             # was removed and why.
-            if qos_kernel_coherent "$rb_iface"; then
-                rb_error="rollback could not restore the previous policy; the limits that are in place were left as they are: $rb_reason"
-                scgkeg_log "rollback: could not restore the previous policy; kept the rules in place (no limit was removed)"
-            else
-                rb_restore_ok=removed
-                qos_fail_open "$rb_iface" "$rb_reason" || true
-                rb_error="limit removed to keep the connection working: $rb_reason"
-            fi
+            case "$(qos_kernel_rules_state "$rb_iface" 2>/dev/null || printf 'broken\n')" in
+                kept)
+                    rb_restore_ok=kept
+                    rb_error="rollback could not restore the previous policy; the kernel still holds the limits that are in place and they were left as they are: $rb_reason"
+                    scgkeg_log "rollback: could not restore the previous policy; the kernel confirms the rules in place were kept (no limit was removed)"
+                    ;;
+                none)
+                    rb_restore_ok=none-in-place
+                    rb_error="the limit is not in place: nothing was restored and nothing was removed; the next supervisor tick re-applies the previous policy ($rb_reason)"
+                    scgkeg_log "rollback: no owned rule is in the kernel; nothing was restored, nothing was removed, the next tick re-applies the previous policy"
+                    ;;
+                *)
+                    rb_restore_ok=removed
+                    qos_fail_open "$rb_iface" "$rb_reason" || true
+                    rb_error="limit removed to keep the connection working: $rb_reason"
+                    ;;
+            esac
             ;;
     esac
     offload_guard || true
