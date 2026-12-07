@@ -93,6 +93,10 @@ scgkeg_init_state || exit 1
 
 PROBE_FILE="$SCGKEG_DATA_DIR/offload.probe"
 PREF_FILE="$SCGKEG_DATA_DIR/offload.pref"
+DEVICE_UP_FILE="$SCGKEG_DATA_DIR/qos.devices.up"
+# Per-device caps get a state report of their own (audit 3.2), never a
+# verdict: a single device's police has no denominator to be a fraction of.
+DEVICE_PROBE_FILE="$SCGKEG_DATA_DIR/offload.probe.devices"
 RUNNING_FILE="$SCGKEG_RUN_DIR/offload.probe.running"
 # No verdict from a window that saw less than this much interface RX.
 # Same constant as proof.sh's no-traffic line.
@@ -297,6 +301,141 @@ probe_inconclusive() {
     return 2
 }
 
+# Per-device upload caps (audit 3.2). A per-device police cannot be turned
+# into a fraction: interface RX is every client's upload, and the device's
+# own Sent compared to itself is 100% by construction. What is readable is
+# the node, its configured rate, whether traffic moved through it and
+# whether it dropped. So this writes a state report, never an enforcement
+# verdict, and a cap that cannot be judged is never written up as a fault.
+#
+# Result file, one line per device:
+#   addr|prio|kbps|bytes|pkts|dropped|state|ts
+# state is one of: limiting, not-limiting, idle, missing, reset.
+probe_devices_cmd() {
+    _pd_window="${1:-30}"
+    case "$_pd_window" in ''|*[!0-9]*) _pd_window=30 ;; esac
+    [ "$_pd_window" -ge 1 ] 2>/dev/null || _pd_window=1
+    [ "$_pd_window" -le 600 ] 2>/dev/null || _pd_window=600
+    [ -s "$DEVICE_UP_FILE" ] || {
+        printf 'Per-device upload probe: no per-device upload limits recorded\n'
+        return 2
+    }
+    if _pd_holder=$(probe_running 2>/dev/null); then
+        printf 'Upload probe: another probe is already running (pid %s)\n' "$_pd_holder"
+        return 2
+    fi
+    printf '%s\n' "$$" > "$RUNNING_FILE" 2>/dev/null || true
+    trap probe_cleanup_marker EXIT INT TERM HUP
+
+    _pd_first="$DEVICE_PROBE_FILE.before"
+    : > "$_pd_first" 2>/dev/null || true
+    _pd_count=0
+    while IFS='|' read -r _pd_addr _pd_kbps _pd_prio _pd_dif _pd_ts; do
+        [ -n "$_pd_addr" ] || continue
+        if [ -z "$_pd_dif" ]; then
+            _pd_dif=$(probe_iface 2>/dev/null) || _pd_dif=""
+        fi
+        [ -n "$_pd_dif" ] || continue
+        _pd_s=$(police_sample "$_pd_dif" "$_pd_prio" ip 2>/dev/null) || _pd_s=""
+        printf '%s|%s|%s|%s|%s\n' "$_pd_addr" "$_pd_kbps" "$_pd_prio" "$_pd_dif" "${_pd_s:-missing}" >> "$_pd_first"
+        _pd_count=$((_pd_count + 1))
+    done < "$DEVICE_UP_FILE"
+    if [ "$_pd_count" -eq 0 ]; then
+        printf 'Per-device upload probe: no usable per-device upload records\n'
+        return 2
+    fi
+
+    scgkeg_sleep "$_pd_window"
+
+    _pd_tmp="$DEVICE_PROBE_FILE.tmp"
+    : > "$_pd_tmp" 2>/dev/null || true
+    _pd_measured=0
+    _pd_missing=0
+    while IFS='|' read -r _pd_addr _pd_kbps _pd_prio _pd_dif _pd_s1; do
+        _pd_s2=$(police_sample "$_pd_dif" "$_pd_prio" ip 2>/dev/null) || _pd_s2=""
+        _pd_state=""
+        _pd_db=0; _pd_dp=0; _pd_dd=0
+        case "$_pd_s1" in
+            missing|'')
+                # No node at the recorded pref: the module's own record says it
+                # should be there, so this one is a real fault, not a gap.
+                _pd_state="missing"
+                _pd_missing=$((_pd_missing + 1))
+                ;;
+            *)
+                case "$_pd_s2" in
+                    missing|'')
+                        _pd_state="missing"
+                        _pd_missing=$((_pd_missing + 1))
+                        ;;
+                    *)
+                        _pd_b1=${_pd_s1%% *}; _pd_r1=${_pd_s1#* }
+                        _pd_p1=${_pd_r1%% *}; _pd_d1=${_pd_r1#* }
+                        _pd_b2=${_pd_s2%% *}; _pd_r2=${_pd_s2#* }
+                        _pd_p2=${_pd_r2%% *}; _pd_d2=${_pd_r2#* }
+                        if scgkeg_valid_uint "$_pd_b1" && scgkeg_valid_uint "$_pd_b2" && \
+                           scgkeg_valid_uint "$_pd_p1" && scgkeg_valid_uint "$_pd_p2" && \
+                           scgkeg_valid_uint "$_pd_d1" && scgkeg_valid_uint "$_pd_d2"; then
+                            _pd_db=$((_pd_b2 - _pd_b1))
+                            _pd_dp=$((_pd_p2 - _pd_p1))
+                            _pd_dd=$((_pd_d2 - _pd_d1))
+                            if [ "$_pd_db" -lt 0 ] || [ "$_pd_dp" -lt 0 ] || [ "$_pd_dd" -lt 0 ]; then
+                                _pd_state="reset"
+                                _pd_db=0; _pd_dp=0; _pd_dd=0
+                            elif [ "$_pd_db" -eq 0 ] && [ "$_pd_dp" -eq 0 ]; then
+                                _pd_state="idle"
+                            elif [ "$_pd_dd" -gt 0 ]; then
+                                _pd_state="limiting"
+                            else
+                                _pd_state="not-limiting"
+                            fi
+                            _pd_measured=$((_pd_measured + 1))
+                        else
+                            _pd_state="unreadable"
+                        fi
+                        ;;
+                esac
+                ;;
+        esac
+        printf '%s|%s|%s|%s|%s|%s|%s|%s\n' \
+            "$_pd_addr" "$_pd_prio" "$_pd_kbps" "$_pd_db" "$_pd_dp" "$_pd_dd" "$_pd_state" "$(scgkeg_now)" \
+            >> "$_pd_tmp"
+    done < "$_pd_first"
+    rm -f "$_pd_first" 2>/dev/null || true
+    scgkeg_atomic_write "$DEVICE_PROBE_FILE" "$(cat "$_pd_tmp" 2>/dev/null)"
+    rm -f "$_pd_tmp" 2>/dev/null || true
+
+    printf 'Per-device upload probe (%ss window)\n' "$_pd_window"
+    while IFS='|' read -r _pd_addr _pd_prio _pd_kbps _pd_db _pd_dp _pd_dd _pd_state _pd_ts; do
+        case "$_pd_state" in
+            missing)
+                printf '  %s: no police node at pref %s — the recorded cap is not installed\n' "$_pd_addr" "$_pd_prio"
+                ;;
+            reset)
+                printf '  %s: counters reset mid-window, nothing judged\n' "$_pd_addr"
+                ;;
+            idle)
+                printf '  %s: %s kbit/s, no traffic through its police in %ss — nothing to judge yet\n' \
+                    "$_pd_addr" "$_pd_kbps" "$_pd_window"
+                ;;
+            limiting)
+                printf '  %s: %s kbit/s, limiting — %s B seen, %s packets dropped\n' \
+                    "$_pd_addr" "$_pd_kbps" "$_pd_db" "$_pd_dd"
+                ;;
+            not-limiting)
+                printf '  %s: %s kbit/s, traffic flowing and no drops — under its cap in this window\n' \
+                    "$_pd_addr" "$_pd_kbps"
+                ;;
+            *)
+                printf '  %s: counters unreadable, nothing judged\n' "$_pd_addr"
+                ;;
+        esac
+    done < "$DEVICE_PROBE_FILE"
+    printf 'A per-device cap has no share-of-interface figure: interface RX is every client, so this is a state report, not an enforcement verdict.\n'
+    [ "$_pd_measured" -gt 0 ] && return 0
+    return 2
+}
+
 probe_cmd() {
     _pc_pref_arg="${1:-}"
     _pc_window_arg="${2:-}"
@@ -307,6 +446,13 @@ probe_cmd() {
     [ "$_pc_window" -le 600 ] 2>/dev/null || _pc_window=600
     _pc_a=""; _pc_b=""; _pc_c=""; _pc_d=""; _pc_nodes=""; _pc_fraction=""
 
+    # Per-device caps only (no global limit): there is nothing at the global
+    # pref to measure, and the global reading cannot be borrowed for one
+    # device. Report each device's own node as a state, not a verdict.
+    if [ ! -f "$SCGKEG_DATA_DIR/global.up.conf" ] && [ -s "$DEVICE_UP_FILE" ]; then
+        probe_devices_cmd "$_pc_window"
+        return $?
+    fi
     if ! upload_limit_exists; then
         printf 'Upload probe: no upload limit installed, nothing to probe\n'
         printf 'Apply an upload limit first, generate client traffic, then re-probe.\n'

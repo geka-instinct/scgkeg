@@ -156,6 +156,27 @@ assert_contains "$line" "NOT enforced (bypassed)" "per-device-only: the same ver
 doc=$(run_script doctor.sh 2>&1 || true)
 assert_contains "$doc" "WARN upload-probe: bypassed — no global limit (per-device only) — NOT enforced" "doctor per-device: verdict without inventing a global rate"
 
+# --- per-device state lines (audit 3.2) ------------------------------------
+# A per-device cap is read from its own police as a state: node, rate, whether
+# traffic moved and whether it dropped. Only a missing node is a fault.
+printf '192.168.43.5|20|128|900000|300|50|limiting|1\n' > "$D/offload.probe.devices"
+st=$(run_script qos_engine.sh status 2>&1)
+assert_contains "$st" "192.168.43.5: 128 kbit/s — limiting (50 of 300 seen packets dropped)" "per-device status: limiting state shown"
+doc=$(run_script doctor.sh 2>&1 || true)
+assert_contains "$doc" "192.168.43.5 — 128 kbit/s — limiting" "per-device doctor: limiting state shown as OK"
+
+printf '192.168.43.5|20|128|0|0|0|idle|1\n' > "$D/offload.probe.devices"
+st=$(run_script qos_engine.sh status 2>&1)
+assert_contains "$st" "nothing to judge yet" "per-device status: idle is not a fault"
+doc=$(run_script doctor.sh 2>&1 || true)
+assert_contains "$doc" "nothing to judge yet" "per-device doctor: idle is not a warning"
+assert_not_contains "$doc" "no police node" "per-device doctor: idle is not reported as a missing node"
+
+printf '192.168.43.5|20|128|0|0|0|missing|1\n' > "$D/offload.probe.devices"
+doc=$(run_script doctor.sh 2>&1 || true)
+assert_contains "$doc" "no police node at pref 20" "per-device doctor: a missing node is named as the fault it is"
+rm -f "$D/offload.probe.devices"
+
 write_probe enforced 90 900000 1000000 "wlan1|999|256|0" "" 0 none
 doc=$(run_script doctor.sh 2>&1 || true)
 assert_contains "$doc" "WARN upload-probe: stale probe result" "doctor stale: old verdict not presented as current"

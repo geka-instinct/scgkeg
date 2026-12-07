@@ -1899,7 +1899,14 @@ scgkeg_upload_limit_line() {
         esac
     fi
     if [ ! -f "$SCGKEG_DATA_DIR/offload.probe" ]; then
-        if [ -n "$_ul_kernel_note" ]; then
+        # Per-device caps only: there is no global pref to measure, and one
+        # device's police has no share of interface RX to report (interface RX is
+        # every client). The recorded global verdict still stands as before, and
+        # each device's own state is appended after it (audit 3.2) — a cap that
+        # simply cannot be judged yet is never written up as a fault.
+        if [ -z "$_ul_kbps" ]; then
+            printf 'Upload limit: %s — not measured yet (each device cap is read from its own police; run a speed test on the device, then re-probe)\n' "$_ul_configured"
+        elif [ -n "$_ul_kernel_note" ]; then
             printf 'Upload limit: %s — unverified (no probe result yet — run a speed test, then re-probe); %s\n' "$_ul_configured" "$_ul_kernel_note"
         else
             printf 'Upload limit: %s — unverified (no probe result yet — run a speed test, then re-probe)\n' "$_ul_configured"
@@ -1964,6 +1971,33 @@ scgkeg_upload_limit_line() {
             printf 'Upload limit: %s — unverified (unrecognised probe verdict: %s)\n' "$_ul_configured" "${_ul_verdict:-<empty>}"
             ;;
     esac
+    # Per-device caps (audit 3.2): each device's own police is read as a state,
+    # never as a share of interface RX, because interface RX is every client.
+    if [ -z "$_ul_kbps" ] && [ -s "$SCGKEG_DATA_DIR/offload.probe.devices" ]; then
+        while IFS='|' read -r _ul_daddr _ul_dprio _ul_dkbps _ul_db _ul_dp _ul_dd _ul_dstate _ul_dts; do
+            [ -n "$_ul_daddr" ] || continue
+            case "$_ul_dstate" in
+                limiting)
+                    printf '  %s: %s kbit/s — limiting (%s of %s seen packets dropped)\n' "$_ul_daddr" "$_ul_dkbps" "$_ul_dd" "$_ul_dp"
+                    ;;
+                not-limiting)
+                    printf '  %s: %s kbit/s — traffic flowing, no drops in the last window\n' "$_ul_daddr" "$_ul_dkbps"
+                    ;;
+                idle)
+                    printf '  %s: %s kbit/s — no traffic in the last window, nothing to judge yet\n' "$_ul_daddr" "$_ul_dkbps"
+                    ;;
+                missing)
+                    printf '  %s: %s kbit/s — the recorded cap is not installed (no police node at pref %s)\n' "$_ul_daddr" "$_ul_dkbps" "$_ul_dprio"
+                    ;;
+                reset)
+                    printf '  %s: counters reset mid-window, nothing judged\n' "$_ul_daddr"
+                    ;;
+                *)
+                    printf '  %s: counters unreadable, nothing judged\n' "$_ul_daddr"
+                    ;;
+            esac
+        done < "$SCGKEG_DATA_DIR/offload.probe.devices"
+    fi
     return 0
 }
 # --- fq_codel leaf qdiscs ------------------------------------------------

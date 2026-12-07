@@ -813,6 +813,22 @@ check_probe() {
         inconclusive) ok upload-probe "inconclusive — ${reason:-not enough traffic to judge}; run a client speed test, then re-probe" ;;
         *) warn upload-probe "unrecognised probe verdict: ${verdict:-<empty>}" ;;
     esac
+    # Per-device caps (audit 3.2): each device's own police is a state, not a
+    # share of interface RX. Only a missing node is a fault; a cap that cannot
+    # be judged yet is OK with its reason, never a warning.
+    if [ -z "$kbps" ] || [ "$kbps" = "none" ]; then
+        [ -s "$SCGKEG_DATA_DIR/offload.probe.devices" ] || return
+        while IFS='|' read -r _dv_addr _dv_prio _dv_kbps _dv_b _dv_p _dv_d _dv_state _dv_ts; do
+            [ -n "$_dv_addr" ] || continue
+            case "$_dv_state" in
+                limiting) ok upload-probe-device "${_dv_addr} — ${_dv_kbps} kbit/s — limiting (${_dv_d} of ${_dv_p} seen packets dropped)" ;;
+                not-limiting) ok upload-probe-device "${_dv_addr} — ${_dv_kbps} kbit/s — traffic flowing, no drops in the last window" ;;
+                idle) ok upload-probe-device "${_dv_addr} — ${_dv_kbps} kbit/s — no traffic in the last window, nothing to judge yet" ;;
+                missing) warn upload-probe-device "${_dv_addr} — ${_dv_kbps} kbit/s recorded but no police node at pref ${_dv_prio}; re-apply the device limit" ;;
+                *) ok upload-probe-device "${_dv_addr} — counters unreadable or reset mid-window, nothing judged" ;;
+            esac
+        done < "$SCGKEG_DATA_DIR/offload.probe.devices"
+    fi
 }
 
 check_env() {

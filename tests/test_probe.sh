@@ -346,4 +346,45 @@ body=$(cat "$bundle" 2>/dev/null)
 assert_contains "$body" "Upload probe result:" "bundle includes the last probe result"
 assert_contains "$body" "verdict=inconclusive" "bundle includes the recorded verdict"
 
+# --- per-device upload caps (audit 3.2) ------------------------------------
+# A per-device cap has no share-of-interface figure, so the probe writes a
+# state report instead of a verdict, and an unjudgeable cap never reads as a
+# fault.
+run_script qos_engine.sh clear-global-up >/dev/null 2>&1
+rm -f "$D/offload.probe" "$D/offload.probe.devices"
+run_script qos_engine.sh apply-device-up 192.168.43.5 128 wlan1 >/dev/null 2>&1
+dprio=$(sed -n '1s/^[^|]*|[^|]*|\([^|]*\)|.*/\1/p' "$D/qos.devices.up")
+[ -n "$dprio" ] || fail "per-device: no device record with a prio"
+
+# Limiting: traffic moved and packets were dropped.
+set_police "$dprio" 0 0 0; set_link 0 0
+( sleep 1; set_police "$dprio" 900000 300 50 ) &
+out=$(run_script datapath_probe.sh probe "" 2 2>&1); rc=$?; wait
+assert_eq "$rc" "0" "per-device limiting: probe exits 0"
+assert_contains "$out" "Per-device upload probe" "per-device limiting: report named"
+assert_contains "$out" "limiting — 900000 B seen" "per-device limiting: state and numbers shown"
+assert_contains "$out" "no share-of-interface figure" "per-device limiting: says why there is no fraction"
+assert_contains "$(cat "$D/offload.probe.devices" 2>/dev/null)" "|limiting|" "per-device limiting: state recorded"
+assert_not_contains "$(cat "$D/offload.probe" 2>/dev/null)" "verdict=enforced" "per-device limiting: no global verdict written"
+
+# Not limiting: traffic moved, no drops.
+set_police "$dprio" 0 0 0; set_link 0 0
+( sleep 1; set_police "$dprio" 900000 300 0 ) &
+out=$(run_script datapath_probe.sh probe "" 2 2>&1); rc=$?; wait
+assert_eq "$rc" "0" "per-device not-limiting: probe exits 0"
+assert_contains "$out" "traffic flowing and no drops" "per-device not-limiting: says so"
+assert_contains "$(cat "$D/offload.probe.devices" 2>/dev/null)" "|not-limiting|" "per-device not-limiting: state recorded"
+
+# Idle: no traffic through the device's police. Not a fault.
+out=$(run_script datapath_probe.sh probe "" 2 2>&1); rc=$?
+assert_contains "$out" "no traffic through its police" "per-device idle: nothing to judge, plainly"
+assert_not_contains "$out" "fault" "per-device idle: never reads as a fault"
+assert_contains "$(cat "$D/offload.probe.devices" 2>/dev/null)" "|idle|" "per-device idle: state recorded"
+
+# Missing node at the recorded pref: this one is a real fault.
+rm -f "$TC_STATE/ingressfilterstats.wlan1"
+out=$(run_script datapath_probe.sh probe "" 1 2>&1); rc=$?
+assert_contains "$out" "no police node at pref $dprio" "per-device missing: names the missing node"
+assert_contains "$(cat "$D/offload.probe.devices" 2>/dev/null)" "|missing|" "per-device missing: state recorded"
+
 finish
