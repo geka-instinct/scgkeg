@@ -304,7 +304,14 @@ awk -F'|' -v OFS='|' -v y="$LAST_MONDAY" '{$15=y; print}' "$D/quotas.state" > "$
 run_script quotas.sh tick
 reset_line=$(grep "quota reset: mac=$MAC1" "$LOG")
 assert_contains "$reset_line" "catch-up" "a late weekly reset says catch-up"
-assert_contains "$reset_line" "period started $MONDAY" "a late weekly reset names the current period start"
+if [ "$WEEKDAY" = "1" ]; then
+    # On a Monday the period start IS today, so the log names the elapsed
+    # seconds after midnight instead of a date ("period started" is only
+    # printed when the reset is a day or more late).
+    assert_contains "$reset_line" "after midnight" "a late weekly reset on a Monday names today as the period start"
+else
+    assert_contains "$reset_line" "period started $MONDAY" "a late weekly reset names the current period start"
+fi
 
 reset_state
 FIRST_OF_MONTH="${TODAY%-*}-01"

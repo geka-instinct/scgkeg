@@ -64,6 +64,28 @@ rollback_lines() {
     grep -c '' "$STATE/data/qos.rollback.log" 2>/dev/null || true
 }
 
+# Minimal snapshot: no policy anywhere (every section ABSENT) except the
+# owner section naming wlan1, so the cross-interface sweep steps (1-2)
+# see this interface as the snapshot's own and do not fire on it.
+snap_no_policy() {
+    {
+        printf '# SCGKEG pre-apply snapshot — test fixture\n'
+        printf 'epoch=1\n'
+        printf 'trigger=%s\n' "$1"
+        printf 'iface=wlan1\n'
+        printf 'requested=256\n'
+        for snap_section in global.conf qos.devices global.up.conf qos.devices.up device.bind; do
+            printf '%s\n' "--- $snap_section"
+            printf 'ABSENT\n'
+        done
+        printf '%s\n' '--- qos.owner'
+        printf 'iface=wlan1\n'
+        printf '%s\n' '--- qos.owner.up'
+        printf 'ABSENT\n'
+        printf '%s\n' '--- kernel'
+    } > "$STATE/data/qos.snapshot"
+}
+
 # --- M0: a successful apply does not roll back ---------------------------
 reset_env
 run_script qos_engine.sh apply-global 512 wlan1 >/dev/null 2>&1 && pass "M0 first apply succeeds" || fail "M0 first apply failed"
@@ -250,7 +272,10 @@ printf 'rollback_auto=0\n' > "$STATE/config/settings.conf"
 run_script qos_engine.sh apply-global 512 wlan1 >/dev/null 2>&1 || fail "M12 setup apply failed"
 printf '1024' > "$TC_STATE/wrong-rate"
 run_script qos_engine.sh apply-global 1024 wlan1 >/dev/null 2>&1 && fail "M12 apply with the wrong rate succeeded" || pass "M12 apply with the wrong rate fails"
-assert_contains "$(cat "$TC_STATE/classes.wlan1")" "rate 1Kbit" "M12 half-installed 1Kbit classes stay: no rollback ran"
+# 3.5 layer 1: the failed apply itself deletes the root before returning,
+# so the half-installed classes are gone even though no rollback ran.
+# What proves rollback_auto=0 here is the missing rollback log below.
+[ ! -f "$TC_STATE/qdisc.wlan1" ] && pass "M12 failed apply leaves no root (layer 1 deleted it)" || fail "M12 failed apply left a root behind"
 [ ! -f "$STATE/data/qos.rollback.log" ] && pass "M12 no rollback log when rollback_auto=0" || fail "M12 rolled back despite rollback_auto=0"
 assert_contains "$(cat "$STATE/data/qos.error")" "verification failed" "M12 qos.error keeps the verification failure"
 
@@ -262,5 +287,64 @@ out=$(run_script qos_engine.sh apply-global 512 wlan1 2>&1) && fail "M13 foreign
 assert_contains "$out" "foreign" "M13 refusal names the reason"
 assert_contains "$(cat "$TC_STATE/qdisc.wlan1")" "netem" "M13 foreign qdisc left untouched"
 [ ! -f "$STATE/data/qos.rollback.log" ] && pass "M13 no rollback for a refusal before any mutation" || fail "M13 rolled back though nothing changed"
+
+# --- M14: sweep step 5 removes a same-interface global-upload orphan -----
+# Layer 1 makes the end-to-end path untestable (a failed guarded apply
+# leaves post_up == pre_up), so step 5 is tested directly: plant an IPv6
+# node at 999 with no policy/owner files, craft a snapshot with
+# global.up.conf ABSENT and markers pre_up=0, post_up=1, and call the
+# sweep with trigger apply-global-up. The IPv6 plant is deliberate:
+# step 2 deletes ip only, so an IPv4-only plant would prove nothing
+# about step 5.
+reset_env
+snap_no_policy apply-global-up
+printf 'qdisc clsact ffff: parent ffff:fff1\n' > "$TC_STATE/ingress.wlan1"
+printf 'filter parent ffff: protocol ipv6 pref 999 u32 match ip6 src ::/128 police rate 256Kbit burst 3000b drop flowid :1\n' > "$TC_STATE/ingressfilters.wlan1"
+run_script qos_engine.sh rollback-sweep apply-global-up wlan1 "" 1 "" "" 999 0 1 "" 0 0 >/dev/null 2>&1
+up6_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && up6_count=$(grep -c "protocol ipv6 pref 999" "$TC_STATE/ingressfilters.wlan1" || true)
+assert_eq "$up6_count" "0" "M14 sweep step 5 removes the orphaned IPv6 node at pref 999"
+assert_contains "$(cat "$LOG")" "orphaned upload police filter" "M14 sweep log names step 5 (not step 2)"
+# Negative case (M5 protection): same plant, but the markers say the
+# apply did not add a node (pre == post) — a foreign filter — so the
+# sweep must leave it untouched.
+reset_env
+snap_no_policy apply-global-up
+printf 'qdisc clsact ffff: parent ffff:fff1\n' > "$TC_STATE/ingress.wlan1"
+printf 'filter parent ffff: protocol ipv6 pref 999 u32 match ip6 src ::/128 police rate 256Kbit burst 3000b drop flowid :1\n' > "$TC_STATE/ingressfilters.wlan1"
+run_script qos_engine.sh rollback-sweep apply-global-up wlan1 "" 1 "" "" 999 1 1 "" 0 0 >/dev/null 2>&1
+up6_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && up6_count=$(grep -c "protocol ipv6 pref 999" "$TC_STATE/ingressfilters.wlan1" || true)
+assert_eq "$up6_count" "1" "M14 sweep leaves a foreign filter untouched when pre == post"
+assert_not_contains "$(cat "$LOG")" "orphaned upload police filter" "M14 sweep does not log step 5 for a foreign filter"
+
+# --- M15: sweep step 6 removes a same-interface download-root orphan ------
+# Plant an htb root with no owner file, snapshot with global.conf ABSENT,
+# and call the sweep with trigger apply-global and a root that appeared
+# across the apply (pre != post). The snapshot's owner section names
+# wlan1 so the cross-interface step 1 does not fire on it.
+reset_env
+snap_no_policy apply-global
+printf 'qdisc htb 1: root refcnt 2 default 10 r2q 10\n' > "$TC_STATE/qdisc.wlan1"
+run_script qos_engine.sh rollback-sweep apply-global wlan1 "" 1 "" "htb 1: root" "" 0 0 "" 0 0 >/dev/null 2>&1
+[ -f "$TC_STATE/qdisc.wlan1" ] && fail "M15 sweep step 6 left the orphaned htb root behind" || pass "M15 sweep step 6 removes the orphaned htb root"
+assert_contains "$(cat "$LOG")" "orphaned htb root" "M15 sweep log names step 6"
+# Negative case: same plant, but an owner file exists — the root is
+# owned, not an orphan, so the sweep must leave it untouched.
+reset_env
+snap_no_policy apply-global
+printf 'qdisc htb 1: root refcnt 2 default 10 r2q 10\n' > "$TC_STATE/qdisc.wlan1"
+printf 'iface=wlan1\nroot=1:\nkind=htb\n' > "$STATE/data/qos.owner"
+run_script qos_engine.sh rollback-sweep apply-global wlan1 "" 1 "" "htb 1: root" "" 0 0 "" 0 0 >/dev/null 2>&1
+assert_contains "$(cat "$TC_STATE/qdisc.wlan1")" "htb" "M15 sweep leaves an owned root untouched"
+assert_not_contains "$(cat "$LOG")" "orphaned htb root" "M15 sweep does not log step 6 for an owned root"
+
+# --- M16: fail-open is honest about an orphan at pref 999 -----------------
+# Plant an orphan at 999 with no owner record and run fail-open: it must
+# report that the rules could not be fully cleared (fo_ok=0), not claim
+# success. Before the fix it reported success.
+reset_env
+printf 'qdisc clsact ffff: parent ffff:fff1\n' > "$TC_STATE/ingress.wlan1"
+printf 'filter parent ffff: protocol ip pref 999 u32 match u32 0x0 0x0 police rate 256Kbit burst 3000b drop flowid :1\n' > "$TC_STATE/ingressfilters.wlan1"
+out=$(run_script qos_engine.sh fail-open wlan1 "test orphan" 2>&1) && fail "M16 fail-open reported success with an orphan present" || pass "M16 fail-open reports failure with an orphan present"
+assert_contains "$(cat "$LOG")" "could not be fully cleared" "M16 fail-open message names the uncleared rules"
 
 finish

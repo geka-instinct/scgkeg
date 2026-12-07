@@ -234,11 +234,13 @@ mutation, e.g. a foreign qdisc) does nothing and reports the refusal.
 Reconcile's own repairs are not guarded: reconcile re-applies the saved
 policy, which already passed verification when installed.
 
+**Orphaned global rules (audit 3.5).** A global apply that fails after installing its kernel rule but before saving the owner record leaves an ownerless rule the next apply refuses as foreign: an upload police filter at pref 999 (the second verification, or the owner/policy save, returns without deleting it) or an htb root with no owner file. The apply itself is the primary defence: it deletes the filter (both protocols, looping until none remains, bounded at 3 attempts) or the root before returning on any failure after the install. The rollback sweep is the second chance, with two new steps gated on proof the failed apply added the rule: step 5 removes a pref-999 police filter when the snapshot has no global upload policy and the markers show the apply added a node; step 6 removes an htb root when the snapshot has no global policy, the root appeared across the apply, and no owner file exists. A foreign filter fails both gates (the guard refuses before mutating, so the markers do not move), so it is never touched. The markers and the live-check count both protocols, fail-open checks the 999 count even with no owner record (so it cannot claim the rules are cleared while an orphan still enforces), and the doctor reports an orphan as FAIL with the exact manual delete command. Orphans created before this fix, or by a crash, are recovered only by the sweep (when a guarded apply fails) or by the manual delete the doctor prints; reconcile never deletes an ownerless rule on its own, because it has no evidence the rule is the module's.
+
 **If the restore itself fails.** The fallback is fail open to no-limit,
 loudly: the owned kernel rules are cleared and verified gone, `qos.error`
 says the rollback failed and the rules were cleared, and the policy files
 keep describing the previous policy so the next supervisor tick retries
-the restore. This is PROVISIONAL — a safety trade-off (a half-installed
+the restore. Fail-open verifies the pref-999 count on the fail-open interface even when no owner record exists, so it cannot report success while an orphaned police filter still enforces. This is PROVISIONAL — a safety trade-off (a half-installed
 tree of unknown shape is worse than no shaping), pending the user's
 explicit call.
 
