@@ -181,15 +181,13 @@ probe_configured_kbps() {
 # What the probe result belongs to: interface, police pref, configured
 # global upload rate, number of per-device upload records. The supervisor
 # re-probes when this changes; a verdict for another signature is stale.
+# One implementation only (audit 3.4): this delegates to
+# scgkeg_probe_signature in common.sh, which is also what the supervisor
+# and the honesty rendering compute, so the recorded and the compared
+# strings cannot drift. $2 is the pref the probe measured; without it the
+# installed pref (offload.pref, then the default) is used.
 probe_signature() {
-    _sg_iface="$1"; _sg_pref="$2"
-    _sg_kbps=$(probe_configured_kbps)
-    _sg_devices=0
-    if [ -f "$SCGKEG_DATA_DIR/qos.devices.up" ]; then
-        _sg_devices=$("$SCGKEG_WC" -l < "$SCGKEG_DATA_DIR/qos.devices.up" 2>/dev/null | "$SCGKEG_TR" -d ' ')
-    fi
-    [ -n "$_sg_devices" ] || _sg_devices=0
-    printf '%s|%s|%s|%s\n' "$_sg_iface" "$_sg_pref" "$_sg_kbps" "$_sg_devices"
+    scgkeg_probe_signature "${1:-}" "${2:-}"
 }
 
 # "bytes pkts dropped" summed over EVERY police node of one protocol at
