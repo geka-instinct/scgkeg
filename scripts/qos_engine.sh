@@ -371,7 +371,8 @@ qos_live_matches_snapshot() (
             ingress_recorded_filters_gone "$up_iface" "$snap_up_owner" || return 1
         done
         if [ -n "$check_iface" ] && scgkeg_iface_exists "$check_iface" && ingress_present "$check_iface" 2>/dev/null; then
-            [ "$(scgkeg_ingress_police_count "$check_iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" 2>/dev/null)" = "0" ] || return 1
+            [ "$(scgkeg_ingress_police_count "$check_iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" ip 2>/dev/null || echo 1)" = "0" ] || return 1
+            [ "$(scgkeg_ingress_police_count "$check_iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" ipv6 2>/dev/null || echo 1)" = "0" ] || return 1
         fi
     fi
     return 0
@@ -543,6 +544,33 @@ qos_rollback_sweep() (
                     scgkeg_log "rollback: removed the apply's unrecorded upload filter for $sw_key from $sw_iface"
                     ;;
             esac
+        fi
+    fi
+    # 5. Same-interface global-upload orphan: the apply installed the
+    #    catch-all police filter but failed before saving ownership, so
+    #    no policy file exists to restore and the guard would refuse the
+    #    next apply. Fire only when the snapshot has no global upload
+    #    policy and the markers prove this apply added a node at the
+    #    global prio (a foreign filter fails the marker gate, because
+    #    the guard refuses before mutating, so pre == post).
+    if [ "$sw_trigger" = "apply-global-up" ] && ! qos_snapshot_has global.up.conf 2>/dev/null && [ "${sw_post_up:-0}" -gt "${sw_pre_up:-0}" ] 2>/dev/null; then
+        if [ "$(scgkeg_ingress_police_count "$sw_iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" ip 2>/dev/null || echo 0)" != "0" ] || [ "$(scgkeg_ingress_police_count "$sw_iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" ipv6 2>/dev/null || echo 0)" != "0" ]; then
+            scgkeg_ingress_del_pref "$sw_iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" 2>/dev/null || true
+            scgkeg_log "rollback: removed the failed apply's orphaned upload police filter at prio $SCGKEG_INGRESS_GLOBAL_PRIO from $sw_iface"
+        fi
+    fi
+    # 6. Same-interface download-root orphan: the apply installed an htb
+    #    root but failed before saving ownership, so no policy file exists
+    #    to restore. Fire only when the snapshot has no global policy, the
+    #    root appeared across the apply, it is our htb root with handle 1:,
+    #    and no owner file exists (a foreign root fails the root-change
+    #    gate, because the apply refuses before mutating).
+    if [ "$sw_trigger" = "apply-global" ] && ! qos_snapshot_has global.conf 2>/dev/null && [ "$sw_pre_root" != "$sw_post_root" ] && [ ! -f "$OWNER_FILE" ]; then
+        sw_kind=$(scgkeg_root_qdisc_kind "$sw_iface" 2>/dev/null || true)
+        sw_handle=$(scgkeg_root_handle "$sw_iface" 2>/dev/null || true)
+        if [ "$sw_kind" = "htb" ] && [ "$sw_handle" = "$SCGKEG_ROOT_HANDLE" ]; then
+            scgkeg_tc qdisc del dev "$sw_iface" root 2>/dev/null || true
+            scgkeg_log "rollback: removed the failed apply's orphaned htb root from $sw_iface"
         fi
     fi
     return 0
@@ -736,12 +764,12 @@ qos_guarded_apply() (
         apply-device-up)
             ga_prio=$(device_up_prio_for "$ga_key" 2>/dev/null || true)
             [ -n "$ga_prio" ] || ga_prio=$(device_up_alloc_prio 2>/dev/null || true)
-            ga_pre_up=$(scgkeg_ingress_police_count "$ga_iface" "$ga_prio" 2>/dev/null || true)
+            ga_pre_up=$(( $(scgkeg_ingress_police_count "$ga_iface" "$ga_prio" ip 2>/dev/null || echo 0) + $(scgkeg_ingress_police_count "$ga_iface" "$ga_prio" ipv6 2>/dev/null || echo 0) ))
             [ -n "$ga_pre_up" ] || ga_pre_up=0
             ;;
         apply-global-up)
             ga_prio="$SCGKEG_INGRESS_GLOBAL_PRIO"
-            ga_pre_up=$(scgkeg_ingress_police_count "$ga_iface" "$ga_prio" 2>/dev/null || true)
+            ga_pre_up=$(( $(scgkeg_ingress_police_count "$ga_iface" "$ga_prio" ip 2>/dev/null || echo 0) + $(scgkeg_ingress_police_count "$ga_iface" "$ga_prio" ipv6 2>/dev/null || echo 0) ))
             [ -n "$ga_pre_up" ] || ga_pre_up=0
             ;;
     esac
@@ -754,7 +782,7 @@ qos_guarded_apply() (
             [ -n "$ga_post_down" ] || ga_post_down=0
             ;;
         apply-device-up|apply-global-up)
-            ga_post_up=$(scgkeg_ingress_police_count "$ga_iface" "$ga_prio" 2>/dev/null || true)
+            ga_post_up=$(( $(scgkeg_ingress_police_count "$ga_iface" "$ga_prio" ip 2>/dev/null || echo 0) + $(scgkeg_ingress_police_count "$ga_iface" "$ga_prio" ipv6 2>/dev/null || echo 0) ))
             [ -n "$ga_post_up" ] || ga_post_up=0
             ;;
     esac
