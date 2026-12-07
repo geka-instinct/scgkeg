@@ -685,6 +685,23 @@ scgkeg_egress_v6_del() (
     scgkeg_tc filter del dev "$iface" parent "$SCGKEG_ROOT_HANDLE" protocol ipv6 prio "$prio" u32 match ip6 dst "$address"/128 2>/dev/null || true
 )
 
+# Delete one IPv4 filter by address. Same reasoning as the v6 delete below:
+# the delete names the protocol and the match, never just the pref. Whether a
+# pref-scoped `filter del` takes both protocols is unestablished on real
+# kernels (feasibility Q3), so a repair that used it would delete the
+# device's IPv6 siblings — and empty the pref for a moment — on every cycle.
+scgkeg_ingress_v4_del() (
+    iface="$1"
+    prio="$2"
+    address="$3"
+    scgkeg_valid_iface "$iface" || return 1
+    scgkeg_valid_uint "$prio" || return 1
+    scgkeg_valid_ipv4 "$address" || return 1
+    scgkeg_set_ingress_parent "$iface"
+    # shellcheck disable=SC2086
+    scgkeg_tc filter del dev "$iface" $SCGKEG_INGRESS_PARENT protocol ip pref "$prio" u32 match ip src "$address"/32 2>/dev/null || true
+)
+
 scgkeg_ingress_v6_del() (
     iface="$1"
     prio="$2"

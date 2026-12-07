@@ -598,6 +598,29 @@ assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "192.168.43.9" "lost d
 assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "128Kbit" "the restored upload filter carries the recorded rate"
 assert_contains "$(cat "$SCGKEG_LOG_FILE")" "device upload policy restored" "the upload repair is logged"
 
+# --- a lost v6 sibling is repaired without emptying the device pref ----
+# The repair used a pref-scoped `filter del` and then re-installed IPv4 only.
+# Whether a pref-scoped delete takes both protocols is unestablished on real
+# kernels (Q3); where it does, every reconcile cycle emptied the device's
+# pref — the cap disappeared for a moment every tick — and the v6 sibling
+# never came back. The repair must name the IPv4 node and put the v6
+# siblings back in the same pass.
+printf '192.168.43.9|aa:bb:cc:dd:ee:09|REACHABLE||\n2001:db8::9|aa:bb:cc:dd:ee:09|REACHABLE|wlan1|ipv6\n' > "$STATE/data/clients.snapshot"
+run_script qos_engine.sh apply-device-up 192.168.43.9 128 wlan1 >/dev/null 2>&1
+up9_prio=$(awk -F'|' '$1 == "192.168.43.9" { print $3; exit }' "$STATE/data/qos.devices.up" 2>/dev/null)
+[ -n "$up9_prio" ] || fail "M25 no device upload record"
+assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "match ip6 src 2001:0db8:0000:0000:0000:0000:0000:0009/128" "M25 the v6 sibling is installed"
+# Only the v6 sibling is lost; the IPv4 node is untouched.
+grep -v "protocol ipv6" "$TC_STATE/ingressfilters.wlan1" > "$TC_STATE/f.new" 2>/dev/null; mv "$TC_STATE/f.new" "$TC_STATE/ingressfilters.wlan1"
+rm -f "$SCGKEG_LOG_FILE"
+: > "$TC_STATE/calls"
+run_script qos_engine.sh reconcile >/dev/null 2>&1
+assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "match ip6 src 2001:0db8:0000:0000:0000:0000:0000:0009/128" "M25 the v6 sibling comes back"
+assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "match ip src 192.168.43.9/32 police rate 128Kbit" "M25 the IPv4 node is still the recorded one"
+assert_eq "$(grep -c "pref $up9_prio" "$TC_STATE/ingressfilters.wlan1")" "2" "M25 the pref holds the v4 node and its v6 sibling"
+assert_eq "$(grep -cE "filter del .*pref $up9_prio" "$TC_STATE/calls" 2>/dev/null || true)" "0" "M25 the repair never deletes the pref the cap lives on"
+assert_not_contains "$(cat "$SCGKEG_LOG_FILE")" "restored on IPv4 only" "M25 the repair does not report IPv4-only coverage when the v6 sibling came back"
+
 # --- one writer at a time --------------------------------------------
 mkdir -p "$STATE/run/state.lock"; printf '%s\n' "$$" > "$STATE/run/state.lock/pid"
 out=$(SCGKEG_LOCK_TIMEOUT=2; export SCGKEG_LOCK_TIMEOUT; run_script qos_engine.sh apply-global 512 wlan1 2>&1) && fail "a live lock did not block the apply" || pass "a live lock blocks a second writer"

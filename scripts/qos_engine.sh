@@ -3192,14 +3192,27 @@ reconcile() (
             device_up_matches "$active" "$dprio" "$dip" "$dkbps" && continue
             ingress_present "$active" || ingress_ensure_qdisc "$active" >/dev/null 2>&1 || continue
             burst=$(scgkeg_police_burst_bytes "$dkbps")
-            # Delete-then-add, like every other upload install: a bare
-            # `filter replace` stacks a new node per repair cycle.
-            scgkeg_ingress_del "$active" "$dprio" 2>/dev/null || true
-            install_device_up_filter "$active" "$dprio" "$dip" "$dkbps" "$burst" 2>/dev/null || continue
-            if device_up_matches "$active" "$dprio" "$dip" "$dkbps"; then
-                scgkeg_log "device upload policy restored: ip=$dip prio=$dprio rate=${dkbps}kps iface=$active"
-            else
+            # Never a pref-scoped delete here. Whether a pref-scoped
+            # `filter del` takes both protocols is unestablished on real
+            # kernels (Q3), and this device shares its pref with its IPv6
+            # siblings: on a kernel where it does, every repair cycle emptied
+            # the pref (the cap blinked) and re-installed IPv4 only, so the
+            # v6 siblings never came back. Delete this device's IPv4 node by
+            # protocol and match, and only when that node is actually wrong.
+            if ! ingress_device_single "$active" "$dprio" "$dip" "$dkbps"; then
+                scgkeg_ingress_v4_del "$active" "$dprio" "$dip" 2>/dev/null || true
+                install_device_up_filter "$active" "$dprio" "$dip" "$dkbps" "$burst" 2>/dev/null || continue
+            fi
+            # Repair the v6 siblings in the same pass: the reason this row was
+            # repaired is often exactly a missing v6 node, and leaving it out
+            # made the next tick repair the row again forever.
+            up_v6_state=$(apply_device_up_v6 "$active" "$dip" "$dprio" "$dkbps" 2>/dev/null || printf 'unknown')
+            if ! ingress_device_single "$active" "$dprio" "$dip" "$dkbps"; then
                 scgkeg_log "WARNING: device upload policy for $dip could not be restored on $active"
+            elif [ "$up_v6_state" = "full" ] || [ "$up_v6_state" = "none" ] || [ -z "$up_v6_state" ]; then
+                scgkeg_log "device upload policy restored: ip=$dip prio=$dprio rate=${dkbps}kps iface=$active ipv6=$up_v6_state"
+            else
+                scgkeg_log "device upload policy restored on IPv4 only: ip=$dip prio=$dprio rate=${dkbps}kps iface=$active ipv6=$up_v6_state"
             fi
         done < "$DEVICE_UP_FILE"
     fi

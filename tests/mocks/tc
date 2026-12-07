@@ -606,8 +606,14 @@ case "$obj:$action" in
                     # A match-scoped delete removes one address only: a
                     # device with two IPv6 addresses has two nodes at one
                     # pref, and a pref-scoped delete would take the
-                    # sibling too.
-                    grep -vF "ip6 src $src" "$file" > "$file.new" 2>/dev/null || : > "$file.new"
+                    # sibling too. The same holds across protocols: a v4
+                    # and a v6 node share a pref, so a delete that names
+                    # `ip src` must leave the v6 siblings in place.
+                    if [ "$ip6" = "1" ] || [ "$proto" = "ipv6" ]; then
+                        grep -vF "ip6 src $src" "$file" > "$file.new" 2>/dev/null || : > "$file.new"
+                    else
+                        grep -vF "ip src $src" "$file" > "$file.new" 2>/dev/null || : > "$file.new"
+                    fi
                 else
                     grep -v "protocol $proto pref $prio " "$file" > "$file.new" 2>/dev/null || : > "$file.new"
                 fi
