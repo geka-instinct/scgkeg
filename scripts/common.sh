@@ -1189,6 +1189,43 @@ scgkeg_ingress_has_ip6() {
         END { exit found ? 0 : 1 }'
 }
 
+# True when a police node at PRIO on IFACE, protocol PROTO, matches
+# ADDRESS (an IPv4 address for `ip`, an IPv6 address for `ipv6`).
+# Existence only — no count, no rate: the sweep must delete a node whose
+# rate may be wrong (that is why verification failed) and whose count may
+# be 2 (a duplicate survived the pre-delete), so a `= 1` assertion would
+# be the wrong gate here. Replaces the substring match the sweep used
+# (external P1-5): `tc` prints a u32 match as hex unless -p is on, so
+# `src <dotted>` never appears in a real listing, and as a substring
+# `src 10.0.0.1` also matches 10.0.0.10 and 10.0.0.100. Both print forms
+# are accepted as exact fields, constrained to the prio and the police
+# block, with the match offset checked (at 12 = IPv4 src).
+scgkeg_ingress_has_ip() (
+    has_iface="$1"
+    has_prio="$2"
+    has_addr="$3"
+    has_proto="${4:-ip}"
+    scgkeg_valid_iface "$has_iface" || return 1
+    scgkeg_valid_uint "$has_prio" || return 1
+    if [ "$has_proto" = "ipv6" ]; then
+        scgkeg_ingress_has_ip6 "$has_iface" "$has_prio" "$has_addr" 2>/dev/null
+        return $?
+    fi
+    scgkeg_valid_ipv4 "$has_addr" 2>/dev/null || return 1
+    has_hex=$(scgkeg_ipv4_hex "$has_addr" 2>/dev/null) || return 1
+    scgkeg_ingress_listing "$has_iface" 2>/dev/null | "$SCGKEG_AWK" -v want="$has_prio" -v addr="$has_addr" -v hex="$has_hex" '
+        /^filter / { cur = ""; pr = ""; matched = 0
+            for (i = 1; i <= NF; i++) { if ($i == "pref" || $i == "prio") cur = $(i + 1); if ($i == "protocol") pr = $(i + 1) } }
+        # Pretty form: `match ip src <addr>/32` (only with -p; never seen
+        # on-device today, accepted so the check stays correct if a
+        # listing ever prints it).
+        $1 == "match" && $2 == "ip" && $3 == "src" && $4 == addr "/32" { matched = 1 }
+        # Hex form: `  match <hex>/ffffffff at 12` (the real print form).
+        $1 == "match" && $3 == "at" && $4 == 12 && tolower($2) == hex "/ffffffff" { matched = 1 }
+        /police/ && cur == want && pr == "ip" && matched { found = 1 }
+        END { exit found ? 0 : 1 }'
+)
+
 # Coverage of one MAC's IPv6 addresses. Prints one line:
 #   state|uncovered-addresses (space separated, empty when none)
 #   full         every known global IPv6 address of the MAC is covered by
