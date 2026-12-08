@@ -16,7 +16,7 @@
 # never presented as per-device usage; per-device accounting needs tc class
 # statistics (see docs/ARCHITECTURE.md). The weekly view (V2-C) reads the
 # per-device daily rows V2-A folds into data/analytics.devices
-# (day|mac|down|up|drops, 30-day retention, PR #5); it is a window over those
+# (day|mac|down|up|drops, 62-day retention, PR #5); it is a window over those
 # retained rows, not a separate store, so it prints nothing until V2-A lands.
 #   history devices        print the per-device daily rows (V2-A)
 #   devices                print today's per-device rows (V2-A)
@@ -61,7 +61,13 @@ DEVICES_DAILY_FILE="$SCGKEG_DATA_DIR/analytics.devices"
 QOS_ENGINE="$ROOTDIR/scripts/qos_engine.sh"
 DEVICES_LAST_FILE="$SCGKEG_RUN_DIR/analytics.devices.last"
 RETENTION_RAW=86400
-RETENTION_DAILY=2592000
+# The daily rows are what a quota total is summed from, and the longest quota
+# window is a monthly one: cycle day 1 through the 31st is 31 days. At 30 days
+# the oldest day of that window had already been pruned, so a monthly usage
+# figure could read low with nothing to show for it. 62 days covers the
+# current window and the previous one (docs/ARCHITECTURE.md V2-C), so the
+# monthly total is exact and the previous month stays readable.
+RETENTION_DAILY=5356800
 PRUNE_INTERVAL=3600
 
 iface_from_state() {
@@ -286,9 +292,10 @@ prune() {
             [ -f "${DAILY_FILE}.new" ] && "$SCGKEG_MV" -f "${DAILY_FILE}.new" "$DAILY_FILE" 2>/dev/null || true
         fi
     fi
-    # Per-device daily rows share the daily retention: 30 days, same pruning
-    # discipline as analytics.daily. The last-sample snapshot is not pruned:
-    # it is a baseline, not history.
+    # Per-device daily rows share the daily retention, which has to outlive
+    # the longest quota window (a month) or a monthly total reads low. Same
+    # pruning discipline as analytics.daily. The last-sample snapshot is not
+    # pruned: it is a baseline, not history.
     if [ -f "$DEVICES_DAILY_FILE" ]; then
         cutoff_day=$(scgkeg_epoch_ymd "$((now - RETENTION_DAILY))" 2>/dev/null || printf '')
         if [ -n "$cutoff_day" ]; then
@@ -365,7 +372,7 @@ count_rows() {
 # number of daily rows folded in — so a partial week (a device seen on 2
 # of 7 days, or a week at the retention edge) is visible as such instead
 # of looking like a full week. An optional MAC argument restricts the view
-# to one device. Only rows inside the 30-day retention window are counted,
+# to one device. Only rows inside the retention window are counted,
 # the same window prune() applies, so a week at the edge never mixes a
 # pruned day back in. Weeks are computed by pure awk date arithmetic
 # (days-from-civil / civil-from-days, the inverse of scgkeg_epoch_ymd):

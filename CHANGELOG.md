@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A monthly quota total can no longer read low because its oldest day was pruned.** `quotas.sh` sums a device's per-device daily rows over the quota's window, and the longest window is a monthly one: cycle day 1 through the 31st is 31 days. `analytics.sh` pruned those rows at 30 days, so for a monthly quota with an early cycle day the first day of the window was already gone and the usage figure came out short with nothing to indicate it. Retention is now 62 days, which covers the current window and the previous month (the V2-C target in `docs/ARCHITECTURE.md`). `tests/test_analytics.sh` fails if retention ever drops below the longest monthly window again, and asserts by behaviour that a row 31 days old survives `prune`.
+
+
 ## v1.4.4 (2026-12-08)
 
 ### Fixed

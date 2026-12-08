@@ -41,9 +41,9 @@ assert_eq "$(wc -l < "$STATE/data/analytics.daily" | tr -d ' ')" "1" "prune keep
 # --- Weekly per-device history (V2-C) ---------------------------------------
 # Fixture: analytics.devices rows written directly (the V2-A contract
 # day|mac|down|up|drops), as if the V2-A sampler had folded them. The clock
-# is faked so the 30-day retention window is deterministic no matter when
-# the suite runs: today is 2026-12-04 (Friday), so the cutoff day is
-# 2026-11-04. The fake date only answers the formats common.sh uses and
+# is faked so the retention window is deterministic no matter when the
+# suite runs: today is 2026-12-04 (Friday) and retention is 62 days, so the
+# cutoff day is 2026-10-03. The fake date only answers the formats common.sh uses and
 # delegates everything else to the real date.
 set_fake_today() {
     fake_ymd="$1"
@@ -72,7 +72,8 @@ run_script analytics.sh history devices-weekly >/dev/null 2>&1 \
     || fail "weekly history failed without a devices file"
 
 cat > "$STATE/data/analytics.devices" <<EOF
-2026-11-03|$MAC_A|999999|99999|99
+2026-10-02|$MAC_A|999999|99999|99
+2026-10-03|$MAC_A|222|22|2
 2026-11-04|$MAC_A|111|11|1
 2026-11-23|$MAC_A|1000|100|1
 2026-11-25|$MAC_A|2000|200|2
@@ -87,6 +88,7 @@ this is not a row
 EOF
 
 expected_weekly=$(printf '%s\n' \
+    "2026-09-28|$MAC_A|222|22|2|1" \
     "2026-11-02|$MAC_A|111|11|1|1" \
     "2026-11-23|$MAC_A|7000|700|7|3" \
     "2026-11-23|$MAC_B|300|30|0|1" \
@@ -105,16 +107,17 @@ assert_contains "$weekly" "2026-11-30|$MAC_A|17000|1700|17|3" "week rolls over t
 # a single day for MAC_B, and MAC_B has no row at all in the later week.
 assert_contains "$weekly" "2026-11-23|$MAC_B|300|30|0|1" "device with one day shows a one-day partial week"
 assert_eq "$(printf '%s\n' "$weekly" | awk -F'|' -v m="$MAC_B" '$1 == "2026-11-30" && $2 == m' | wc -l | tr -d ' ')" "0" "device absent from a week has no row for it"
-# Retention boundary: the 2026-11-03 row (one day before the 30-day cutoff)
-# is excluded, the 2026-11-04 row (exactly at the cutoff) is included.
+# Retention boundary: the 2026-10-02 row (one day before the cutoff) is
+# excluded, the 2026-10-03 row (exactly at the cutoff) is included.
 assert_not_contains "$weekly" "999999" "row older than the retention window is excluded"
-assert_contains "$weekly" "2026-11-02|$MAC_A|111|11|1|1" "row exactly at the retention cutoff is included"
+assert_contains "$weekly" "2026-09-28|$MAC_A|222|22|2|1" "row exactly at the retention cutoff is included"
 # Malformed rows never leak into the totals.
 assert_not_contains "$weekly" "777" "impossible calendar day is skipped"
 assert_not_contains "$weekly" "notanumber" "non-numeric byte count is skipped"
 
 # Optional MAC filter, case-insensitive; an unknown MAC prints nothing.
 expected_a=$(printf '%s\n' \
+    "2026-09-28|$MAC_A|222|22|2|1" \
     "2026-11-02|$MAC_A|111|11|1|1" \
     "2026-11-23|$MAC_A|7000|700|7|3" \
     "2026-11-30|$MAC_A|17000|1700|17|3")
@@ -240,10 +243,10 @@ run_script analytics.sh sample >/dev/null 2>&1
 assert_eq "$(awk -F'|' -v m="$MAC_B" '$2 == m { print $3 "|" $4 "|" $5 }' "$STATE/data/analytics.devices")" "10000|0|0" "the reused class accrues to the new MAC only"
 assert_eq "$(wc -l < "$STATE/data/analytics.devices" | tr -d ' ')" "2" "unresolvable class adds no row"
 
-# Prune: per-device rows share the 30-day daily retention.
+# Prune: per-device rows share the daily retention.
 printf '2025-01-01|%s|1|1|0\n' "$MAC_A" >> "$STATE/data/analytics.devices"
 run_script analytics.sh prune >/dev/null 2>&1 && pass "prune ran with device rows" || fail "prune failed with device rows"
-assert_not_contains "$(cat "$STATE/data/analytics.devices")" "2025-01-01" "prune drops per-device rows older than 30 days"
+assert_not_contains "$(cat "$STATE/data/analytics.devices")" "2025-01-01" "prune drops per-device rows older than the retention window"
 assert_contains "$(cat "$STATE/data/analytics.devices")" "$MAC_A" "prune keeps today's per-device rows"
 
 # Engine-side data surface: devices, history devices, status.
@@ -294,5 +297,25 @@ assert_contains "$(cat "$STATE/run/analytics.devices.last")" "$MAC_B|1:100|71000
 printf '10 6000 6 2\n999 6999999 0\n' > "$TC_STATE/ingressstats.wlan1"
 run_script analytics.sh sample >/dev/null 2>&1
 assert_eq "$(awk -F'|' -v m="$MAC_B" '$2 == m { print $3 "|" $4 "|" $5 }' "$STATE/data/analytics.devices")" "10000|19000|16" "up resumes from the zero baseline"
+
+# --- Retention has to outlive the longest quota window ---------------------
+# quotas.sh sums the per-device daily rows over the quota's window, and the
+# longest window is a monthly one: cycle day 1 through the 31st is 31 days.
+# At 30 days the oldest day of that window was already pruned, so a monthly
+# usage total could read low with nothing to show for it.
+retention_daily=$(sed -n 's/^RETENTION_DAILY=\([0-9][0-9]*\).*/\1/p' "$PROJECT_ROOT/scripts/analytics.sh")
+if [ -n "$retention_daily" ] && [ "$retention_daily" -ge $((32 * 86400)) ]; then
+    pass "daily retention outlives the longest monthly quota window"
+else
+    fail "daily retention outlives the longest monthly quota window (got ${retention_daily:-<none>})"
+fi
+set_fake_today 2026-12-31
+printf '2026-12-01|%s|500|50|0\n' "$MAC_A" > "$STATE/data/analytics.devices"
+run_script analytics.sh prune >/dev/null 2>&1
+assert_contains "$(cat "$STATE/data/analytics.devices")" "2026-12-01" "a row 31 days old survives prune, so a monthly total is exact"
+printf '2026-09-01|%s|1|1|0\n' "$MAC_A" >> "$STATE/data/analytics.devices"
+run_script analytics.sh prune >/dev/null 2>&1
+assert_not_contains "$(cat "$STATE/data/analytics.devices")" "2026-09-01" "prune still drops rows past the window"
+unset SCGKEG_DATE
 
 finish

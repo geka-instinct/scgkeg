@@ -363,7 +363,7 @@ accounting) into one row per Monday-start week and MAC:
 `week_start|mac|down_bytes|up_bytes|up_drops|days`, where `week_start` is the
 Monday of the week and `days` is the number of daily rows folded in, so a
 partial week is visible as such. It is a window over the retained rows, not
-a separate store: only rows inside the same 30-day retention window `prune`
+a separate store: only rows inside the same 62-day retention window `prune`
 applies are counted, and a device that changes MAC appears as a new device.
 Weeks are computed by pure awk date arithmetic (the inverse of
 `scgkeg_epoch_ymd`), since Android's toybox `date` has no portable
@@ -450,10 +450,12 @@ even the removal fails, the recorded policy is rewritten to the base rate so
 
 **Merge conditions.** This chunk merges after PR #5 (V2-A): it consumes the
 `analytics.devices` contract and `device-counters` without vendoring them.
-Monthly windows need `analytics.devices` retention raised from 30 to 62
-days — that code lives in PR #5's `analytics.sh`, so until it lands monthly
-windows are effectively capped at 30 days (under-count only, safe
-direction). The WebUI exposes the quota API (`api.js` only); the
+Monthly windows need `analytics.devices` retention of at least a full
+month, and `prune` now keeps 62 days: the longest monthly quota window is 31
+days (cycle day 1 through the 31st), so at the old 30 days the oldest day of
+the window had already been pruned and a monthly usage total could read low.
+`tests/test_analytics.sh` fails if that retention ever drops back below the
+longest window. The WebUI exposes the quota API (`api.js` only); the
 device-table display follows after the WebUI rework (PR #4) merges.
 On-device verification is pending.
 ### Per-device accounting (V2-A)
@@ -470,7 +472,7 @@ keeps its history; rows that cannot be resolved to a MAC are skipped and
 counted on stderr, never attributed to anyone.
 
 Deltas are folded into `data/analytics.devices` (`day|mac|down_bytes|
-up_bytes|up_drops`, 30-day retention, same atomic-write + backup discipline
+up_bytes|up_drops`, 62-day retention, same atomic-write + backup discipline
 as the other state files) against the last sample in
 `run/analytics.devices.last` (`mac|dl_class|dl_bytes|up_prio|up_bytes|
 up_drops`). A download counter that went backwards — a qdisc rebuild zeroes the
