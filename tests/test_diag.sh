@@ -76,6 +76,7 @@ assert_contains "$body" "line-0900" "recent log lines are included"
 assert_contains "$body" "aa:bb:cc:dd:ee:01|daily|1000000|0|throttle|128|1" "bundle includes quotas.conf"
 assert_contains "$body" "quotas.state" "bundle names quotas.state"
 assert_contains "$body" "2026-01-01|aa:bb:cc:dd:ee:01|123456|789|0" "bundle includes analytics.devices"
+assert_not_contains "$body" "analytics log (" "bundle has no ghost analytics-log section"
 assert_not_contains "$body" "line-0001" "old log lines are truncated away"
 assert_contains "$body" "Log files are included as the last 400 lines only (SCGKEG_DIAG_LINES)" "the bundle header documents the log cap"
 
