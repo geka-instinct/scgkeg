@@ -224,14 +224,18 @@ async function refreshDashboard() {
     if (state) {
       const dot = document.createElement("span");
       dot.className = "dot bad";
-      state.replaceChildren(dot, document.createTextNode("Bridge error"));
+      // The bridge can be fine while a status read fails (module not mounted,
+      // script missing, status.sh erroring). Blaming the bridge here made
+      // the Service card contradict the bridge line above it; the notice
+      // carries the actual reason.
+      state.replaceChildren(dot, document.createTextNode("Status unavailable"));
     }
     noticeError(error);
   }
 }
 
 function deviceRow(row) {
-  const [id, ip, mac, state, iface, policy, , lastSeen, timer, vendor, name, badge] = row;
+  const [id, ip, mac, state, iface, policy, quota, lastSeen, timer, vendor, name, badge] = row;
   const tr = document.createElement("tr");
   if (state === "offline") tr.className = "offline";
   const shownPolicy = policy === "1kps" ? "soft-blocked (1 kbit/s)" : policy;
@@ -259,6 +263,12 @@ function deviceRow(row) {
     td.textContent = value || "—";
     cells.push(td);
   });
+  // The quota column: device_manager.sh list has always sent this field and
+  // the page used to drop it on the floor. Empty means no quota is set, which
+  // is a fact, not a missing reading.
+  const quotaCell = document.createElement("td");
+  quotaCell.textContent = quota && String(quota).trim() ? String(quota) : "no quota";
+  cells.push(quotaCell);
   // The timer cell is filled by the backend once; the countdown ticker takes
   // it over below (refreshDevices registers it from timers.sh list).
   const timerCell = document.createElement("td");
@@ -342,7 +352,7 @@ function deviceRow(row) {
 function tableMessage(text) {
   const tr = document.createElement("tr");
   const td = document.createElement("td");
-  td.colSpan = 8;
+  td.colSpan = 9;
   td.textContent = text;
   tr.appendChild(td);
   return tr;
@@ -393,7 +403,7 @@ async function refreshDevices({ fresh = false } = {}) {
       body.replaceChildren();
       const tr = document.createElement("tr");
       const td = document.createElement("td");
-      td.colSpan = 8;
+      td.colSpan = 9;
       td.textContent = error.message;
       tr.appendChild(td);
       body.appendChild(tr);
@@ -458,13 +468,205 @@ async function runDoctor() {
 function activateTab(name) {
   document.querySelectorAll(".tab").forEach(tab => tab.classList.toggle("active", tab.dataset.tab === name));
   document.querySelectorAll("section").forEach(section => section.classList.toggle("active", section.id === name));
-  if (name === "devices") refreshDevices({ fresh: true });
-  if (name === "analytics") refreshAnalytics();
-  if (name === "admin") refreshAdmin();
+  if (name === "devices") { refreshDevices({ fresh: true }); refreshClients(); }
+  if (name === "analytics") { refreshAnalytics(); refreshTrafficDevices(); }
+  if (name === "quotas") refreshQuotas();
+  if (name === "admin") { refreshAdmin(); refreshEnvironment(); }
+  if (name === "raw") refreshAdmin();
+}
+
+/* ---------- shared formatting for measured values ---------- */
+
+const UNKNOWN = "unknown";
+
+// A value that was not measured is "unknown", never blank and never zero.
+export function orUnknown(value) {
+  const text = String(value ?? "").trim();
+  return text ? text : UNKNOWN;
+}
+
+// Every reading carries its age: a number with no age on it is how a stale
+// reading turns into a false statement.
+export function ageText(epochMs) {
+  if (!epochMs) return "not read yet";
+  const seconds = Math.max(0, Math.round((Date.now() - epochMs) / 1000));
+  if (seconds < 5) return "read just now";
+  if (seconds < 90) return `read ${seconds}s ago`;
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 90) return `read ${minutes}m ago`;
+  return `read ${Math.round(minutes / 60)}h ago`;
+}
+
+function setAge(id, epochMs) {
+  setText(id, ageText(epochMs));
+}
+
+// fillTable(tbodyId, rows, emptyText, columnCount, mapRow)
+function fillTable(tbodyId, rows, emptyText, columns, mapRow) {
+  const body = $(tbodyId);
+  if (!body) return;
+  body.replaceChildren();
+  if (!rows.length) {
+    body.replaceChildren(tableMessage(emptyText));
+    return;
+  }
+  rows.forEach(row => {
+    const tr = document.createElement("tr");
+    const cells = mapRow(row);
+    for (let i = 0; i < columns; i += 1) {
+      const td = document.createElement("td");
+      td.textContent = orUnknown(cells[i]);
+      tr.appendChild(td);
+    }
+    body.appendChild(tr);
+  });
+}
+
+/* ---------- kernel state: what the kernel holds, per direction ---------- */
+
+// "kept upload=in-place download=in-place", or one of none / broken / unknown.
+export function parseKernelState(text) {
+  const line = String(text || "").trim();
+  const parsed = { verdict: UNKNOWN, upload: UNKNOWN, download: UNKNOWN };
+  if (!line) return parsed;
+  const head = line.split(/\s+/)[0];
+  if (["kept", "none", "broken", "unknown"].includes(head)) parsed.verdict = head;
+  const up = line.match(/upload=([a-z-]+)/);
+  if (up) parsed.upload = up[1];
+  const down = line.match(/download=([a-z-]+)/);
+  if (down) parsed.download = down[1];
+  return parsed;
+}
+
+async function refreshKernel() {
+  const iface = String($("iface")?.textContent || "").trim();
+  if (!iface || iface === "no hotspot" || iface === "—") {
+    setText("kernelUp", UNKNOWN);
+    setText("kernelDown", UNKNOWN);
+    setText("kernelStateVerdict", "no hotspot interface to read");
+    setAge("kernelReadAt", 0);
+    return;
+  }
+  try {
+    const result = await api.kernelState(iface);
+    const parsed = parseKernelState(result.stdout);
+    setText("kernelUp", parsed.upload);
+    setText("kernelDown", parsed.download);
+    setText("kernelStateVerdict", parsed.verdict);
+    setAge("kernelReadAt", Date.now());
+  } catch (error) {
+    setText("kernelUp", UNKNOWN);
+    setText("kernelDown", UNKNOWN);
+    setText("kernelStateVerdict", error.message || UNKNOWN);
+    setAge("kernelReadAt", 0);
+  }
+}
+
+/* ---------- offload restart + connectivity verdict ---------- */
+// Both answer with the exit code: 0 means "a restart is needed" for
+// offload.sh restart-needed, and non-zero with no text means "no gateway".
+async function refreshOffloadState() {
+  try {
+    const [restart, connectivity] = await Promise.all([api.offloadRestartNeeded(), api.connectivity()]);
+    // offload.sh restart-needed answers with the exit code only: 0 = a restart
+    // is needed, 1 = it is not, anything else (usage error, missing common.sh)
+    // is not an answer and must not be shown as "no".
+    setText("offloadRestart", restart.code === 0 ? "yes" : (restart.code === 1 ? "no" : UNKNOWN));
+    const verdict = String(connectivity.stdout || "").trim();
+    setText("connectivityOut", verdict ? verdict.replace(/\|/g, " — ") : (connectivity.ok ? UNKNOWN : "not tested"));
+    setAge("offloadReadAt", Date.now());
+  } catch (error) {
+    setText("offloadRestart", UNKNOWN);
+    setText("connectivityOut", UNKNOWN);
+    setAge("offloadReadAt", 0);
+  }
+}
+
+/* ---------- clients seen by the hotspot ---------- */
+// hotspot.sh list: ip|mac|state|iface|family
+async function refreshClients() {
+  try {
+    const result = await api.hotspotClients();
+    const rows = String(result.stdout || "").trim().split(/\r?\n/).filter(Boolean).map(line => line.split("|"));
+    fillTable("clientRows", rows, result.ok ? "no clients seen" : `not available (${orUnknown(result.stderr || result.code)})`, 5, row => row);
+    setAge("clientReadAt", Date.now());
+  } catch (error) {
+    fillTable("clientRows", [], error.message || UNKNOWN, 5, row => row);
+    setAge("clientReadAt", 0);
+  }
+}
+
+/* ---------- quotas: the configured allowance, and the raw usage line ---------- */
+// quotas.sh list prints the config rows: mac|period|down_bytes|up_bytes|action|throttle_kbps|cycle_day
+// quotas.sh usage prints one line per device; it is shown verbatim rather than
+// sliced into columns, so no field is guessed.
+async function refreshQuotas() {
+  try {
+    const list = await api.quotaList();
+    const rows = String(list.stdout || "").trim().split(/\r?\n/).filter(Boolean).map(line => line.split("|"));
+    fillTable("quotaRows", rows, list.ok ? "no quotas set" : `not available (${orUnknown(list.stderr || list.code)})`, 7, row => [
+      row[0], row[1], formatBytes(Number(row[2] || 0)), formatBytes(Number(row[3] || 0)), row[4], row[5], row[6]
+    ]);
+    const usageLines = [];
+    for (const row of rows.slice(0, 10)) {
+      try {
+        const usage = await api.quotaUsageRaw(row[0]);
+        const text = String(usage.stdout || "").trim();
+        if (text) usageLines.push(text);
+        else if (!usage.ok) usageLines.push(`${row[0]}: no usage row (exit ${usage.code})`);
+      } catch (error) {
+        usageLines.push(`${row[0]}: ${error.message}`);
+      }
+    }
+    setText("quotaUsageOut", usageLines.length ? usageLines.join("\n") : "no usage rows recorded yet");
+    setAge("quotaReadAt", Date.now());
+  } catch (error) {
+    fillTable("quotaRows", [], error.message || UNKNOWN, 7, row => row);
+    setAge("quotaReadAt", 0);
+  }
+}
+
+/* ---------- per-device traffic: day|mac|down|up|dropped ---------- */
+async function refreshTrafficDevices() {
+  try {
+    const result = await api.analyticsDevices();
+    const rows = String(result.stdout || "").trim().split(/\r?\n/).filter(Boolean).map(line => line.split("|"));
+    fillTable("trafficDeviceRows", rows.slice(-30).reverse(), result.ok ? "no device usage recorded yet" : `not available (${orUnknown(result.stderr || result.code)})`, 5, row => [
+      row[0], row[1], formatBytes(Number(row[2] || 0)), formatBytes(Number(row[3] || 0)), row[4]
+    ]);
+    setAge("trafficDeviceReadAt", Date.now());
+  } catch (error) {
+    fillTable("trafficDeviceRows", [], error.message || UNKNOWN, 5, row => row);
+    setAge("trafficDeviceReadAt", 0);
+  }
+}
+
+/* ---------- environment: key=value facts recorded on the device ---------- */
+async function refreshEnvironment() {
+  try {
+    const result = await api.environment();
+    const rows = String(result.stdout || "")
+      .split(/\r?\n/)
+      .filter(line => line && !line.startsWith("#") && line.includes("="))
+      .map(line => {
+        const at = line.indexOf("=");
+        return [line.slice(0, at), line.slice(at + 1)];
+      });
+    fillTable("envRows", rows, result.ok ? "nothing recorded yet" : `not available (${orUnknown(result.stderr || result.code)})`, 2, row => row);
+    setAge("envReadAt", Date.now());
+  } catch (error) {
+    fillTable("envRows", [], error.message || UNKNOWN, 2, row => row);
+    setAge("envReadAt", 0);
+  }
 }
 
 function bind() {
   document.querySelectorAll(".tab").forEach(tab => tab.addEventListener("click", () => activateTab(tab.dataset.tab)));
+
+  $("refreshClients")?.addEventListener("click", refreshClients);
+  $("refreshQuotas")?.addEventListener("click", refreshQuotas);
+  $("refreshEnvironment")?.addEventListener("click", refreshEnvironment);
+  $("refreshLog")?.addEventListener("click", refreshAdmin);
 
   document.querySelectorAll("[data-rate]").forEach(button =>
     button.addEventListener("click", () => { const input = $("rate"); if (input) input.value = button.dataset.rate; }));
@@ -667,6 +869,8 @@ async function init() {
     noticeError(error);
   }
   await refreshDashboard();
+  refreshKernel();
+  refreshOffloadState();
   try {
     const interval = await api.getSetting("interval");
     if (interval && $("interval")) $("interval").value = interval;

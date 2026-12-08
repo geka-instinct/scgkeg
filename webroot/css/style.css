@@ -128,3 +128,19 @@ canvas { width: 100%; height: 240px; display: block; }
   table { font-size: 12px; }
   .rate-inline { width: 76px; }
 }
+
+
+/* Structured key/value cards and reading ages (WebUI v2).
+ * A value the backend could not measure is written as "unknown" in the same
+ * slot; the age line under a card says when the reading was taken, so a stale
+ * number can never be read as a current one. */
+.kv {
+  display: grid;
+  grid-template-columns: minmax(110px, auto) 1fr;
+  gap: 6px 14px;
+  margin: 4px 0 0;
+}
+.kv .k { color: var(--muted); }
+.kv .v { font-variant-numeric: tabular-nums; }
+.age { margin-top: 8px; color: var(--muted); font-size: 12px; }
+h2.sub { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 16px 0 6px; }
