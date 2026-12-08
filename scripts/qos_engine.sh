@@ -203,6 +203,7 @@ qos_snapshot_take() (
         printf 'iface=%s\n' "$snap_iface"
         printf 'requested=%s\n' "$snap_requested"
         for snap_pair in "global.conf:$POLICY_FILE" "qos.devices:$DEVICE_FILE" \
+            "qos.devices.v6:$DEVICE_V6_FILE" \
             "global.up.conf:$POLICY_UP_FILE" "qos.devices.up:$DEVICE_UP_FILE" \
             "qos.devices.up.v6:$DEVICE_UP_V6_FILE" \
             "qos.owner:$OWNER_FILE" "qos.owner.up:$OWNER_UP_FILE" \
@@ -345,6 +346,13 @@ qos_live_snapshot_state() (
         global_state_ok "$snap_iface" "$snap_rate" || return 1
         if qos_snapshot_has qos.devices; then
             snap_devices=$(qos_snapshot_rows qos.devices)
+            # The device's recorded v6 download filters are part of the
+            # previous policy too. The snapshot carries them (qos.devices.v6)
+            # but the check compared only the IPv4 class, so a restore that
+            # could not put a v6 filter back still read as full. A missing
+            # v6 node is a coverage fact: partial, the device named, and the
+            # IPv4 class left exactly as it is.
+            snap_dev_v6=$(qos_snapshot_rows qos.devices.v6)
             # shellcheck disable=SC2086
             for dev_row in $snap_devices; do
                 dev_ip=${dev_row%%|*}; dev_rest=${dev_row#*|}
@@ -353,6 +361,22 @@ qos_live_snapshot_state() (
                 dev_if=${dev_rest%%|*}
                 [ -n "$dev_ip" ] || continue
                 device_state_ok "$dev_if" "$dev_ip" "$dev_class" "$dev_kbps" || return 1
+                # The want-list cannot come from the record alone: a device
+                # that has a v6 address but no recorded v6 state is unknown
+                # coverage, not full, and the record cannot vouch for what
+                # it does not contain. The live MAC-to-IPv6 table (the same
+                # source the repair path uses) is consulted too. A device
+                # with no v6 address at all stays full: nothing to cover.
+                dev_mac=$(printf '%s\n' "$snap_dev_v6" | "$SCGKEG_AWK" -F'|' -v c="$dev_class" -v f="$dev_if" '$3 == c && $4 == f && $5 != "" { print $5; exit }' 2>/dev/null)
+                [ -n "$dev_mac" ] || dev_mac=$(bind_mac_for_ip "$dev_ip" 2>/dev/null || true)
+                dev_want=$(printf '%s\n' \
+                    "$(printf '%s\n' "$snap_dev_v6" | "$SCGKEG_AWK" -F'|' -v c="$dev_class" -v f="$dev_if" '$3 == c && $4 == f && $1 != "" { print $1 }' 2>/dev/null)" \
+                    "$(scgkeg_ipv6_addrs_for_mac "$dev_mac" 2>/dev/null || true)" | \
+                    "$SCGKEG_AWK" 'NF && !seen[$0]++' 2>/dev/null)
+                for dev_v6 in $dev_want; do
+                    scgkeg_filter_has_ip "$dev_if" "$SCGKEG_ROOT_HANDLE" "$dev_v6" "$dev_class" ipv6 || \
+                        st_v6_gap "$st_partial_file" "$dev_ip(download,v6)" || return 1
+                done
             done
         fi
     else
@@ -936,6 +960,10 @@ qos_rollback() (
     # re-install the bad policy.
     qos_snapshot_restore_file global.conf "$POLICY_FILE" || true
     qos_snapshot_restore_file qos.devices "$DEVICE_FILE" || true
+    # The device's IPv6 download records are part of the previous policy.
+    # Without them a rollback has no record of which v6 filters the
+    # policy had, so it can neither verify nor reinstall them.
+    qos_snapshot_restore_file qos.devices.v6 "$DEVICE_V6_FILE" || true
     qos_snapshot_restore_file global.up.conf "$POLICY_UP_FILE" || true
     qos_snapshot_restore_file qos.devices.up "$DEVICE_UP_FILE" || true
     # The device's IPv6 upload records are part of the previous policy too.

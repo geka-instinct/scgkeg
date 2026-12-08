@@ -886,6 +886,13 @@ check_rollback() {
                             warn rollback-partial "the last rollback could not verify the upload limit recorded for $rb_ip: it was recorded on $rb_if, which no longer exists. That device's upload limit is unconfirmed until it connects again"
                         fi
                         ;;
+                    download,v6)
+                        if [ "$rb_ip" = "global" ]; then
+                            warn rollback-partial "the last rollback kept the IPv4 limits but could not reinstall the global IPv6 download filter (this kernel rejected an IPv6 filter). The IPv4 limit is active; IPv6 download is not limited"
+                        else
+                            warn rollback-partial "the last rollback kept the IPv4 limits but could not reinstall the IPv6 download filter for $rb_ip (this kernel rejected an IPv6 filter). The IPv4 limit is active; IPv6 download from that device is not limited"
+                        fi
+                        ;;
                     upload,v6)
                         if [ "$rb_ip" = "global" ]; then
                             warn rollback-partial "the last rollback kept the IPv4 limits but could not reinstall the global IPv6 upload filter (this kernel rejected an IPv6 filter). The IPv4 limit is active; IPv6 upload is not limited"

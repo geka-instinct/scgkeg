@@ -636,6 +636,27 @@ assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "police rate 512Kbit" 
 doc=$(run_script doctor.sh 2>&1 || true)
 assert_contains "$doc" "rollback-partial" "M27 doctor surfaces the partial restore"
 pass "M27: a partial-ipv6 snapshot restores as partial, never as full"
+# --- M23: the rollback snapshot records the device's IPv6 download state ---
+# qos.devices.v6 was not in the snapshot at all, so a rollback had no record of
+# the device's v6 download filters: it could not verify them, could not restore
+# them, and the download live-check compared only the IPv4 class, so a restore
+# that lost a v6 filter still read restore_ok=1. The snapshot must carry the v6
+# records, and the rollback must put them back.
+reset_env
+printf '192.168.43.5|aa:bb:cc:dd:ee:01|REACHABLE||\n2001:db8::5|aa:bb:cc:dd:ee:01|REACHABLE|wlan1|ipv6\n192.168.43.6|aa:bb:cc:dd:ee:02|REACHABLE||\n' > "$STATE/data/clients.snapshot"
+run_script qos_engine.sh apply-device 192.168.43.5 512 wlan1 >/dev/null 2>&1 || fail "M23 setup apply-device failed"
+assert_contains "$(cat "$STATE/data/qos.devices.v6")" "2001:0db8:0000:0000:0000:0000:0000:0005" "M23 the v6 address is recorded for the device"
+assert_eq "$(grep -c "match ip6 dst 2001:0db8:0000:0000:0000:0000:0000:0005/128" "$TC_STATE/filters.wlan1")" "1" "M23 the v6 download filter is installed"
+# A second device's apply fails, so the rollback runs; the snapshot it took
+# must carry the first device's v6 record, and the rollback must keep it.
+ping_seq pass pass fail fail pass
+run_script qos_engine.sh apply-device 192.168.43.6 256 wlan1 >/dev/null 2>&1 && fail "M23 the second apply succeeded despite the post-apply connectivity failure" || pass "M23 the second apply fails when connectivity breaks after it"
+assert_contains "$(snap_section qos.devices.v6)" "2001:0db8:0000:0000:0000:0000:0000:0005" "M23 the snapshot records the device's v6 download address"
+assert_contains "$(cat "$STATE/data/qos.devices.v6")" "2001:0db8:0000:0000:0000:0000:0000:0005" "M23 the v6 record survives the rollback"
+assert_contains "$(cat "$TC_STATE/filters.wlan1")" "match ip6 dst 2001:0db8:0000:0000:0000:0000:0000:0005/128" "M23 the v6 download filter is still installed after the rollback"
+assert_contains "$(cat "$LOG")" "restore_ok=1" "M23 the rollback restored the previous policy"
+assert_not_contains "$(cat "$LOG")" "fail open to no-limit" "M23 the rollback did not fail open"
+pass "M23: the rollback snapshot carries the device's IPv6 download state"
 
 # --- M28: a malformed policy row never authorises deleting a live limit ---
 # The reviewer's scenario: a healthy kernel holds the 256Kbit upload
@@ -803,5 +824,52 @@ assert_eq "$(grep -c "0000:0006/128 police rate 128Kbit" "$TC_STATE/ingressfilte
 assert_eq "$(grep -c "0000:0006/128 police rate 512Kbit" "$TC_STATE/ingressfilters.wlan1")" "0" "M35 the drifted 512Kbit node is not left in place"
 assert_contains "$(cat "$LOG")" "restore_ok=1" "M35 a repaired v6 rate is a full restore"
 pass "M35: the v6 check reads the rate on the v6 side, per address"
+# --- M33: a restore that loses a recorded v6 download filter is partial ---
+# qos.devices.v6 is in the snapshot, but the live-check compared only the
+# IPv4 class, so a restore that could not put the v6 filter back still read
+# restore_ok=1. A recorded v6 filter is part of the previous policy: losing
+# it is partial, it names the device, and it never clears the IPv4 class.
+reset_env
+printf '192.168.43.5|aa:bb:cc:dd:ee:01|REACHABLE||\n2001:db8::5|aa:bb:cc:dd:ee:01|REACHABLE|wlan1|ipv6\n' > "$STATE/data/clients.snapshot"
+run_script qos_engine.sh apply-device 192.168.43.5 512 wlan1 >/dev/null 2>&1 || fail "M33 setup apply-device failed"
+assert_contains "$(cat "$TC_STATE/filters.wlan1")" "match ip6 dst 2001:0db8:0000:0000:0000:0000:0000:0005/128" "M33 the v6 download filter is installed"
+assert_contains "$(cat "$STATE/data/qos.devices.v6")" "2001:0db8:0000:0000:0000:0000:0000:0005" "M33 the v6 record is written"
+# The v6 filter is lost (a driver reset does this) and the kernel will not
+# take it back: the restore cannot put the recorded policy back in full.
+grep -v "match ip6 dst" "$TC_STATE/filters.wlan1" > "$TC_STATE/f.new" 2>/dev/null; mv "$TC_STATE/f.new" "$TC_STATE/filters.wlan1"
+: > "$TC_STATE/fail-ipv6"
+ping_seq pass pass fail fail pass
+run_script qos_engine.sh apply-device 192.168.43.6 256 wlan1 >/dev/null 2>&1 || true
+assert_not_contains "$(cat "$LOG")" "restore_ok=1" "M33 a restore that lost the v6 filter is not reported as full"
+assert_contains "$(cat "$LOG")" "restore_ok=partial" "M33 the restore is reported partial"
+assert_contains "$(cat "$LOG")" "192.168.43.5(download,v6)" "M33 the partial list names the device and the direction"
+assert_contains "$(cat "$TC_STATE/classes.wlan1")" "1:1" "M33 the IPv4 tree stays in place"
+# The entry exists on this branch, so doctor has to word it: the download
+# direction had no branch and fell through to "could not restore everything".
+doc=$(run_script doctor.sh 2>&1 || true)
+assert_contains "$doc" "WARN rollback-partial: the last rollback kept the IPv4 limits but could not reinstall the IPv6 download filter for 192.168.43.5 (this kernel rejected an IPv6 filter). The IPv4 limit is active; IPv6 download from that device is not limited" "M33 doctor says in words what a lost v6 download filter means"
+assert_not_contains "$doc" "could not restore everything" "M33 the download gap gets its own wording, not the generic line"
+pass "M33: a lost v6 download filter makes the restore partial, never full"
+
+# --- M34: a missing v6 record is unknown coverage, not full --------------
+# The live-check took its want-list from qos.devices.v6 alone, so an absent
+# or empty record section passed as full. A device that has a v6 address
+# but no recorded v6 state is unknown coverage: the record cannot vouch for
+# what it does not contain. The want-list comes from the live MAC-to-IPv6
+# table as well, the same source the repair path uses.
+reset_env
+printf '192.168.43.5|aa:bb:cc:dd:ee:01|REACHABLE||\n2001:db8::5|aa:bb:cc:dd:ee:01|REACHABLE|wlan1|ipv6\n' > "$STATE/data/clients.snapshot"
+run_script qos_engine.sh apply-device 192.168.43.5 512 wlan1 >/dev/null 2>&1 || fail "M34 setup apply-device failed"
+assert_contains "$(cat "$TC_STATE/filters.wlan1")" "match ip6 dst 2001:0db8:0000:0000:0000:0000:0000:0005/128" "M34 the v6 download filter is installed"
+# The record is gone (an old build never wrote it) and the filter is gone.
+rm -f "$STATE/data/qos.devices.v6"
+grep -v "match ip6 dst" "$TC_STATE/filters.wlan1" > "$TC_STATE/f.new" 2>/dev/null; mv "$TC_STATE/f.new" "$TC_STATE/filters.wlan1"
+: > "$TC_STATE/fail-ipv6"
+ping_seq pass pass fail fail pass
+run_script qos_engine.sh apply-device 192.168.43.6 256 wlan1 >/dev/null 2>&1 || true
+assert_not_contains "$(cat "$LOG")" "restore_ok=1" "M34 a missing v6 record does not read as a full restore"
+assert_contains "$(cat "$LOG")" "restore_ok=partial" "M34 the restore is reported partial"
+assert_contains "$(cat "$LOG")" "192.168.43.5(download,v6)" "M34 the partial list names the device"
+pass "M34: a missing v6 record is unknown coverage, never full"
 
 finish
