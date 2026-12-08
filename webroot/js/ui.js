@@ -1089,6 +1089,12 @@ async function refreshDeviceDetail() {
   kernel.appendChild(kernelNote);
   live.appendChild(kernel);
 
+  const enforcement = detailBlock("device.quotaEnforcement");
+  const enforcementKv = document.createElement("div");
+  enforcementKv.className = "kv";
+  enforcement.appendChild(enforcementKv);
+  live.appendChild(enforcement);
+
   const traffic = detailBlock("device.traffic");
   const scroll = document.createElement("div");
   scroll.className = "scroll";
@@ -1131,6 +1137,24 @@ async function refreshDeviceDetail() {
       detailField("dash.upload", t("common.unknown")),
       detailField("dash.download", t("common.unknown")),
       detailField("dash.verdict", error.message || t("common.unknown"))
+    );
+  }
+
+  // What the quota is enforcing right now, and the rate a restore returns to.
+  // Both helpers answer with the exit code when no quota action is in force,
+  // so "no action" is said in words rather than printed as a blank.
+  try {
+    const [active, base] = await Promise.all([api.quotaActiveRate(record.mac), api.quotaBaseRate(record.mac)]);
+    const activeText = String(active.stdout || "").trim();
+    const baseText = String(base.stdout || "").trim();
+    enforcementKv.append(
+      detailField("device.fields.activeRate", active.ok && activeText ? activeText : t("device.rateNone")),
+      detailField("device.fields.baseRate", base.ok && baseText ? baseText : t("common.unknown"))
+    );
+  } catch (error) {
+    enforcementKv.append(
+      detailField("device.fields.activeRate", error.message || t("common.unknown")),
+      detailField("device.fields.baseRate", t("common.unknown"))
     );
   }
 
@@ -1182,6 +1206,33 @@ function fillTableIn(body, rows, emptyText, columns, mapRow) {
 
 function bind() {
   bindDisplaySettings();
+
+  // Reads that only print. Each one is a single runStatus call, so a read
+  // never queues behind a job and never changes anything on the device.
+  const safeReads = [
+    ["readHotspotExplain", () => api.hotspotExplain()],
+    ["readHotspotStatus", () => api.hotspotStatus()],
+    ["readDeviceStatus", () => api.deviceManagerStatus()],
+    ["readCounters", () => api.deviceCounters(currentIface)],
+    ["readDatapathProbe", () => api.datapathProbeReport()]
+  ];
+  safeReads.forEach(([id, call]) => {
+    $(id)?.addEventListener("click", async event => {
+      const button = event.currentTarget;
+      try {
+        busy(button, true);
+        setText("readOut", t("common.loading"));
+        const result = await call();
+        const text = String(result.stdout || "").trim();
+        if (text) setText("readOut", text);
+        else setText("readOut", result.ok ? t("read.empty") : t("common.notAvailable", { detail: orUnknown(result.stderr || result.code) }));
+      } catch (error) {
+        setText("readOut", error.message || t("common.unknown"));
+      } finally {
+        busy(button, false);
+      }
+    });
+  });
   $("deviceBack")?.addEventListener("click", () => activateTab("devices"));
   document.querySelectorAll(".tab").forEach(tab => tab.addEventListener("click", () => activateTab(tab.dataset.tab)));
 

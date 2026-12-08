@@ -321,6 +321,7 @@ resetBridgeState();
     cpSync(join(projectRoot, "webroot/js"), join(uiWork, "js"), { recursive: true });
     writeFileSync(join(uiWork, "package.json"), JSON.stringify({ type: "module" }));
     const uiSource = readFileSync(join(projectRoot, "webroot/js/ui.js"), "utf8");
+    const apiSource = readFileSync(join(projectRoot, "webroot/js/api.js"), "utf8");
     globalThis.document = { getElementById: () => null, querySelectorAll: () => [], querySelector: () => null };
     const uiModule = await import(pathToFileURL(join(uiWork, "js/ui.js")).href);
     // Let init()'s async bridge calls settle against the stub.
@@ -393,6 +394,20 @@ resetBridgeState();
     contains(uiSource, "uploadFact", "the reason the upload limit is empty is a note under the field");
     contains(pageHtml, 'id="deviceBody"', "index.html has the device detail section");
     contains(pageHtml, 'id="deviceBack"', "the device page can go back to the list");
+    // --- the safe reads the scripts already had ---------------------------
+    for (const method of ["hotspotExplain", "hotspotStatus", "deviceManagerStatus",
+      "datapathProbeReport", "quotaStatus", "quotaActiveRate", "quotaBaseRate", "analyticsDeviceWeekly"]) {
+      contains(apiSource, `async ${method}(`, `api.js exposes the ${method} read`);
+    }
+    contains(apiSource, '"datapath_probe.sh"', "the probe report is on the read allowlist");
+    contains(pageHtml, 'id="readOut"', "index.html has the safe-read output pane");
+    for (const id of ["readHotspotExplain", "readHotspotStatus", "readDeviceStatus", "readCounters", "readDatapathProbe"]) {
+      contains(uiSource, `["${id}"`, `ui.js wires the ${id} button`);
+    }
+    contains(uiSource, "api.quotaActiveRate(record.mac)", "the device page reads the quota rate in force");
+    check(!/runJob\([^)]*datapath_probe/.test(uiSource),
+      "the probe report is a read, never dispatched as a job");
+
     contains(uiSource, 't("device.uploadNotReported")',
       "the device page says a per-device upload limit is not reported instead of borrowing one");
     check(!/device\.fields\.uploadLimit", record\.policy/.test(uiSource),

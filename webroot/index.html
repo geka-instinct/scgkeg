@@ -216,6 +216,19 @@
       <p class="hint" data-i18n="diag.envHint">Recorded by the module on the device.</p>
     </div>
     <div class="card spaced">
+      <h2 data-i18n="diag.readsTitle">Safe reads</h2>
+      <div class="row">
+        <button id="readHotspotExplain" type="button" data-i18n="read.hotspotExplain">Hotspot explanation</button>
+        <button id="readHotspotStatus" type="button" data-i18n="read.hotspotStatus">Hotspot status</button>
+        <button id="readDeviceStatus" type="button" data-i18n="read.deviceStatus">Device manager status</button>
+        <button id="readCounters" type="button" data-i18n="read.counters">Device counters</button>
+        <button id="readDatapathProbe" type="button" data-i18n="read.datapathProbe">Upload probe result</button>
+      </div>
+      <pre id="readOut" data-i18n="read.pick">Pick a read above.</pre>
+      <p class="hint" data-i18n="read.hint">Each of these only prints what the module already recorded. Nothing here installs, clears or evaluates anything.</p>
+    </div>
+
+    <div class="card spaced">
       <h2 data-i18n="diag.settingsTitle">Service settings</h2>
       <div class="row">
         <label for="interval" data-i18n="diag.intervalLabel">Service interval (seconds)</label>
