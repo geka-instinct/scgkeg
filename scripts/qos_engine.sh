@@ -1004,12 +1004,13 @@ qos_rollback() (
             case "$rb_kstate" in
                 kept)
                     rb_restore_ok=kept
-                    rb_dir=""
-                    [ "$rb_kup" = "in-place" ] && rb_dir="the upload limit is in place"
-                    if [ "$rb_kdown" = "in-place" ]; then
-                        rb_dir="${rb_dir:+$rb_dir; }the download limit is in place"
-                    fi
-                    rb_error="rollback could not restore the previous policy; the kernel still holds the limits that are in place${rb_dir:+ ($rb_dir)} and they were left as they are${rb_unverified_note}: $rb_reason"
+                    # Name both directions: "the upload limit is in place"
+                    # alone reads as complete when the download limit is gone.
+                    rb_up_word="not in place"
+                    rb_down_word="not in place"
+                    [ "$rb_kup" = "in-place" ] && rb_up_word="in place"
+                    [ "$rb_kdown" = "in-place" ] && rb_down_word="in place"
+                    rb_error="rollback could not restore the previous policy; the kernel still holds the limits that are in place (the upload limit is $rb_up_word; the download limit is $rb_down_word) and they were left as they are${rb_unverified_note}: $rb_reason"
                     scgkeg_log "rollback: could not restore the previous policy; the kernel confirms the rules in place were kept (no limit was removed)"
                     ;;
                 unknown)
@@ -3698,13 +3699,14 @@ status() (
         scgkeg_strict_dual_stack && strict_note=" (Strict: not fully limited)"
         for cov_mac in $("$SCGKEG_AWK" -F'|' '!seen[tolower($2)]++ { print tolower($2) }' "$BIND_FILE" 2>/dev/null); do
             cov_ip=$("$SCGKEG_AWK" -F'|' -v m="$cov_mac" 'tolower($2) == m && $1 == "down" { print $4; exit } tolower($2) == m { print $4; exit }' "$BIND_FILE" 2>/dev/null)
+            cov_worst=""
             cov_line=$(scgkeg_ipv6_coverage "$active" "$cov_mac" 2>/dev/null || printf 'unknown|')
             cov_state=${cov_line%%|*}; cov_addrs=${cov_line#*|}
             case "$cov_state" in
                 full) printf 'IPv6 coverage %s (%s): full — IPv4 and every known global IPv6 address shaped\n' "$cov_ip" "$cov_mac" ;;
-                partial-ipv6) printf 'IPv6 coverage %s (%s): PARTIAL — unshaped IPv6: %s%s\n' "$cov_ip" "$cov_mac" "$cov_addrs" "$strict_note" ;;
-                unsupported) printf 'IPv6 coverage %s (%s): unsupported — this tc/kernel rejects match ip6 filters (ipv6-unsupported); IPv4 limits still apply\n' "$cov_ip" "$cov_mac" ;;
-                unknown) printf 'IPv6 coverage %s (%s): unknown — IPv6 capability not probed\n' "$cov_ip" "$cov_mac" ;;
+                partial-ipv6) cov_worst="partial-ipv6"; printf 'IPv6 coverage %s (%s): PARTIAL — unshaped IPv6: %s%s\n' "$cov_ip" "$cov_mac" "$cov_addrs" "$strict_note" ;;
+                unsupported) [ "$cov_worst" = "partial-ipv6" ] || cov_worst="unsupported"; printf 'IPv6 coverage %s (%s): unsupported — this tc/kernel rejects match ip6 filters (ipv6-unsupported); IPv4 limits still apply\n' "$cov_ip" "$cov_mac" ;;
+                unknown) [ -n "$cov_worst" ] || cov_worst="unknown"; printf 'IPv6 coverage %s (%s): unknown — IPv6 capability not probed\n' "$cov_ip" "$cov_mac" ;;
             esac
         done
     fi
@@ -3721,7 +3723,14 @@ status() (
         printf 'IPv6: WARNING — %s client(s) with a global IPv6 address; IPv6 traffic is not shaped (IPv4 limits only)\n' "$(printf '%s\n' "$v6_nopolicy" | "$SCGKEG_WC" -l | "$SCGKEG_TR" -d ' ')"
         printf '%s\n' "$v6_nopolicy" | "$SCGKEG_SED" -n 's/^/  unshaped IPv6: /p'
     elif [ -n "$v6" ]; then
-        printf 'IPv6: every known global IPv6 address belongs to a limited device (see coverage above)\n'
+        # The summary must not read as covered when the coverage lines above
+        # say it is not: it follows the worst verdict printed there.
+        case "${cov_worst:-}" in
+            partial-ipv6) printf 'IPv6: every known global IPv6 address belongs to a limited device, but IPv6 coverage is PARTIAL — some addresses are unshaped (listed above)\n' ;;
+            unsupported) printf 'IPv6: every known global IPv6 address belongs to a limited device, but this kernel rejects IPv6 filters, so their IPv6 traffic is not shaped (IPv4 limits only)\n' ;;
+            unknown) printf 'IPv6: every known global IPv6 address belongs to a limited device; IPv6 capability was not probed, so their IPv6 coverage is unconfirmed\n' ;;
+            *) printf 'IPv6: every known global IPv6 address belongs to a limited device (see coverage above)\n' ;;
+        esac
     else
         printf 'IPv6: no client with a global IPv6 address seen\n'
     fi

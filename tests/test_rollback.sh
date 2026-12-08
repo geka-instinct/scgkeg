@@ -655,6 +655,7 @@ assert_not_contains "$(cat "$STATE/data/qos.error")" "limit removed" "M28 qos.er
 assert_contains "$(cat "$STATE/data/qos.error")" "192.168.43.9" "M28 qos.error names the malformed row"
 assert_not_contains "$(cat "$LOG")" "restore_ok=removed" "M28 the rollback log records no removal"
 assert_contains "$(cat "$LOG")" "restore_ok=kept" "M28 the rollback records that the kernel rules were kept"
+assert_contains "$(cat "$STATE/data/qos.error")" "the download limit is not in place" "M28 qos.error names the direction that is not in place"
 assert_contains "$(cat "$LOG")" "192.168.43.9" "M28 the rollback log names the malformed row"
 doc=$(run_script doctor.sh 2>&1 || true)
 assert_contains "$doc" "192.168.43.9" "M28 doctor names the malformed row"
@@ -756,15 +757,20 @@ assert_eq "$st" "kept" "M32 a download root at a rate tc can honour reads kept"
 # The read-only assertions below cannot pass on absence: a command that
 # does nothing changes nothing. First make sure the reader answers.
 m32_verdict=$(run_script qos_engine.sh kernel-state wlan1 2>&1 | tail -1 | cut -d" " -f1)
+m32_reader_ok=0
 case "$m32_verdict" in
-    kept|none|broken|unknown) pass "M32 the reader answers with a known verdict" ;;
+    kept|none|broken|unknown) pass "M32 the reader answers with a known verdict"; m32_reader_ok=1 ;;
     *) fail "M32 the reader did not answer with a known verdict: ${m32_verdict:-<empty>}" ;;
 esac
 printf 'class htb 1:1 root prio 0 rate garbage ceil garbage\n' > "$TC_STATE/classes.wlan1"
 st=$(run_script qos_engine.sh kernel-state wlan1 2>&1 | tail -1 | cut -d" " -f1)
-assert_eq "$st" "unknown" "M32 an unreadable root rate reads unknown, not broken"
-assert_contains "$(cat "$TC_STATE/qdisc.wlan1")" "htb" "M32 the reading is read-only"
-assert_contains "$(cat "$TC_STATE/classes.wlan1")" "rate garbage" "M32 the reading changes nothing in the kernel"
+if [ "$m32_reader_ok" = "1" ]; then
+    assert_eq "$st" "unknown" "M32 an unreadable root rate reads unknown, not broken"
+    assert_contains "$(cat "$TC_STATE/qdisc.wlan1")" "htb" "M32 the reading is read-only"
+    assert_contains "$(cat "$TC_STATE/classes.wlan1")" "rate garbage" "M32 the reading changes nothing in the kernel"
+else
+    fail "M32 the read-only assertions were skipped because the reader did not answer"
+fi
 printf 'class htb 1:1 root prio 0 rate 0Kbit ceil 0Kbit\n' > "$TC_STATE/classes.wlan1"
 st=$(run_script qos_engine.sh kernel-state wlan1 2>&1 | tail -1 | cut -d" " -f1)
 assert_eq "$st" "broken" "M32 a rate of zero is broken, not unknown"

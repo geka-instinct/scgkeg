@@ -636,6 +636,15 @@ assert_eq "$(grep -c "pref $up9_prio" "$TC_STATE/ingressfilters.wlan1")" "2" "M2
 assert_eq "$(grep -cE "filter del .*pref $up9_prio" "$TC_STATE/calls" 2>/dev/null || true)" "0" "M25 the repair never deletes the pref the cap lives on"
 assert_not_contains "$(cat "$SCGKEG_LOG_FILE")" "restored on IPv4 only" "M25 the repair does not report IPv4-only coverage when the v6 sibling came back"
 
+# --- the IPv6 summary follows the coverage lines above it -----------------
+# It said "every known global IPv6 address belongs to a limited device" while
+# the line above said PARTIAL: covered, when it is not.
+grep -v "protocol ipv6" "$TC_STATE/filters.wlan1" > "$TC_STATE/f.new" 2>/dev/null; mv "$TC_STATE/f.new" "$TC_STATE/filters.wlan1"
+out=$(run_script qos_engine.sh status 2>&1)
+assert_contains "$out" "IPv6 coverage" "the per-device coverage line is present"
+assert_not_contains "$out" "belongs to a limited device and is shaped" "the summary does not claim shaping when coverage is partial"
+assert_contains "$out" "coverage is PARTIAL" "the summary follows the coverage verdict"
+
 # --- one writer at a time --------------------------------------------
 mkdir -p "$STATE/run/state.lock"; printf '%s\n' "$$" > "$STATE/run/state.lock/pid"
 out=$(SCGKEG_LOCK_TIMEOUT=2; export SCGKEG_LOCK_TIMEOUT; run_script qos_engine.sh apply-global 512 wlan1 2>&1) && fail "a live lock did not block the apply" || pass "a live lock blocks a second writer"
