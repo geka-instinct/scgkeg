@@ -824,5 +824,26 @@ assert_eq "$(grep -c "0000:0006/128 police rate 128Kbit" "$TC_STATE/ingressfilte
 assert_eq "$(grep -c "0000:0006/128 police rate 512Kbit" "$TC_STATE/ingressfilters.wlan1")" "0" "M35 the drifted 512Kbit node is not left in place"
 assert_contains "$(cat "$LOG")" "restore_ok=1" "M35 a repaired v6 rate is a full restore"
 pass "M35: the v6 check reads the rate on the v6 side, per address"
+# --- M33: a restore that loses a recorded v6 download filter is partial ---
+# qos.devices.v6 is in the snapshot, but the live-check compared only the
+# IPv4 class, so a restore that could not put the v6 filter back still read
+# restore_ok=1. A recorded v6 filter is part of the previous policy: losing
+# it is partial, it names the device, and it never clears the IPv4 class.
+reset_env
+printf '192.168.43.5|aa:bb:cc:dd:ee:01|REACHABLE||\n2001:db8::5|aa:bb:cc:dd:ee:01|REACHABLE|wlan1|ipv6\n' > "$STATE/data/clients.snapshot"
+run_script qos_engine.sh apply-device 192.168.43.5 512 wlan1 >/dev/null 2>&1 || fail "M33 setup apply-device failed"
+assert_contains "$(cat "$TC_STATE/filters.wlan1")" "match ip6 dst 2001:0db8:0000:0000:0000:0000:0000:0005/128" "M33 the v6 download filter is installed"
+assert_contains "$(cat "$STATE/data/qos.devices.v6")" "2001:0db8:0000:0000:0000:0000:0000:0005" "M33 the v6 record is written"
+# The v6 filter is lost (a driver reset does this) and the kernel will not
+# take it back: the restore cannot put the recorded policy back in full.
+grep -v "match ip6 dst" "$TC_STATE/filters.wlan1" > "$TC_STATE/f.new" 2>/dev/null; mv "$TC_STATE/f.new" "$TC_STATE/filters.wlan1"
+: > "$TC_STATE/fail-ipv6"
+ping_seq pass pass fail fail pass
+run_script qos_engine.sh apply-device 192.168.43.6 256 wlan1 >/dev/null 2>&1 || true
+assert_not_contains "$(cat "$LOG")" "restore_ok=1" "M33 a restore that lost the v6 filter is not reported as full"
+assert_contains "$(cat "$LOG")" "restore_ok=partial" "M33 the restore is reported partial"
+assert_contains "$(cat "$LOG")" "192.168.43.5(download,v6)" "M33 the partial list names the device and the direction"
+assert_contains "$(cat "$TC_STATE/classes.wlan1")" "1:1" "M33 the IPv4 tree stays in place"
+pass "M33: a lost v6 download filter makes the restore partial, never full"
 
 finish

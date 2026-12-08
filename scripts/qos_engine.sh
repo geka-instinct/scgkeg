@@ -346,6 +346,13 @@ qos_live_snapshot_state() (
         global_state_ok "$snap_iface" "$snap_rate" || return 1
         if qos_snapshot_has qos.devices; then
             snap_devices=$(qos_snapshot_rows qos.devices)
+            # The device's recorded v6 download filters are part of the
+            # previous policy too. The snapshot carries them (qos.devices.v6)
+            # but the check compared only the IPv4 class, so a restore that
+            # could not put a v6 filter back still read as full. A missing
+            # v6 node is a coverage fact: partial, the device named, and the
+            # IPv4 class left exactly as it is.
+            snap_dev_v6=$(qos_snapshot_rows qos.devices.v6)
             # shellcheck disable=SC2086
             for dev_row in $snap_devices; do
                 dev_ip=${dev_row%%|*}; dev_rest=${dev_row#*|}
@@ -354,6 +361,10 @@ qos_live_snapshot_state() (
                 dev_if=${dev_rest%%|*}
                 [ -n "$dev_ip" ] || continue
                 device_state_ok "$dev_if" "$dev_ip" "$dev_class" "$dev_kbps" || return 1
+                for dev_v6 in $(printf '%s\n' "$snap_dev_v6" | "$SCGKEG_AWK" -F'|' -v c="$dev_class" -v f="$dev_if" '$3 == c && $4 == f && $1 != "" { print $1 }' 2>/dev/null); do
+                    scgkeg_filter_has_ip "$dev_if" "$SCGKEG_ROOT_HANDLE" "$dev_v6" "$dev_class" ipv6 || \
+                        st_v6_gap "$st_partial_file" "$dev_ip(download,v6)" || return 1
+                done
             done
         fi
     else
