@@ -46,6 +46,28 @@ assert_contains "$line" "256 kbit/s — unverified" "no probe: limit is unverifi
 assert_contains "$line" "run a speed test, then re-probe" "no probe: tells the user what to do next"
 assert_not_contains "$line" "enforced" "no probe: never claims enforcement"
 
+# --- the kernel read answers "is it in place", probe or not ----------------
+# The probe verdict says how much of the upload reaches the police. It does
+# not say whether a filter is installed, and neither does the policy file.
+# Both facts belong in the line, including on the unverified paths.
+line=$(up_line)
+assert_contains "$line" "the upload filter is in the kernel at pref 999" "no probe: the line also says the filter is in the kernel"
+: > "$TC_STATE/ingressfilters.wlan1"
+line=$(up_line)
+assert_contains "$line" "unverified" "no probe and no filter: still unverified"
+assert_contains "$line" "the kernel holds no upload filter at pref 999" "no probe and no filter: the line says the limit is not in place"
+run_script qos_engine.sh apply-global-up 256 wlan1 >/dev/null 2>&1
+
+# --- a filter at the wrong rate is not the recorded limit ------------------
+# Counting nodes at pref 999 without reading their rate made a node at any
+# rate read as "the limit is there".
+sed -i 's/police rate 256Kbit/police rate 512Kbit/' "$TC_STATE/ingressfilters.wlan1"
+write_probe enforced 90 900000 1000000 "wlan1|999|256|0" ""
+line=$(up_line)
+assert_not_contains "$line" "— enforced" "a kernel filter at another rate is never shown as enforced"
+assert_contains "$line" "512 kbit/s" "the line names the rate the kernel actually holds"
+sed -i 's/police rate 512Kbit/police rate 256Kbit/' "$TC_STATE/ingressfilters.wlan1"
+
 # --- enforced --------------------------------------------------------------
 write_probe enforced 90 900000 1000000 "wlan1|999|256|0" ""
 line=$(up_line)

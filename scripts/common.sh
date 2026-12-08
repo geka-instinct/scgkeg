@@ -1819,15 +1819,56 @@ scgkeg_upload_limit_line() {
             _ul_configured="$_ul_configured — IPv4 only: $_ul_only_count devices not limited on IPv6 ($_ul_only_names)"
         fi
     fi
+    # What the kernel holds is the first fact, and it is the one that answers
+    # "is the limit in place". The probe answers something else: how much of
+    # the upload actually reaches the police. Both belong in the line, on the
+    # unverified paths too — "unverified" alone left the user unable to tell
+    # a limit that is installed from one that is not. Read-only tc queries.
+    _ul_kernel_note=""
+    _ul_kernel_ok=0
+    _ul_kernel_missing=0
+    if [ -n "$_ul_kbps" ]; then
+        _ul_pref_now="$SCGKEG_INGRESS_GLOBAL_PRIO"
+        _ul_nodes=$(scgkeg_ingress_police_count "$_ul_iface" "$_ul_pref_now" ip 2>/dev/null || true)
+        case "$_ul_nodes" in
+            ''|*[!0-9]*)
+                _ul_kernel_note="the upload filter could not be read from the kernel; the recorded policy is not evidence that it is installed"
+                ;;
+            0)
+                _ul_kernel_missing=1
+                _ul_kernel_note="the kernel holds no upload filter at pref $_ul_pref_now, so the limit is not in place (the policy is still recorded and the next tick re-applies it)"
+                ;;
+            *)
+                _ul_rate_now=$(scgkeg_ingress_first_rate_kbit "$_ul_iface" "$_ul_pref_now" ip 2>/dev/null || true)
+                if [ -z "$_ul_rate_now" ]; then
+                    _ul_kernel_note="the upload filter at pref $_ul_pref_now could not be read from the kernel; the recorded policy is not evidence that it is installed"
+                elif [ "$_ul_rate_now" = "$_ul_kbps" ]; then
+                    _ul_kernel_ok=1
+                    _ul_kernel_note="the upload filter is in the kernel at pref $_ul_pref_now at the recorded rate"
+                else
+                    _ul_kernel_missing=1
+                    _ul_kernel_note="the kernel's upload filter at pref $_ul_pref_now is set to ${_ul_rate_now} kbit/s, not the recorded ${_ul_kbps} kbit/s, so the recorded limit is not the one in place"
+                fi
+                ;;
+        esac
+    fi
     if [ ! -f "$SCGKEG_DATA_DIR/offload.probe" ]; then
-        printf 'Upload limit: %s — unverified (no probe result yet — run a speed test, then re-probe)\n' "$_ul_configured"
+        if [ -n "$_ul_kernel_note" ]; then
+            printf 'Upload limit: %s — unverified (no probe result yet — run a speed test, then re-probe); %s\n' "$_ul_configured" "$_ul_kernel_note"
+        else
+            printf 'Upload limit: %s — unverified (no probe result yet — run a speed test, then re-probe)\n' "$_ul_configured"
+        fi
         return 0
     fi
     _ul_verdict=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" verdict 2>/dev/null || true)
     _ul_sig=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" signature 2>/dev/null || true)
     _ul_now_sig=$(scgkeg_probe_signature "$_ul_iface")
     if [ -n "$_ul_sig" ] && [ -n "$_ul_now_sig" ] && [ "$_ul_sig" != "$_ul_now_sig" ]; then
-        printf 'Upload limit: %s — unverified (stale probe result: the policy changed since the probe ran — re-probe pending)\n' "$_ul_configured"
+        if [ -n "$_ul_kernel_note" ]; then
+            printf 'Upload limit: %s — unverified (stale probe result: the policy changed since the probe ran — re-probe pending); %s\n' "$_ul_configured" "$_ul_kernel_note"
+        else
+            printf 'Upload limit: %s — unverified (stale probe result: the policy changed since the probe ran — re-probe pending)\n' "$_ul_configured"
+        fi
         return 0
     fi
     _ul_fraction=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" fraction_percent 2>/dev/null || true)
@@ -1838,25 +1879,16 @@ scgkeg_upload_limit_line() {
     _ul_dropped=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" police_dropped 2>/dev/null || true)
     _ul_pkts=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" police_pkts 2>/dev/null || true)
     # The probe verdict describes what was measured, not what is installed
-    # right now. A limit the kernel no longer holds is not enforced, whatever
-    # the probe said, and a limit that cannot be read is not evidence of
-    # anything. Read-only tc query.
-    if [ -n "$_ul_kbps" ]; then
-        _ul_pref_now="$SCGKEG_INGRESS_GLOBAL_PRIO"
-        _ul_nodes=$(scgkeg_ingress_police_count "$_ul_iface" "$_ul_pref_now" ip 2>/dev/null || true)
-        case "$_ul_nodes" in
-            ''|*[!0-9]*) _ul_kernel_state="unreadable" ;;
-            0) _ul_kernel_state="absent" ;;
-            *) _ul_kernel_state="present" ;;
-        esac
-        if [ "$_ul_kernel_state" = "unreadable" ]; then
-            printf 'Upload limit: %s — unconfirmed (the upload filter could not be read from the kernel; the recorded policy is not evidence that it is installed)\n' "$_ul_configured"
-            return 0
+    # right now. A limit the kernel does not hold at the recorded rate is not
+    # enforced, whatever the probe said; a limit that cannot be read is not
+    # evidence of anything.
+    if [ -n "$_ul_kbps" ] && [ "$_ul_kernel_ok" != "1" ]; then
+        if [ "$_ul_kernel_missing" = "1" ]; then
+            printf 'Upload limit: %s — NOT enforced: %s\n' "$_ul_configured" "$_ul_kernel_note"
+        else
+            printf 'Upload limit: %s — unconfirmed (%s)\n' "$_ul_configured" "$_ul_kernel_note"
         fi
-        if [ "$_ul_kernel_state" = "absent" ]; then
-            printf 'Upload limit: %s — NOT enforced: the kernel holds no upload filter at pref %s, so the limit is not in place (the policy is still recorded and the next tick re-applies it)\n' "$_ul_configured" "$_ul_pref_now"
-            return 0
-        fi
+        return 0
     fi
     _ul_ipv6=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" ipv6_caveat 2>/dev/null || true)
     _ul_ipv6_note=""
