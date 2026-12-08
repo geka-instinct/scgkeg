@@ -499,8 +499,16 @@ async function runDoctor() {
   }
 }
 
+// A section that has no pill of its own still belongs to one: the device page
+// is reached from the device list, so Devices stays marked while it is open.
+// Without that the page looks like it belongs to no section at all.
+export function tabForSection(name) {
+  return name === "device" ? "devices" : name;
+}
+
 function activateTab(name) {
-  document.querySelectorAll(".tab").forEach(tab => tab.classList.toggle("active", tab.dataset.tab === name));
+  const marked = tabForSection(name);
+  document.querySelectorAll(".tab").forEach(tab => tab.classList.toggle("active", tab.dataset.tab === marked));
   document.querySelectorAll("section").forEach(section => section.classList.toggle("active", section.id === name));
   if (name === "devices") { refreshDevices({ fresh: true }); refreshClients(); }
   if (name === "analytics") { refreshAnalytics(); refreshTrafficDevices(); }
@@ -929,10 +937,15 @@ function devicePage(record) {
   policyKv.className = "kv";
   policyKv.append(
     detailField("device.fields.downloadLimit", devicePolicyText(record)),
-    detailField("device.fields.uploadLimit", t("device.uploadNotReported")),
+    detailField("device.fields.uploadLimit", ""),
     detailField("device.fields.quota", deviceQuotaText(record))
   );
   policy.appendChild(policyKv);
+
+  const uploadFact = document.createElement("p");
+  uploadFact.className = "hint";
+  uploadFact.textContent = t("device.uploadNotReported");
+  policy.appendChild(uploadFact);
 
   const rate = document.createElement("input");
   rate.inputMode = "numeric";

@@ -382,6 +382,15 @@ resetBridgeState();
     check(/function devicePage\(record\)[\s\S]{0,2000}devicePolicyText\(record\)/.test(uiSource),
       "the device page renders the same record through the same helpers");
     contains(uiSource, "refreshDeviceDetail", "ui.js refreshes the live half of the device page");
+    // The device page has no pill of its own, so it has to keep its parent
+    // section marked or the bar shows nothing active while it is open.
+    check(typeof uiModule.tabForSection === "function", "ui.js exposes the section-to-tab mapping");
+    eq(uiModule.tabForSection("device"), "devices", "the device page keeps the Devices tab marked");
+    eq(uiModule.tabForSection("devices"), "devices", "the devices tab maps to itself");
+    eq(uiModule.tabForSection("raw"), "raw", "every other section maps to its own tab");
+    contains(uiSource, 'detailField("device.fields.uploadLimit", "")',
+      "the upload limit value slot is left empty rather than holding a sentence");
+    contains(uiSource, "uploadFact", "the reason the upload limit is empty is a note under the field");
     contains(pageHtml, 'id="deviceBody"', "index.html has the device detail section");
     contains(pageHtml, 'id="deviceBack"', "the device page can go back to the list");
     contains(uiSource, 't("device.uploadNotReported")',
