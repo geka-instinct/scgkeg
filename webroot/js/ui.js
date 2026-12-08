@@ -607,6 +607,19 @@ async function refreshClients() {
 }
 
 /* ---------- quotas: the configured allowance, and the raw usage line ---------- */
+// Usage costs one bridge call per quota, and refreshQuotas runs every time the
+// Quotas or Raw tab opens. A phone with thirty quotas would make thirty calls
+// on every tab switch, which feels broken even when every number is right. So
+// usage is read for a first page, and the page says how many of how many it is
+// showing, with the rest one button away.
+const QUOTA_USAGE_PAGE = 10;
+let quotaUsageLimit = QUOTA_USAGE_PAGE;
+
+export function usageSubsetNote(shown, total) {
+  if (!(total > shown)) return "";
+  return `showing usage for the first ${shown} of ${total} quotas`;
+}
+
 // quotas.sh list prints the config rows: mac|period|down_bytes|up_bytes|action|throttle_kbps|cycle_day
 // quotas.sh usage prints one line per device; it is shown verbatim rather than
 // sliced into columns, so no field is guessed.
@@ -618,7 +631,8 @@ async function refreshQuotas() {
       row[0], row[1], bytesCell(row[2]), bytesCell(row[3]), row[4], row[5], row[6]
     ]);
     const usageLines = [];
-    for (const row of rows) {
+    const page = rows.slice(0, quotaUsageLimit);
+    for (const row of page) {
       try {
         const usage = await api.quotaUsageRaw(row[0]);
         const text = String(usage.stdout || "").trim();
@@ -629,6 +643,13 @@ async function refreshQuotas() {
       }
     }
     setText("quotaUsageOut", usageLines.length ? usageLines.join("\n") : "no usage rows recorded yet");
+    const note = usageSubsetNote(page.length, rows.length);
+    setText("quotaUsageSubset", note || "usage for every quota");
+    const more = $("quotaUsageMore");
+    if (more) {
+      more.hidden = !note;
+      more.textContent = note ? `Show usage for all ${rows.length}` : "";
+    }
     setAge("quotaReadAt", Date.now());
   } catch (error) {
     fillTable("quotaRows", [], error.message || UNKNOWN, 7, row => row);
@@ -675,6 +696,10 @@ function bind() {
 
   $("refreshClients")?.addEventListener("click", refreshClients);
   $("refreshQuotas")?.addEventListener("click", refreshQuotas);
+  $("quotaUsageMore")?.addEventListener("click", () => {
+    quotaUsageLimit = Number.POSITIVE_INFINITY;
+    refreshQuotas();
+  });
   $("refreshEnvironment")?.addEventListener("click", refreshEnvironment);
   $("refreshLog")?.addEventListener("click", refreshAdmin);
 
