@@ -235,6 +235,25 @@
     </div>
 
     <div class="card spaced">
+      <h2 data-i18n="diag.failOpenTitle">Fail open</h2>
+      <p class="hint" data-i18n="diag.failOpenHint">Removes the filtering this module applied, so traffic flows again, unfiltered, until a policy is applied again.</p>
+      <div class="row">
+        <button id="failOpenButton" type="button" class="danger" data-i18n="diag.failOpenButton">Fail open…</button>
+      </div>
+    </div>
+
+    <div id="failOpenDialog" class="modal" hidden role="dialog" aria-modal="true" aria-labelledby="failOpenTitle">
+      <div class="modal-card">
+        <h2 id="failOpenTitle" data-i18n="failOpen.title">Fail open?</h2>
+        <p data-i18n="failOpen.body">This removes the filtering the module applied, so traffic flows again with nothing policing it. Per-device limits and quotas stop being enforced until you apply a policy again.</p>
+        <div class="row">
+          <button id="failOpenConfirm" type="button" class="danger" data-i18n="failOpen.confirm">Fail open</button>
+          <button id="failOpenCancel" type="button" data-i18n="common.cancel">Cancel</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="card spaced">
       <h2 data-i18n="diag.settingsTitle">Service settings</h2>
       <div class="row">
         <label for="interval" data-i18n="diag.intervalLabel">Service interval (seconds)</label>

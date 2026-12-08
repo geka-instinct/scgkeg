@@ -409,6 +409,15 @@ resetBridgeState();
     check(!/runJob\([^)]*datapath_probe/.test(uiSource),
       "the probe report is a read, never dispatched as a job");
 
+    // --- fail open asks before it runs ------------------------------------
+    contains(pageHtml, 'id="failOpenDialog"', "index.html carries the fail-open dialog");
+    contains(pageHtml, 'id="failOpenButton"', "index.html carries the fail-open button");
+    check(!/\$\("failOpenButton"\)\?\.addEventListener\("click", async/.test(uiSource),
+      "the fail-open button does not dispatch the job itself");
+    contains(uiSource, 'runJob(t("job.failingOpen"), "qos_engine.sh", ["fail-open"])',
+      "fail-open is dispatched from the confirm handler");
+    contains(uiSource, 'failOpenDialog.hidden = false', "the button opens the dialog");
+
     // --- maintenance is printed, never dispatched -------------------------
     contains(pageHtml, 'id="maintenanceList"', "index.html has the maintenance list");
     for (const verb of ["cleanup", "emergency-cleanup", "rollback-sweep", "prune", "init", "repair", "migrate"]) {

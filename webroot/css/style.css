@@ -256,6 +256,12 @@ section.active { display: block; }
 .maint { border-top: 1px solid var(--line); padding-top: 10px; }
 .maint-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .maint-head > strong { font-size: 14px; }
+/* Fail open is the one action that must be read before it runs, so it asks
+   through a dialog rather than a button that fires on the first tap. */
+.modal { position: fixed; inset: 0; z-index: 50; display: flex; align-items: center; justify-content: center; padding: 16px; background: rgba(0, 0, 0, 0.62); }
+.modal[hidden] { display: none; }
+.modal-card { width: 100%; max-width: 360px; padding: 16px; border: 1px solid var(--line); border-radius: 14px; background: var(--panel-raised); }
+.modal-card > h2 { margin-top: 0; }
 .maint-cmd { margin: 6px 0 0; padding: 8px; overflow-x: auto; font-size: 12px; direction: ltr; text-align: start; }
 .row > label { min-width: 130px; color: var(--muted); }
 input[type=number], #rate, #interval { width: 140px; }

@@ -1412,6 +1412,38 @@ function bind() {
     ["readCounters", () => api.deviceCounters(currentIface)],
     ["readDatapathProbe", () => api.datapathProbeReport()]
   ];
+  // Fail open is the one action that must be read before it runs: the button
+  // only opens the dialog, and the job is dispatched from the confirm button.
+  const failOpenDialog = $("failOpenDialog");
+  const closeFailOpen = () => {
+    if (failOpenDialog) failOpenDialog.hidden = true;
+  };
+  $("failOpenButton")?.addEventListener("click", () => {
+    if (!failOpenDialog) return;
+    failOpenDialog.hidden = false;
+    $("failOpenConfirm")?.focus();
+  });
+  $("failOpenCancel")?.addEventListener("click", closeFailOpen);
+  failOpenDialog?.addEventListener("click", event => {
+    if (event.target === failOpenDialog) closeFailOpen();
+  });
+  document.addEventListener?.("keydown", event => {
+    if (event.key === "Escape" && failOpenDialog && !failOpenDialog.hidden) closeFailOpen();
+  });
+  $("failOpenConfirm")?.addEventListener("click", async event => {
+    const button = event.currentTarget;
+    try {
+      busy(button, true);
+      notice(await runJob(t("job.failingOpen"), "qos_engine.sh", ["fail-open"]), "ok");
+      closeFailOpen();
+      await refreshStatus({ fresh: false });
+    } catch (error) {
+      noticeError(error);
+    } finally {
+      busy(button, false);
+    }
+  });
+
   safeReads.forEach(([id, call]) => {
     $(id)?.addEventListener("click", async event => {
       const button = event.currentTarget;
