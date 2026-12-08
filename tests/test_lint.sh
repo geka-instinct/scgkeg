@@ -112,13 +112,26 @@ fi
 # An undefined helper is an empty value at runtime, not an error: the
 # download-root state read called scgkeg_class_rate_kbit for a whole
 # release cycle and silently read every healthy kernel as broken.
+# Scope: every shell file in the repo, not just scripts/ and the root —
+# a helper called from a subdirectory or from tests/ was invisible.
+repo_sh_files=$(find "$PROJECT_ROOT" -name '*.sh' -not -path '*/.git/*' 2>/dev/null | sort)
 undefined_helpers=$(
-    grep -ohE '(^|[[:space:];&|(])scgkeg_[a-z0-9_]+([[:space:]]|$)' "$PROJECT_ROOT"/scripts/*.sh "$PROJECT_ROOT"/*.sh 2>/dev/null | grep -oE 'scgkeg_[a-z0-9_]+' | sort -u |
+    printf '%s\n' "$repo_sh_files" | while read -r f; do
+        [ -n "$f" ] || continue
+        grep -ohE '(^|[[:space:];&|(])scgkeg_[a-z0-9_]+([[:space:]]|$)' "$f" 2>/dev/null
+    done | grep -oE 'scgkeg_[a-z0-9_]+' | sort -u |
     while read -r fn; do
         [ -n "$fn" ] || continue
-        grep -qE "^[[:space:]]*${fn}[[:space:]]*\(\)" "$PROJECT_ROOT"/scripts/*.sh "$PROJECT_ROOT"/*.sh 2>/dev/null || printf '%s\n' "$fn"
+        printf '%s\n' "$repo_sh_files" | while read -r f; do
+            [ -n "$f" ] || continue
+            grep -qE "^[[:space:]]*${fn}[[:space:]]*\(\)" "$f" 2>/dev/null && printf 'defined\n'
+        done | grep -q defined || printf '%s\n' "$fn"
     done
 )
+# Known gaps, deliberately not chased: a helper called through eval, and a
+# file that calls a helper defined elsewhere without sourcing that file
+# (the definition check above does not prove the call site can reach it).
+
 assert_eq "$undefined_helpers" "" "every scgkeg_* helper that is called is defined somewhere in the repo"
 
 finish
