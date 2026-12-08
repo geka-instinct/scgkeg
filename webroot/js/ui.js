@@ -234,7 +234,10 @@ async function refreshDashboard() {
   }
 }
 
-function deviceRow(row) {
+// Column names come from the devices table's own header, the same source
+// fillTable reads, so renaming a column cannot leave the stacked phone
+// layout labelling values with a name the table no longer shows.
+function deviceRow(row, labels = []) {
   const [id, ip, mac, state, iface, policy, quota, lastSeen, timer, vendor, name, badge] = row;
   const tr = document.createElement("tr");
   if (state === "offline") tr.className = "offline";
@@ -245,7 +248,7 @@ function deviceRow(row) {
   // is labelled as such and never guessed, and the model is only the DHCP
   // name (a guess), never the codename.
   const deviceCell = document.createElement("td");
-  deviceCell.dataset.label = "Device";
+  deviceCell.dataset.label = labels[0] || "";
   deviceCell.textContent = orUnknown(id);
   const identityParts = [];
   if (vendor && vendor !== "Unknown") identityParts.push(vendor);
@@ -259,9 +262,9 @@ function deviceRow(row) {
 
   const stateText = state === "offline" ? `offline · last seen ${relativeTime(lastSeen)}` : state;
   const cells = [deviceCell];
-  [["IP", ip], ["MAC", mac], ["State", stateText], ["Interface", iface], ["Limit", shownPolicy]].forEach(([label, value]) => {
+  [ip, mac, stateText, iface, shownPolicy].forEach((value, index) => {
     const td = document.createElement("td");
-    td.dataset.label = label;
+    td.dataset.label = labels[index + 1] || "";
     td.textContent = orUnknown(value);
     cells.push(td);
   });
@@ -269,14 +272,14 @@ function deviceRow(row) {
   // the page used to drop it on the floor. Empty means no quota is set, which
   // is a fact, not a missing reading.
   const quotaCell = document.createElement("td");
-  quotaCell.dataset.label = "Quota";
+  quotaCell.dataset.label = labels[6] || "";
   const quotaText = String(quota ?? "").trim();
   quotaCell.textContent = !quotaText || quotaText === "-" || quotaText === "none" ? "no quota" : quotaText;
   cells.push(quotaCell);
   // The timer cell is filled by the backend once; the countdown ticker takes
   // it over below (refreshDevices registers it from timers.sh list).
   const timerCell = document.createElement("td");
-  timerCell.dataset.label = "Timer";
+  timerCell.dataset.label = labels[7] || "";
   const timerText = String(timer ?? "").trim();
   timerCell.textContent = !timerText || timerText === "-" ? "no timer" : timerText;
   cells.push(timerCell);
@@ -286,7 +289,7 @@ function deviceRow(row) {
 
   const action = document.createElement("td");
   action.className = "actions";
-  action.dataset.label = "Action";
+  action.dataset.label = labels[8] || "";
   const input = document.createElement("input");
   input.placeholder = "512 or 1M";
   input.inputMode = "numeric";
@@ -387,7 +390,8 @@ async function refreshDevices({ fresh = false } = {}) {
     const records = rows.slice(1);
     const live = records.filter(row => row[3] !== "offline");
     const offline = records.filter(row => row[3] === "offline");
-    const rendered = [...live, ...offline].map(row => deviceRow(row));
+    const labels = tableLabels(body);
+    const rendered = [...live, ...offline].map(row => deviceRow(row, labels));
     rendered.forEach(tr => body.appendChild(tr));
     // Device countdowns tick live from timers.sh list (one cheap read);
     // the backend list only prints the remaining time at fetch time.

@@ -352,6 +352,7 @@ resetBridgeState();
     contains(pageHtml, 'id="trafficDeviceRows"', "index.html: the per-device traffic table exists");
     contains(pageHtml, 'id="envRows"', "index.html: the environment table exists");
     contains(uiSource, "dataset.label", "ui.js: every table cell carries its column name for the stacked phone layout");
+    check(!/dataset\.label = "/.test(uiSource), "ui.js: column labels come from the table header, not a second hard-coded list");
     contains(cssSource, "@media (max-width: 640px)", "style.css: the phone layout has its own breakpoint");
     contains(cssSource, "attr(data-label)", "style.css: the stacked layout names each value from the cell label");
     contains(cssSource, ".tabs { flex-wrap: wrap", "style.css: the tab bar wraps on a phone instead of hiding tabs");
