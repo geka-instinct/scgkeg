@@ -753,6 +753,13 @@ printf 'class htb 1:1 root prio 0 rate 512Kbit ceil 512Kbit\n' > "$TC_STATE/clas
 printf 'iface=wlan1\nroot=1:\nkind=htb\n' > "$STATE/data/qos.owner"
 st=$(run_script qos_engine.sh kernel-state wlan1 2>&1 | tail -1 | cut -d" " -f1)
 assert_eq "$st" "kept" "M32 a download root at a rate tc can honour reads kept"
+# The read-only assertions below cannot pass on absence: a command that
+# does nothing changes nothing. First make sure the reader answers.
+m32_verdict=$(run_script qos_engine.sh kernel-state wlan1 2>&1 | tail -1 | cut -d" " -f1)
+case "$m32_verdict" in
+    kept|none|broken|unknown) pass "M32 the reader answers with a known verdict" ;;
+    *) fail "M32 the reader did not answer with a known verdict: ${m32_verdict:-<empty>}" ;;
+esac
 printf 'class htb 1:1 root prio 0 rate garbage ceil garbage\n' > "$TC_STATE/classes.wlan1"
 st=$(run_script qos_engine.sh kernel-state wlan1 2>&1 | tail -1 | cut -d" " -f1)
 assert_eq "$st" "unknown" "M32 an unreadable root rate reads unknown, not broken"

@@ -995,10 +995,12 @@ qos_rollback() (
             # restore. Rules are removed only when leaving them would break
             # the connection, and then the log and qos.error say the limit
             # was removed and why.
-            rb_kstate=$(qos_kernel_rules_state "$rb_iface" 2>/dev/null || printf 'broken\n')
-            rb_kstate=${rb_kstate%% *}
-            rb_kup=$(printf '%s' "$(qos_kernel_rules_state "$rb_iface" 2>/dev/null || true)" | "$SCGKEG_SED" -n 's/.*upload=\([a-z-]*\).*/\1/p')
-            rb_kdown=$(printf '%s' "$(qos_kernel_rules_state "$rb_iface" 2>/dev/null || true)" | "$SCGKEG_SED" -n 's/.*download=\([a-z-]*\).*/\1/p')
+            # One read, one verdict: a word assembled from three separate
+            # tc reads can describe a state that never existed.
+            rb_kread=$(qos_kernel_rules_state "$rb_iface" 2>/dev/null || printf 'broken\n')
+            rb_kstate=${rb_kread%% *}
+            rb_kup=$(printf '%s' "$rb_kread" | "$SCGKEG_SED" -n 's/.*upload=\([a-z-]*\).*/\1/p')
+            rb_kdown=$(printf '%s' "$rb_kread" | "$SCGKEG_SED" -n 's/.*download=\([a-z-]*\).*/\1/p')
             case "$rb_kstate" in
                 kept)
                     rb_restore_ok=kept
