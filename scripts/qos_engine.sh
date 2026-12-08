@@ -361,7 +361,19 @@ qos_live_snapshot_state() (
                 dev_if=${dev_rest%%|*}
                 [ -n "$dev_ip" ] || continue
                 device_state_ok "$dev_if" "$dev_ip" "$dev_class" "$dev_kbps" || return 1
-                for dev_v6 in $(printf '%s\n' "$snap_dev_v6" | "$SCGKEG_AWK" -F'|' -v c="$dev_class" -v f="$dev_if" '$3 == c && $4 == f && $1 != "" { print $1 }' 2>/dev/null); do
+                # The want-list cannot come from the record alone: a device
+                # that has a v6 address but no recorded v6 state is unknown
+                # coverage, not full, and the record cannot vouch for what
+                # it does not contain. The live MAC-to-IPv6 table (the same
+                # source the repair path uses) is consulted too. A device
+                # with no v6 address at all stays full: nothing to cover.
+                dev_mac=$(printf '%s\n' "$snap_dev_v6" | "$SCGKEG_AWK" -F'|' -v c="$dev_class" -v f="$dev_if" '$3 == c && $4 == f && $5 != "" { print $5; exit }' 2>/dev/null)
+                [ -n "$dev_mac" ] || dev_mac=$(bind_mac_for_ip "$dev_ip" 2>/dev/null || true)
+                dev_want=$(printf '%s\n' \
+                    "$(printf '%s\n' "$snap_dev_v6" | "$SCGKEG_AWK" -F'|' -v c="$dev_class" -v f="$dev_if" '$3 == c && $4 == f && $1 != "" { print $1 }' 2>/dev/null)" \
+                    "$(scgkeg_ipv6_addrs_for_mac "$dev_mac" 2>/dev/null || true)" | \
+                    "$SCGKEG_AWK" 'NF && !seen[$0]++' 2>/dev/null)
+                for dev_v6 in $dev_want; do
                     scgkeg_filter_has_ip "$dev_if" "$SCGKEG_ROOT_HANDLE" "$dev_v6" "$dev_class" ipv6 || \
                         st_v6_gap "$st_partial_file" "$dev_ip(download,v6)" || return 1
                 done

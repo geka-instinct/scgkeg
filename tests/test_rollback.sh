@@ -846,4 +846,25 @@ assert_contains "$(cat "$LOG")" "192.168.43.5(download,v6)" "M33 the partial lis
 assert_contains "$(cat "$TC_STATE/classes.wlan1")" "1:1" "M33 the IPv4 tree stays in place"
 pass "M33: a lost v6 download filter makes the restore partial, never full"
 
+# --- M34: a missing v6 record is unknown coverage, not full --------------
+# The live-check took its want-list from qos.devices.v6 alone, so an absent
+# or empty record section passed as full. A device that has a v6 address
+# but no recorded v6 state is unknown coverage: the record cannot vouch for
+# what it does not contain. The want-list comes from the live MAC-to-IPv6
+# table as well, the same source the repair path uses.
+reset_env
+printf '192.168.43.5|aa:bb:cc:dd:ee:01|REACHABLE||\n2001:db8::5|aa:bb:cc:dd:ee:01|REACHABLE|wlan1|ipv6\n' > "$STATE/data/clients.snapshot"
+run_script qos_engine.sh apply-device 192.168.43.5 512 wlan1 >/dev/null 2>&1 || fail "M34 setup apply-device failed"
+assert_contains "$(cat "$TC_STATE/filters.wlan1")" "match ip6 dst 2001:0db8:0000:0000:0000:0000:0000:0005/128" "M34 the v6 download filter is installed"
+# The record is gone (an old build never wrote it) and the filter is gone.
+rm -f "$STATE/data/qos.devices.v6"
+grep -v "match ip6 dst" "$TC_STATE/filters.wlan1" > "$TC_STATE/f.new" 2>/dev/null; mv "$TC_STATE/f.new" "$TC_STATE/filters.wlan1"
+: > "$TC_STATE/fail-ipv6"
+ping_seq pass pass fail fail pass
+run_script qos_engine.sh apply-device 192.168.43.6 256 wlan1 >/dev/null 2>&1 || true
+assert_not_contains "$(cat "$LOG")" "restore_ok=1" "M34 a missing v6 record does not read as a full restore"
+assert_contains "$(cat "$LOG")" "restore_ok=partial" "M34 the restore is reported partial"
+assert_contains "$(cat "$LOG")" "192.168.43.5(download,v6)" "M34 the partial list names the device"
+pass "M34: a missing v6 record is unknown coverage, never full"
+
 finish
