@@ -149,6 +149,11 @@ export default {
   "quotas.showAll": "Show usage for all {total}",
   "quotas.noUsageRows": "no usage rows recorded yet",
   "quotas.noUsageRow": "{mac}: no usage row (exit {code})",
+  "quotas.period.daily": "daily",
+  "quotas.period.weekly": "weekly",
+  "quotas.period.monthly": "monthly",
+  "quotas.action.throttle": "throttle",
+  "quotas.action.soft-block": "soft-block",
   "quotas.hint": "A quota is a byte allowance per period, not a rate. When a device passes its allowance the module applies the configured action (throttle to a rate, or soft-block). Per-device usage is printed verbatim by the backend in the Raw tab; it is not sliced into columns here, so no field is guessed.",
 
   // --- diagnostics ----------------------------------------------------

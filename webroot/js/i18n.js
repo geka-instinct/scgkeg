@@ -35,6 +35,18 @@ export function hasKey(key) {
   return Object.prototype.hasOwnProperty.call(DICTS[FALLBACK], key);
 }
 
+// Some script output is a word rather than an identifier: a quota period is
+// "daily", an action is "throttle". Those are words and belong in the
+// dictionary. Everything else the scripts print - device, generic,
+// permissive, KernelSU, a kernel version - is an identifier and is shown
+// verbatim, which is also what happens to any word this lookup does not know.
+export function enumLabel(group, value) {
+  const text = String(value ?? "").trim();
+  if (!text) return text;
+  const key = `${group}.${text}`;
+  return hasKey(key) ? t(key) : text;
+}
+
 function interpolate(text, params) {
   if (!params) return text;
   return String(text).replace(/\{(\w+)\}/g, (whole, name) =>
@@ -82,4 +94,4 @@ export function applyToDom(root) {
   if (document.documentElement) document.documentElement.setAttribute("lang", lang);
 }
 
-export default { t, tHtml, setLang, getLang, applyToDom, missingKeys, hasKey };
+export default { t, tHtml, setLang, getLang, applyToDom, missingKeys, hasKey, enumLabel };

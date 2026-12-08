@@ -230,5 +230,37 @@ check(i18n.t("common.apply") === en["common.apply"], "English renders its own st
 check(i18n.t("no.such.key.at.all") === "no.such.key.at.all",
   "an unknown key falls back to the key instead of printing undefined");
 
+// --- 8. word-like enum values are labelled, identifiers stay raw ---------
+// The scripts print a mix of words (a quota period, an action) and
+// identifiers (device, generic, permissive, KernelSU, a kernel version).
+// Only the words belong in a dictionary; anything the lookup does not know is
+// shown exactly as the script printed it, never guessed at.
+const quotasScript = readFileSync(join(projectRoot, "scripts/quotas.sh"), "utf8");
+const enumWords = [
+  ["quotas.period", "daily"], ["quotas.period", "weekly"], ["quotas.period", "monthly"],
+  ["quotas.action", "throttle"], ["quotas.action", "soft-block"]
+];
+for (const [group, word] of enumWords) {
+  const key = `${group}.${word}`;
+  check(Object.prototype.hasOwnProperty.call(en, key) && Object.prototype.hasOwnProperty.call(ar, key),
+    `the word "${word}" is translated in both languages`);
+  check(quotasScript.indexOf(word) !== -1,
+    `quotas.sh still emits "${word}", so the label is not dead`);
+}
+check(ui.indexOf('enumLabel("quotas.period"') !== -1 && ui.indexOf('enumLabel("quotas.action"') !== -1,
+  "the quotas table sends both columns through the word lookup");
+i18n.setLang("ar");
+check(i18n.enumLabel("quotas.period", "daily") === ar["quotas.period.daily"],
+  "an Arabic page labels the quota period");
+check(i18n.enumLabel("quotas.period", "fortnightly") === "fortnightly",
+  "a word the dictionary does not know is shown raw, not guessed");
+check(i18n.enumLabel("quotas.period", "device") === "device",
+  "an identifier is shown verbatim");
+check(i18n.enumLabel("quotas.period", "") === "",
+  "an empty value stays empty");
+i18n.setLang("en");
+check(i18n.enumLabel("quotas.action", "throttle") === en["quotas.action.throttle"],
+  "an English page labels the action");
+
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

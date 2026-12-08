@@ -151,6 +151,11 @@ export default {
   "quotas.showAll": "اعرض استخدام الكل ({total})",
   "quotas.noUsageRows": "لا صفوف استخدام مسجّلة بعد",
   "quotas.noUsageRow": "{mac}: لا صف استخدام (رمز الخروج {code})",
+  "quotas.period.daily": "يومية",
+  "quotas.period.weekly": "أسبوعية",
+  "quotas.period.monthly": "شهرية",
+  "quotas.action.throttle": "تخفيض السرعة",
+  "quotas.action.soft-block": "حجب بطيء",
   "quotas.hint": "الحصة مقدار بايتات لكل دورة، لا سرعة. وعندما يتجاوز الجهاز مسموحه يطبّق الموديول الإجراء المضبوط (تخفيض إلى سرعة، أو حجب بطيء). واستخدام كل جهاز يُطبع كما هو في تبويب الخام؛ ولا يُقسّم هنا إلى أعمدة حتى لا يُخمّن أي حقل.",
 
   // --- diagnostics ----------------------------------------------------

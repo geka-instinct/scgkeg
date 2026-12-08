@@ -9,7 +9,7 @@
 
 import api, { assertRate, assertDuration, parseJobStatus } from "./api.js";
 import { parseDaily, formatBytes, bindResponsive, redrawLast } from "./charts.js";
-import { t, setLang, applyToDom } from "./i18n.js";
+import { t, setLang, applyToDom, enumLabel } from "./i18n.js";
 
 const $ = id => document.getElementById(id);
 
@@ -683,7 +683,7 @@ async function refreshQuotas() {
     const list = await api.quotaList();
     const rows = String(list.stdout || "").trim().split(/\r?\n/).filter(Boolean).map(line => line.split("|"));
     fillTable("quotaRows", rows, list.ok ? t("quotas.empty") : t("common.notAvailable", { detail: orUnknown(list.stderr || list.code) }), 7, row => [
-      row[0], row[1], bytesCell(row[2]), bytesCell(row[3]), row[4], row[5], row[6]
+      row[0], enumLabel("quotas.period", row[1]), bytesCell(row[2]), bytesCell(row[3]), enumLabel("quotas.action", row[4]), row[5], row[6]
     ]);
     const usageLines = [];
     const page = rows.slice(0, quotaUsageLimit);
