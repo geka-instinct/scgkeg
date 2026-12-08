@@ -3697,9 +3697,14 @@ status() (
     if [ -n "$active" ] && scgkeg_iface_exists "$active" && [ -f "$BIND_FILE" ]; then
         strict_note=""
         scgkeg_strict_dual_stack && strict_note=" (Strict: not fully limited)"
+        # The worst verdict is taken across every device: resetting it inside
+        # the loop let a device with no IPv6 address (cov_state full) wipe what
+        # an earlier device reported, so the summary could say "every known
+        # global IPv6 address belongs to a limited device" under a line that
+        # said unsupported.
+        cov_worst=""
         for cov_mac in $("$SCGKEG_AWK" -F'|' '!seen[tolower($2)]++ { print tolower($2) }' "$BIND_FILE" 2>/dev/null); do
             cov_ip=$("$SCGKEG_AWK" -F'|' -v m="$cov_mac" 'tolower($2) == m && $1 == "down" { print $4; exit } tolower($2) == m { print $4; exit }' "$BIND_FILE" 2>/dev/null)
-            cov_worst=""
             cov_line=$(scgkeg_ipv6_coverage "$active" "$cov_mac" 2>/dev/null || printf 'unknown|')
             cov_state=${cov_line%%|*}; cov_addrs=${cov_line#*|}
             case "$cov_state" in

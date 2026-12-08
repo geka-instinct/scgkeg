@@ -604,7 +604,7 @@ check_ipv6() {
             cov_line=$(scgkeg_ipv6_coverage "$iface" "$cov_mac" 2>/dev/null || printf 'unknown|')
             printf '%s|%s\n' "$cov_mac" "$cov_line" >> "$tmp" 2>/dev/null || true
         done
-        covered=0; partial=0
+        covered=0; partial=0; unsupported=0; unknown=0
         while IFS='|' read -r cov_mac cov_state cov_addrs; do
             [ -n "$cov_mac" ] || continue
             case "$cov_state" in
@@ -617,14 +617,31 @@ check_ipv6() {
                         warn ipv6-unshaped "device $cov_mac is only partially limited: no IPv6 filter for $cov_addrs"
                     fi
                     ;;
+                unsupported)
+                    # The address exists and the kernel will not shape it: a
+                    # true line, never the "no client with a global IPv6
+                    # address seen" OK that used to print here.
+                    unsupported=$((unsupported + 1))
+                    if [ "$strict" = "1" ]; then
+                        bad ipv6-unsupported "device $cov_mac has a global IPv6 address this kernel cannot shape: tc rejects match ip6 filters (ipv6-unsupported), so its IPv6 traffic is unshaped (Strict Dual-Stack Enforcement: a device is never reported as fully limited while one protocol is unshaped)"
+                    else
+                        warn ipv6-unsupported "device $cov_mac has a global IPv6 address this kernel cannot shape: tc rejects match ip6 filters (ipv6-unsupported), so its IPv6 traffic is unshaped"
+                    fi
+                    ;;
+                unknown)
+                    unknown=$((unknown + 1))
+                    warn ipv6-unknown "device $cov_mac has a global IPv6 address and its IPv6 coverage could not be determined (the IPv6 probe did not answer), so its IPv6 traffic may be unshaped"
+                    ;;
             esac
         done < "$tmp"
         [ "$tmp" != "/dev/null" ] && "$SCGKEG_RM" -f "$tmp" 2>/dev/null
-        if [ "$partial" -eq 0 ] && [ "$covered" -gt 0 ]; then
+        if [ "$partial" -eq 0 ] && [ "$unsupported" -eq 0 ] && [ "$unknown" -eq 0 ] && [ "$covered" -gt 0 ]; then
             ok ipv6-shaped "every known global IPv6 address of a limited device is shaped (download shares one class with IPv4; upload is policed per protocol)"
             reported=1
         fi
-        [ "$partial" -gt 0 ] && reported=1
+        if [ "$partial" -gt 0 ] || [ "$unsupported" -gt 0 ] || [ "$unknown" -gt 0 ]; then
+            reported=1
+        fi
     fi
     # Clients with no policy at all: their IPv6 traffic is unshaped, and
     # the warning must name them. (A client whose policy covers its IPv6
@@ -639,7 +656,19 @@ check_ipv6() {
         warn ipv6-unshaped "IPv6 traffic is not shaped (limits are IPv4-only): $(printf '%s\n' "$v6" | "$SCGKEG_AWK" -F'|' '{ print $2 }' | "$SCGKEG_TR" '\n' ' ')"
         reported=1
     else
-        ok ipv6 "no client with a global IPv6 address seen (limits are IPv4-only)"
+        # A kernel that rejects IPv6 filters cannot shape IPv6 whatever the
+        # client list says, and the capability check above already said so:
+        # "no client with a global IPv6 address seen" here was a false OK in
+        # the same report that warned IPv6 traffic is unshaped.
+        cov_rc=0
+        if [ -n "$iface" ]; then
+            scgkeg_tc_ipv6 "$iface" 2>/dev/null || cov_rc=$?
+        fi
+        if [ "$cov_rc" = "1" ]; then
+            warn ipv6-unsupported "IPv6 traffic is not shaped: this kernel rejects IPv6 filters, so any global IPv6 address a client holds is unshaped (limits are IPv4-only)"
+        else
+            ok ipv6 "no client with a global IPv6 address seen (limits are IPv4-only)"
+        fi
         reported=1
     fi
     [ "$reported" = "1" ] || ok ipv6 "no client with a global IPv6 address seen"

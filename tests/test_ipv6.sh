@@ -111,6 +111,11 @@ assert_contains "$st" 'ipv6-unsupported' "status names the unsupported state dis
 doc=$(run_script doctor.sh 2>&1 || true)
 assert_contains "$doc" 'ipv6-unsupported' "the doctor reports ipv6-unsupported when the probe fails"
 assert_not_contains "$doc" 'ipv6-unshaped' "an unsupported kernel is not reported as unshaped"
+# The device has a global IPv6 address and the kernel will not shape it: the
+# old doctor printed "no client with a global IPv6 address seen" for this,
+# a false OK in the same report that said IPv6 traffic is unshaped.
+assert_not_contains "$doc" 'no client with a global IPv6 address seen' "an unsupported kernel is not reported as having no IPv6 client"
+assert_contains "$doc" 'has a global IPv6 address this kernel cannot shape' "the doctor says the address exists and cannot be shaped"
 export SCGKEG_TC_IPV6_OVERRIDE=1
 
 # (d) Repeated Apply Regression Test (mandatory): ten applies, then a rate
