@@ -108,4 +108,30 @@ else
     pass "workers handle both relative and absolute invocation"
 fi
 
+# --- every scgkeg_* helper that is called is defined ----------------------
+# An undefined helper is an empty value at runtime, not an error: the
+# download-root state read called scgkeg_class_rate_kbit for a whole
+# release cycle and silently read every healthy kernel as broken.
+# Scope: every shell file in the repo, not just scripts/ and the root —
+# a helper called from a subdirectory or from tests/ was invisible.
+repo_sh_files=$(find "$PROJECT_ROOT" -name '*.sh' -not -path '*/.git/*' 2>/dev/null | sort)
+undefined_helpers=$(
+    printf '%s\n' "$repo_sh_files" | while read -r f; do
+        [ -n "$f" ] || continue
+        grep -ohE '(^|[[:space:];&|(])scgkeg_[a-z0-9_]+([[:space:]]|$)' "$f" 2>/dev/null
+    done | grep -oE 'scgkeg_[a-z0-9_]+' | sort -u |
+    while read -r fn; do
+        [ -n "$fn" ] || continue
+        printf '%s\n' "$repo_sh_files" | while read -r f; do
+            [ -n "$f" ] || continue
+            grep -qE "^[[:space:]]*${fn}[[:space:]]*\(\)" "$f" 2>/dev/null && printf 'defined\n'
+        done | grep -q defined || printf '%s\n' "$fn"
+    done
+)
+# Known gaps, deliberately not chased: a helper called through eval, and a
+# file that calls a helper defined elsewhere without sourcing that file
+# (the definition check above does not prove the call site can reach it).
+
+assert_eq "$undefined_helpers" "" "every scgkeg_* helper that is called is defined somewhere in the repo"
+
 finish

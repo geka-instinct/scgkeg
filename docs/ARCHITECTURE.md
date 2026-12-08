@@ -226,7 +226,16 @@ so no timer record is cancelled or rewritten, then sweeps what the failed
 apply installed that the restore cannot reach (a root qdisc or police
 filter on an interface the previous policy does not cover; a class/filter
 for a device the snapshot has no record for — each deletion gated on proof
-the apply put it there). Files-first ordering matters: if the process dies
+the apply put it there). The sweep's device-filter deletions match exactly:
+`scgkeg_ingress_has_ip()` accepts the address as an exact field in either
+`tc` print form, constrained to the prio and the police block with the match
+offset checked, never by substring; steps 2 and 4 delete the whole pref,
+both protocols, and step 2 never deletes a filter the restore has just
+reinstalled from the snapshot. Fix #5's design assumed the sweep's step 4
+already covered a failed per-device upload apply that left an unrecorded
+filter; on-device that coverage did not exist, because the match was the
+substring `src <dotted>`, which never appears in a real `tc` listing.
+Files-first ordering matters: if the process dies
 mid-rollback, the next tick's reconcile converges toward the restored
 (previous) policy files, not the bad policy. A rollback that finds the
 live state still matches the snapshot (the apply was refused before any

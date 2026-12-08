@@ -685,6 +685,23 @@ scgkeg_egress_v6_del() (
     scgkeg_tc filter del dev "$iface" parent "$SCGKEG_ROOT_HANDLE" protocol ipv6 prio "$prio" u32 match ip6 dst "$address"/128 2>/dev/null || true
 )
 
+# Delete one IPv4 filter by address. Same reasoning as the v6 delete below:
+# the delete names the protocol and the match, never just the pref. Whether a
+# pref-scoped `filter del` takes both protocols is unestablished on real
+# kernels (feasibility Q3), so a repair that used it would delete the
+# device's IPv6 siblings — and empty the pref for a moment — on every cycle.
+scgkeg_ingress_v4_del() (
+    iface="$1"
+    prio="$2"
+    address="$3"
+    scgkeg_valid_iface "$iface" || return 1
+    scgkeg_valid_uint "$prio" || return 1
+    scgkeg_valid_ipv4 "$address" || return 1
+    scgkeg_set_ingress_parent "$iface"
+    # shellcheck disable=SC2086
+    scgkeg_tc filter del dev "$iface" $SCGKEG_INGRESS_PARENT protocol ip pref "$prio" u32 match ip src "$address"/32 2>/dev/null || true
+)
+
 scgkeg_ingress_v6_del() (
     iface="$1"
     prio="$2"
@@ -1189,6 +1206,43 @@ scgkeg_ingress_has_ip6() {
         END { exit found ? 0 : 1 }'
 }
 
+# True when a police node at PRIO on IFACE, protocol PROTO, matches
+# ADDRESS (an IPv4 address for `ip`, an IPv6 address for `ipv6`).
+# Existence only — no count, no rate: the sweep must delete a node whose
+# rate may be wrong (that is why verification failed) and whose count may
+# be 2 (a duplicate survived the pre-delete), so a `= 1` assertion would
+# be the wrong gate here. Replaces the substring match the sweep used
+# (external P1-5): `tc` prints a u32 match as hex unless -p is on, so
+# `src <dotted>` never appears in a real listing, and as a substring
+# `src 10.0.0.1` also matches 10.0.0.10 and 10.0.0.100. Both print forms
+# are accepted as exact fields, constrained to the prio and the police
+# block, with the match offset checked (at 12 = IPv4 src).
+scgkeg_ingress_has_ip() (
+    has_iface="$1"
+    has_prio="$2"
+    has_addr="$3"
+    has_proto="${4:-ip}"
+    scgkeg_valid_iface "$has_iface" || return 1
+    scgkeg_valid_uint "$has_prio" || return 1
+    if [ "$has_proto" = "ipv6" ]; then
+        scgkeg_ingress_has_ip6 "$has_iface" "$has_prio" "$has_addr" 2>/dev/null
+        return $?
+    fi
+    scgkeg_valid_ipv4 "$has_addr" 2>/dev/null || return 1
+    has_hex=$(scgkeg_ipv4_hex "$has_addr" 2>/dev/null) || return 1
+    scgkeg_ingress_listing "$has_iface" 2>/dev/null | "$SCGKEG_AWK" -v want="$has_prio" -v addr="$has_addr" -v hex="$has_hex" '
+        /^filter / { cur = ""; pr = ""; matched = 0
+            for (i = 1; i <= NF; i++) { if ($i == "pref" || $i == "prio") cur = $(i + 1); if ($i == "protocol") pr = $(i + 1) } }
+        # Pretty form: `match ip src <addr>/32` (only with -p; never seen
+        # on-device today, accepted so the check stays correct if a
+        # listing ever prints it).
+        $1 == "match" && $2 == "ip" && $3 == "src" && $4 == addr "/32" { matched = 1 }
+        # Hex form: `  match <hex>/ffffffff at 12` (the real print form).
+        $1 == "match" && $3 == "at" && $4 == 12 && tolower($2) == hex "/ffffffff" { matched = 1 }
+        /police/ && cur == want && pr == "ip" && matched { found = 1 }
+        END { exit found ? 0 : 1 }'
+)
+
 # Coverage of one MAC's IPv6 addresses. Prints one line:
 #   state|uncovered-addresses (space separated, empty when none)
 #   full         every known global IPv6 address of the MAC is covered by
@@ -1316,6 +1370,17 @@ scgkeg_rate_field_kbit() {
     printf '%s\n' "${1:-}" | "$SCGKEG_AWK" '{
         for (i = 1; i < NF; i++) if ($i == "rate") { print $(i + 1); exit }
     }'
+}
+
+# The rate field of a class record, in kbit/s (as a number), read from tc.
+# Nothing when the class is not in the kernel. Display and verification
+# helper: it never installs anything.
+scgkeg_class_rate_kbit() {
+    rate_iface="${1:-}"
+    rate_id="${2:-}"
+    line=$(scgkeg_class_line "$rate_iface" "$rate_id" 2>/dev/null) || return 1
+    [ -n "$line" ] || return 1
+    scgkeg_rate_text_kbit "$(scgkeg_rate_field_kbit "$line")" 2>/dev/null
 }
 
 scgkeg_class_rate_ok() {
@@ -1510,6 +1575,41 @@ scgkeg_ingress_police_count_for_ip() {
         END { print n + 0 }'
 }
 
+# Rate in kbit of the ingress police node that matches this exact address at
+# this prio. The pref-wide "first rate" is wrong for a device holding two IPv6
+# addresses: it reports whichever node sits first in the listing, so a node
+# whose rate drifted on the second address reads clean and the rollback says
+# "restored" for a filter that no longer carries the recorded rate.
+scgkeg_ingress_rate_for_ip() {
+    rate_iface="$1"
+    rate_prio="$2"
+    rate_address="$3"
+    rate_proto="${4:-ipv6}"
+    scgkeg_valid_iface "$rate_iface" || return 1
+    scgkeg_valid_uint "$rate_prio" || return 1
+    rate_address=${rate_address%/128}
+    rate_address=$(scgkeg_ipv6_expand "$rate_address" 2>/dev/null) || return 1
+    text=$(scgkeg_ingress_listing "$rate_iface" 2>/dev/null | "$SCGKEG_AWK" -v want="$rate_prio" -v proto="$rate_proto" -v addr="$rate_address" '
+        function pad6(x) { x = tolower(x); gsub(/^0+/, "", x); if (x == "") x = "0"; while (length(x) < 4) x = "0" x; return x }
+        function expand6(a,   i, left, right, lg, rg, miss, out, L, R, k, n) { sub(/\/.*$/, "", a); a = tolower(a); i = index(a, "::"); if (i == 0) { n = split(a, L, ":"); out = ""; for (k = 1; k <= n; k++) out = out pad6(L[k]) (k < n ? ":" : ""); return out } left = substr(a, 1, i - 1); right = substr(a, i + 2); lg = (left == "" ? 0 : split(left, L, ":")); rg = (right == "" ? 0 : split(right, R, ":")); miss = 8 - lg - rg; out = ""; for (k = 1; k <= lg; k++) out = out pad6(L[k]) ":"; for (k = 1; k <= miss; k++) out = out "0000:"; for (k = 1; k <= rg; k++) out = out pad6(R[k]) (k < rg ? ":" : ""); return out }
+        BEGIN { split(addr, g, ":"); w1 = g[1] g[2]; w2 = g[3] g[4]; w3 = g[5] g[6]; w4 = g[7] g[8] }
+        /^filter / { cur = ""; pr = ""; matched = 0; h8 = 0; h12 = 0; h16 = 0; h20 = 0
+            for (i = 1; i <= NF; i++) { if ($i == "pref" || $i == "prio") cur = $(i + 1); if ($i == "protocol") pr = $(i + 1) } }
+        $1 == "match" && $2 == "ip6" && $3 == "src" && expand6($4) == addr { matched = 1 }
+        $1 == "match" && $3 == "at" && ($4 == 8 || $4 == 12 || $4 == 16 || $4 == 20) {
+            w = tolower($2); sub(/\/.*$/, "", w)
+            if ($4 == 8 && w == w1) h8 = 1
+            if ($4 == 12 && w == w2) h12 = 1
+            if ($4 == 16 && w == w3) h16 = 1
+            if ($4 == 20 && w == w4) h20 = 1
+        }
+        /police/ && /rate/ && cur == want && pr == proto && (matched || (h8 && h12 && h16 && h20)) {
+            for (i = 1; i < NF; i++) if ($i == "rate") { print $(i + 1); exit }
+        }')
+    [ -n "$text" ] || return 1
+    scgkeg_rate_text_kbit "$text"
+}
+
 # Number of filter nodes at one pref on the egress root of IFACE, for one
 # protocol (third argument, default `ip`). A node line carries a flowid;
 # the chain header and the hash-table header do not.
@@ -1691,6 +1791,41 @@ scgkeg_let_through() {
 #   bypassed / partial      Upload limit: 256 kbit/s — NOT enforced (bypassed): ...
 #   inconclusive / no probe / stale
 #                           Upload limit: 256 kbit/s — unverified (...)
+# Devices whose upload limit is IPv4-only: they carry a recorded upload
+# limit, their MAC has a global IPv6 address on the hotspot, and the v6
+# filter for that address is not in the ingress tree. One "ip|reason" per
+# line, in record order. Read-only on purpose: this feeds a status line the
+# WebUI renders often, so it must not install anything (the capability
+# probe installs and removes a filter, so it is only consulted when its
+# answer is already cached in this process). A device with no v6 address is
+# not listed: there is nothing to limit.
+scgkeg_upload_ipv4_only() {
+    _uo_iface="${1:-}"
+    _uo_file="$SCGKEG_DATA_DIR/qos.devices.up"
+    [ -f "$_uo_file" ] || return 0
+    while IFS='|' read -r _uo_ip _uo_kbps _uo_prio _uo_if _uo_ts; do
+        [ -n "$_uo_ip" ] || continue
+        [ -n "$_uo_prio" ] || continue
+        [ -n "$_uo_if" ] || _uo_if="$_uo_iface"
+        [ -n "$_uo_if" ] || continue
+        _uo_mac=$("$SCGKEG_AWK" -F'|' -v ip="$_uo_ip" '$1 == ip && $2 ~ /:/ { print tolower($2); exit }' "$SCGKEG_DATA_DIR/clients.snapshot" 2>/dev/null || true)
+        [ -n "$_uo_mac" ] || continue
+        _uo_addrs=$(scgkeg_ipv6_addrs_for_mac "$_uo_mac" 2>/dev/null || true)
+        [ -n "$_uo_addrs" ] || continue
+        _uo_missing=0
+        for _uo_addr in $_uo_addrs; do
+            scgkeg_ingress_has_ip6 "$_uo_if" "$_uo_prio" "$_uo_addr" 2>/dev/null || _uo_missing=1
+        done
+        [ "$_uo_missing" = "1" ] || continue
+        case "${SCGKEG_TC_IPV6:-}" in
+            0) _uo_why="this kernel rejects IPv6 filters" ;;
+            *) _uo_why="no IPv6 filter installed" ;;
+        esac
+        printf '%s|%s\n' "$_uo_ip" "$_uo_why"
+    done < "$_uo_file"
+    return 0
+}
+
 scgkeg_upload_limit_line() {
     _ul_iface="${1:-}"
     if [ -z "$_ul_iface" ]; then
@@ -1711,15 +1846,75 @@ scgkeg_upload_limit_line() {
     else
         _ul_configured="<none> (per-device limits only)"
     fi
+    # A device whose limit is IPv4-only is a partial limit, and this line is
+    # the one place a user reads it: name the device (up to three) instead of
+    # leaving them to hunt. The line says what is true and no more.
+    _ul_ipv4_only=$(scgkeg_upload_ipv4_only "$_ul_iface" 2>/dev/null || true)
+    if [ -n "$_ul_ipv4_only" ]; then
+        _ul_only_count=$(printf '%s\n' "$_ul_ipv4_only" | "$SCGKEG_WC" -l | "$SCGKEG_TR" -d ' ')
+        [ -n "$_ul_only_count" ] || _ul_only_count=0
+        _ul_only_names=$(printf '%s\n' "$_ul_ipv4_only" | "$SCGKEG_HEAD" -n 3 | "$SCGKEG_AWK" -F'|' '!seen[$1]++ { if (n++) printf ", "; printf "%s", $1 } END { if (n) print "" }')
+        if [ "$_ul_only_count" = "1" ]; then
+            _ul_only_why=$(printf '%s\n' "$_ul_ipv4_only" | "$SCGKEG_AWK" -F'|' 'NR == 1 { print $2 }')
+            _ul_configured="$_ul_configured — IPv4 only: 1 device not limited on IPv6 ($_ul_only_names: $_ul_only_why)"
+        else
+            _ul_only_rest=$((_ul_only_count - 3))
+            if [ "$_ul_only_rest" -gt 0 ] 2>/dev/null; then
+                _ul_only_names="$_ul_only_names, +$_ul_only_rest more"
+            fi
+            _ul_configured="$_ul_configured — IPv4 only: $_ul_only_count devices not limited on IPv6 ($_ul_only_names)"
+        fi
+    fi
+    # What the kernel holds is the first fact, and it is the one that answers
+    # "is the limit in place". The probe answers something else: how much of
+    # the upload actually reaches the police. Both belong in the line, on the
+    # unverified paths too — "unverified" alone left the user unable to tell
+    # a limit that is installed from one that is not. Read-only tc queries.
+    _ul_kernel_note=""
+    _ul_kernel_ok=0
+    _ul_kernel_missing=0
+    if [ -n "$_ul_kbps" ]; then
+        _ul_pref_now="$SCGKEG_INGRESS_GLOBAL_PRIO"
+        _ul_nodes=$(scgkeg_ingress_police_count "$_ul_iface" "$_ul_pref_now" ip 2>/dev/null || true)
+        case "$_ul_nodes" in
+            ''|*[!0-9]*)
+                _ul_kernel_note="the upload filter could not be read from the kernel; the recorded policy is not evidence that it is installed"
+                ;;
+            0)
+                _ul_kernel_missing=1
+                _ul_kernel_note="the kernel holds no upload filter at pref $_ul_pref_now, so the limit is not in place (the policy is still recorded and the next tick re-applies it)"
+                ;;
+            *)
+                _ul_rate_now=$(scgkeg_ingress_first_rate_kbit "$_ul_iface" "$_ul_pref_now" ip 2>/dev/null || true)
+                if [ -z "$_ul_rate_now" ]; then
+                    _ul_kernel_note="the upload filter at pref $_ul_pref_now could not be read from the kernel; the recorded policy is not evidence that it is installed"
+                elif [ "$_ul_rate_now" = "$_ul_kbps" ]; then
+                    _ul_kernel_ok=1
+                    _ul_kernel_note="the upload filter is in the kernel at pref $_ul_pref_now at the recorded rate"
+                else
+                    _ul_kernel_missing=1
+                    _ul_kernel_note="the kernel's upload filter at pref $_ul_pref_now is set to ${_ul_rate_now} kbit/s, not the recorded ${_ul_kbps} kbit/s, so the recorded limit is not the one in place"
+                fi
+                ;;
+        esac
+    fi
     if [ ! -f "$SCGKEG_DATA_DIR/offload.probe" ]; then
-        printf 'Upload limit: %s — unverified (no probe result yet — run a speed test, then re-probe)\n' "$_ul_configured"
+        if [ -n "$_ul_kernel_note" ]; then
+            printf 'Upload limit: %s — unverified (no probe result yet — run a speed test, then re-probe); %s\n' "$_ul_configured" "$_ul_kernel_note"
+        else
+            printf 'Upload limit: %s — unverified (no probe result yet — run a speed test, then re-probe)\n' "$_ul_configured"
+        fi
         return 0
     fi
     _ul_verdict=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" verdict 2>/dev/null || true)
     _ul_sig=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" signature 2>/dev/null || true)
     _ul_now_sig=$(scgkeg_probe_signature "$_ul_iface")
     if [ -n "$_ul_sig" ] && [ -n "$_ul_now_sig" ] && [ "$_ul_sig" != "$_ul_now_sig" ]; then
-        printf 'Upload limit: %s — unverified (stale probe result: the policy changed since the probe ran — re-probe pending)\n' "$_ul_configured"
+        if [ -n "$_ul_kernel_note" ]; then
+            printf 'Upload limit: %s — unverified (stale probe result: the policy changed since the probe ran — re-probe pending); %s\n' "$_ul_configured" "$_ul_kernel_note"
+        else
+            printf 'Upload limit: %s — unverified (stale probe result: the policy changed since the probe ran — re-probe pending)\n' "$_ul_configured"
+        fi
         return 0
     fi
     _ul_fraction=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" fraction_percent 2>/dev/null || true)
@@ -1729,6 +1924,18 @@ scgkeg_upload_limit_line() {
     _ul_reason=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" reason 2>/dev/null || true)
     _ul_dropped=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" police_dropped 2>/dev/null || true)
     _ul_pkts=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" police_pkts 2>/dev/null || true)
+    # The probe verdict describes what was measured, not what is installed
+    # right now. A limit the kernel does not hold at the recorded rate is not
+    # enforced, whatever the probe said; a limit that cannot be read is not
+    # evidence of anything.
+    if [ -n "$_ul_kbps" ] && [ "$_ul_kernel_ok" != "1" ]; then
+        if [ "$_ul_kernel_missing" = "1" ]; then
+            printf 'Upload limit: %s — NOT enforced: %s\n' "$_ul_configured" "$_ul_kernel_note"
+        else
+            printf 'Upload limit: %s — unconfirmed (%s)\n' "$_ul_configured" "$_ul_kernel_note"
+        fi
+        return 0
+    fi
     _ul_ipv6=$(scgkeg_get_config "$SCGKEG_DATA_DIR/offload.probe" ipv6_caveat 2>/dev/null || true)
     _ul_ipv6_note=""
     if [ "$_ul_ipv6" = "1" ]; then

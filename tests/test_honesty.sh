@@ -46,6 +46,28 @@ assert_contains "$line" "256 kbit/s — unverified" "no probe: limit is unverifi
 assert_contains "$line" "run a speed test, then re-probe" "no probe: tells the user what to do next"
 assert_not_contains "$line" "enforced" "no probe: never claims enforcement"
 
+# --- the kernel read answers "is it in place", probe or not ----------------
+# The probe verdict says how much of the upload reaches the police. It does
+# not say whether a filter is installed, and neither does the policy file.
+# Both facts belong in the line, including on the unverified paths.
+line=$(up_line)
+assert_contains "$line" "the upload filter is in the kernel at pref 999" "no probe: the line also says the filter is in the kernel"
+: > "$TC_STATE/ingressfilters.wlan1"
+line=$(up_line)
+assert_contains "$line" "unverified" "no probe and no filter: still unverified"
+assert_contains "$line" "the kernel holds no upload filter at pref 999" "no probe and no filter: the line says the limit is not in place"
+run_script qos_engine.sh apply-global-up 256 wlan1 >/dev/null 2>&1
+
+# --- a filter at the wrong rate is not the recorded limit ------------------
+# Counting nodes at pref 999 without reading their rate made a node at any
+# rate read as "the limit is there".
+sed -i 's/police rate 256Kbit/police rate 512Kbit/' "$TC_STATE/ingressfilters.wlan1"
+write_probe enforced 90 900000 1000000 "wlan1|999|256|0" ""
+line=$(up_line)
+assert_not_contains "$line" "— enforced" "a kernel filter at another rate is never shown as enforced"
+assert_contains "$line" "512 kbit/s" "the line names the rate the kernel actually holds"
+sed -i 's/police rate 512Kbit/police rate 256Kbit/' "$TC_STATE/ingressfilters.wlan1"
+
 # --- enforced --------------------------------------------------------------
 write_probe enforced 90 900000 1000000 "wlan1|999|256|0" ""
 line=$(up_line)
@@ -147,5 +169,42 @@ assert_contains "$doc" "no upload limit installed — last probe verdict was enf
 rm -f "$D/offload.probe"
 doc=$(run_script doctor.sh 2>&1 || true)
 assert_contains "$doc" "OK   upload-probe: no probe result yet" "doctor no-probe: says so plainly"
+
+# --- a device whose limit is IPv4-only is named in the line ----------------
+# The status line said the limit was in place and said nothing about a device
+# that is only limited on IPv4: the user had to read tc to find out. The line
+# names the device (up to three, then counts the rest) and says why.
+printf '192.168.43.5|aa:bb:cc:dd:ee:01|REACHABLE||\n2001:db8::5|aa:bb:cc:dd:ee:01|REACHABLE|wlan1|ipv6\n' > "$D/clients.snapshot"
+run_script qos_engine.sh apply-device-up 192.168.43.5 128 wlan1 >/dev/null 2>&1
+grep -v "protocol ipv6" "$TC_STATE/ingressfilters.wlan1" > "$TC_STATE/if.new" 2>/dev/null; mv "$TC_STATE/if.new" "$TC_STATE/ingressfilters.wlan1"
+: > "$TC_STATE/fail-ipv6"
+line=$(up_line)
+assert_contains "$line" "IPv4 only: 1 device not limited on IPv6 (192.168.43.5: no IPv6 filter installed)" "one IPv4-only device: named, with the reason"
+for n in 6 7 8; do
+    printf '192.168.43.%s|aa:bb:cc:dd:ee:0%s|REACHABLE||\n2001:db8::%s|aa:bb:cc:dd:ee:0%s|REACHABLE|wlan1|ipv6\n' "$n" "$n" "$n" "$n" >> "$D/clients.snapshot"
+    run_script qos_engine.sh apply-device-up "192.168.43.$n" 128 wlan1 >/dev/null 2>&1
+done
+line=$(up_line)
+assert_contains "$line" "IPv4 only: 4 devices not limited on IPv6 (192.168.43.5, 192.168.43.6, 192.168.43.7, +1 more)" "four IPv4-only devices: three named, the rest counted"
+assert_not_contains "$line" "192.168.43.8:" "four devices: the fourth is counted, not named with a reason"
+rm -f "$TC_STATE/fail-ipv6"
+for n in 5 6 7 8; do run_script qos_engine.sh apply-device-up "192.168.43.$n" 128 wlan1 >/dev/null 2>&1; done
+line=$(up_line)
+assert_not_contains "$line" "IPv4 only" "fully covered: no IPv4-only segment"
+
+# --- a limit the kernel does not hold is not enforced ----------------------
+# The probe verdict describes what was measured once, not what is installed
+# now. With the probe still saying "enforced" and the kernel holding no
+# upload filter, the line used to print "enforced" over a device with no
+# limit. It now reads the kernel and says the limit is not in place.
+rm -f "$D/qos.devices.up" "$D/qos.devices.up.v6"
+run_script qos_engine.sh apply-global-up 256 wlan1 >/dev/null 2>&1
+write_probe enforced 90 900000 1000000 "wlan1|999|256|0" ""
+line=$(up_line)
+assert_contains "$line" "— enforced" "kernel holds the node: the probe verdict is shown"
+grep -v "protocol ip pref 999 " "$TC_STATE/ingressfilters.wlan1" > "$TC_STATE/if2.new" 2>/dev/null; mv "$TC_STATE/if2.new" "$TC_STATE/ingressfilters.wlan1"
+line=$(up_line)
+assert_not_contains "$line" "— enforced" "no node in the kernel: the line does not say enforced"
+assert_contains "$line" "NOT enforced: the kernel holds no upload filter at pref 999" "no node in the kernel: the line says the limit is not in place"
 
 finish

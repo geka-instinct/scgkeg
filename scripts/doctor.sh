@@ -596,7 +596,7 @@ check_ipv6() {
     # one protocol is unshaped.
     strict=0
     scgkeg_strict_dual_stack && strict=1
-    reported=0
+    cov_seen=0
     if [ -n "$iface" ] && [ -f "$SCGKEG_DATA_DIR/device.bind" ]; then
         tmp="$SCGKEG_RUN_DIR/doctor-ipv6.$$"
         : > "$tmp" 2>/dev/null || tmp=/dev/null
@@ -604,7 +604,7 @@ check_ipv6() {
             cov_line=$(scgkeg_ipv6_coverage "$iface" "$cov_mac" 2>/dev/null || printf 'unknown|')
             printf '%s|%s\n' "$cov_mac" "$cov_line" >> "$tmp" 2>/dev/null || true
         done
-        covered=0; partial=0
+        covered=0; partial=0; unsupported=0; unknown=0
         while IFS='|' read -r cov_mac cov_state cov_addrs; do
             [ -n "$cov_mac" ] || continue
             case "$cov_state" in
@@ -617,14 +617,28 @@ check_ipv6() {
                         warn ipv6-unshaped "device $cov_mac is only partially limited: no IPv6 filter for $cov_addrs"
                     fi
                     ;;
+                unsupported)
+                    # The address exists and the kernel will not shape it: a
+                    # true line, never the "no client with a global IPv6
+                    # address seen" OK that used to print here.
+                    unsupported=$((unsupported + 1))
+                    if [ "$strict" = "1" ]; then
+                        bad ipv6-unsupported "device $cov_mac has a global IPv6 address this kernel cannot shape: tc rejects match ip6 filters (ipv6-unsupported), so its IPv6 traffic is unshaped (Strict Dual-Stack Enforcement: a device is never reported as fully limited while one protocol is unshaped)"
+                    else
+                        warn ipv6-unsupported "device $cov_mac has a global IPv6 address this kernel cannot shape: tc rejects match ip6 filters (ipv6-unsupported), so its IPv6 traffic is unshaped"
+                    fi
+                    ;;
+                unknown)
+                    unknown=$((unknown + 1))
+                    warn ipv6-unknown "device $cov_mac has a global IPv6 address and its IPv6 coverage could not be determined (the IPv6 probe did not answer), so its IPv6 traffic may be unshaped"
+                    ;;
             esac
         done < "$tmp"
         [ "$tmp" != "/dev/null" ] && "$SCGKEG_RM" -f "$tmp" 2>/dev/null
-        if [ "$partial" -eq 0 ] && [ "$covered" -gt 0 ]; then
+        if [ "$partial" -eq 0 ] && [ "$unsupported" -eq 0 ] && [ "$unknown" -eq 0 ] && [ "$covered" -gt 0 ]; then
             ok ipv6-shaped "every known global IPv6 address of a limited device is shaped (download shares one class with IPv4; upload is policed per protocol)"
-            reported=1
         fi
-        [ "$partial" -gt 0 ] && reported=1
+        cov_seen=$((covered + partial + unsupported + unknown))
     fi
     # Clients with no policy at all: their IPv6 traffic is unshaped, and
     # the warning must name them. (A client whose policy covers its IPv6
@@ -637,12 +651,32 @@ check_ipv6() {
     fi
     if [ -n "$v6" ]; then
         warn ipv6-unshaped "IPv6 traffic is not shaped (limits are IPv4-only): $(printf '%s\n' "$v6" | "$SCGKEG_AWK" -F'|' '{ print $2 }' | "$SCGKEG_TR" '\n' ' ')"
-        reported=1
+    elif [ "$cov_seen" -gt 0 ]; then
+        # Devices with a policy were counted above and the coverage lines say
+        # what is true. "No client with a global IPv6 address seen" is only
+        # true when there is no v6 client at all, which is a different
+        # condition from "there are clients and every address is shaped".
+        :
     else
-        ok ipv6 "no client with a global IPv6 address seen (limits are IPv4-only)"
-        reported=1
+        # A kernel that rejects IPv6 filters cannot shape IPv6 whatever the
+        # client list says, and the capability check above already said so:
+        # "no client with a global IPv6 address seen" here was a false OK in
+        # the same report that warned IPv6 traffic is unshaped.
+        cov_rc=0
+        if [ -n "$iface" ]; then
+            scgkeg_tc_ipv6 "$iface" 2>/dev/null || cov_rc=$?
+        else
+            cov_rc=2
+        fi
+        case "$cov_rc" in
+            0) ok ipv6 "no client with a global IPv6 address seen (limits are IPv4-only)" ;;
+            1) warn ipv6-unsupported "IPv6 traffic is not shaped: this kernel rejects IPv6 filters, so any global IPv6 address a client holds is unshaped (limits are IPv4-only)" ;;
+            # rc=2 is a probe that did not answer. Treating that as "nothing
+            # to see" printed an OK about clients under the doctor's own
+            # unknown-coverage warning.
+            *) warn ipv6-unknown "IPv6 coverage was not probed${iface:+ on $iface}: the kernel's answer is unknown, so no client's IPv6 state is confirmed (limits are IPv4-only)" ;;
+        esac
     fi
-    [ "$reported" = "1" ] || ok ipv6 "no client with a global IPv6 address seen"
 }
 
 check_quotas() {
@@ -822,10 +856,101 @@ check_rollback() {
     rollback_log="$SCGKEG_DATA_DIR/qos.rollback.log"
     if [ -s "$rollback_log" ]; then
         last=$("$SCGKEG_TAIL" -n 1 "$rollback_log" 2>/dev/null | "$SCGKEG_CUT" -c1-200)
+        # The last field is 1 (full), partial, or 0 (failed). A partial
+        # restore is not a failure and it is not a full restore: it gets
+        # its own line, in words, naming what could not be put back.
+        last_state=$("$SCGKEG_TAIL" -n 1 "$rollback_log" 2>/dev/null | "$SCGKEG_AWK" -F'|' 'END { print $NF }')
+        last_iface=$("$SCGKEG_TAIL" -n 1 "$rollback_log" 2>/dev/null | "$SCGKEG_AWK" -F'|' '{ print $3 }')
+        last_reason=$("$SCGKEG_TAIL" -n 1 "$rollback_log" 2>/dev/null | "$SCGKEG_AWK" -F'|' '{ print $6 }')
+        # Field 6 can carry two lists: the IPv6 coverage gaps and the policy
+        # rows the rollback could not verify. Splitting one on top of the
+        # other swallowed the partial list, so each is taken out on its own.
+        partial_list=$(printf '%s' "$last_reason" | "$SCGKEG_AWK" '{ n = index($0, "; partial: "); if (!n) exit; s = substr($0, n + 11); m = index(s, "; unverified: "); if (m) s = substr(s, 1, m - 1); print s }')
+        unverified_list=$(printf '%s' "$last_reason" | "$SCGKEG_AWK" '{ n = index($0, "; unverified: "); if (n) print substr($0, n + 14) }')
+        rb_partial_lines=0
+        if [ "$last_state" = "partial" ]; then
+            # Entries are separated by ", "; the comma inside "(upload,v6)"
+            # belongs to the entry, so a plain tr would split it in half.
+            for rb_entry in $(printf '%s\n' "$partial_list" | "$SCGKEG_AWK" -F', ' '{ for (i = 1; i <= NF; i++) print $i }'); do
+                [ -n "$rb_entry" ] || continue
+                rb_partial_lines=$((rb_partial_lines + 1))
+                [ "$rb_partial_lines" -le 3 ] || continue
+                rb_ip=${rb_entry%%(*}
+                rb_why=${rb_entry#*(}; rb_why=${rb_why%)}
+                case "$rb_why" in
+                    upload,iface-missing:*)
+                        rb_if=${rb_why#upload,iface-missing:}
+                        if [ "$rb_ip" = "global" ]; then
+                            warn rollback-partial "the last rollback could not verify the global upload limit: it was recorded on $rb_if, which no longer exists. The upload limit is unconfirmed until the hotspot comes back"
+                        else
+                            warn rollback-partial "the last rollback could not verify the upload limit recorded for $rb_ip: it was recorded on $rb_if, which no longer exists. That device's upload limit is unconfirmed until it connects again"
+                        fi
+                        ;;
+                    upload,v6)
+                        if [ "$rb_ip" = "global" ]; then
+                            warn rollback-partial "the last rollback kept the IPv4 limits but could not reinstall the global IPv6 upload filter (this kernel rejected an IPv6 filter). The IPv4 limit is active; IPv6 upload is not limited"
+                        else
+                            warn rollback-partial "the last rollback kept the IPv4 limits but could not reinstall the IPv6 upload filter for $rb_ip (this kernel rejected an IPv6 filter). The IPv4 limit is active; IPv6 upload from that device is not limited"
+                        fi
+                        ;;
+                    *)
+                        warn rollback-partial "the last rollback restored the IPv4 rules but could not restore everything: $rb_entry"
+                        ;;
+                esac
+            done
+            [ "$rb_partial_lines" -gt 0 ] || warn rollback-partial "the last rollback restored the IPv4 rules but reported partial coverage: ${last:-unreadable}"
+        elif [ "$last_state" = "kept" ]; then
+            # The kernel kept the rules it holds, so a limit is in place even
+            # though the previous policy could not be restored.
+            warn rollback-kept "the last rollback could not restore the previous policy on ${last_iface:-the interface}; the kernel kept the rules it holds and nothing was removed (the kernel-rules line above says which directions are in place)"
+        elif [ "$last_state" = "none-in-place" ]; then
+            warn rollback-none-in-place "the last rollback left no limit in place on ${last_iface:-the interface}: nothing was restored and nothing was removed, and the next tick re-applies the previous policy"
+        elif [ "$last_state" = "unconfirmed" ]; then
+            warn rollback-unconfirmed "the last rollback could not restore the previous policy on ${last_iface:-the interface} and could not read the kernel's own rules either; nothing was removed and the limit is unconfirmed"
+        elif [ "$last_state" = "removed" ]; then
+            warn rollback-removed "the last rollback removed the limit on ${last_iface:-the interface} to keep the connection working; the previous policy is still recorded and the next tick retries the restore"
+        fi
+        # A policy row the rollback could not verify is named whatever the
+        # outcome: the kernel's own rules decided what stayed.
+        if [ -n "$unverified_list" ]; then
+            if [ "$last_state" = "removed" ]; then
+                warn rollback-unverified "the last rollback removed the limit on ${last_iface:-the interface} because the connection was failing; these policy rows could not be verified: $(printf '%s' "$unverified_list" | "$SCGKEG_SED" 's/,/, /g')"
+            else
+                warn rollback-unverified "the last rollback could not verify these policy rows: $(printf '%s' "$unverified_list" | "$SCGKEG_SED" 's/,/, /g'); the kernel's own rules decided what stayed and no file caused a removal"
+            fi
+        fi
         warn rollback-log "last rollback: ${last:-unreadable}"
     else
         ok rollback-log "no rollback recorded"
     fi
+}
+
+# What the kernel holds right now, in one word, from the same reader the
+# rollback uses (qos_engine.sh kernel-state). There is exactly one
+# implementation of that verdict in the repo: if this and the rollback
+# could disagree, the line would be worse than no line.
+check_kernel_rules() {
+    kr_iface=$(scgkeg_get_config "$SCGKEG_DATA_DIR/qos.owner" iface 2>/dev/null || true)
+    kr_out=$("$SCGKEG_SH" "$ROOTDIR/scripts/qos_engine.sh" kernel-state "$kr_iface" 2>/dev/null || true)
+    kr_state=${kr_out%% *}
+    kr_up=$(printf '%s' "$kr_out" | "$SCGKEG_SED" -n 's/.*upload=\([a-z-]*\).*/\1/p')
+    kr_down=$(printf '%s' "$kr_out" | "$SCGKEG_SED" -n 's/.*download=\([a-z-]*\).*/\1/p')
+    kr_phrase() {
+        case "$1" in
+            in-place) printf 'in place' ;;
+            not-in-place) printf 'not in place' ;;
+            unknown) printf 'unconfirmed (the kernel could not be read)' ;;
+            broken) printf 'present at a rate the kernel cannot honour' ;;
+            *) printf 'unknown' ;;
+        esac
+    }
+    case "$kr_state" in
+        kept) ok kernel-rules "the kernel holds this module's rules: upload limit is $(kr_phrase "$kr_up"), download limit is $(kr_phrase "$kr_down")" ;;
+        none) warn kernel-rules "the kernel holds no rule of this module: upload limit is not in place, download limit is not in place" ;;
+        broken) bad kernel-rules "the kernel holds rules this module owns that it cannot honour: upload limit is $(kr_phrase "$kr_up"), download limit is $(kr_phrase "$kr_down"); leaving them would break the connection" ;;
+        unknown) warn kernel-rules "at least one rate could not be read: upload limit is $(kr_phrase "$kr_up"), download limit is $(kr_phrase "$kr_down"); nothing will be removed over an unreadable value" ;;
+        *) warn kernel-rules "the kernel's rules could not be read: ${kr_out:-no answer}" ;;
+    esac
 }
 
 # A snapshot older than the newest policy file means an apply happened
@@ -880,6 +1005,7 @@ check_ipv6
 check_service
 check_state
 check_connectivity
+check_kernel_rules
 check_rollback
 check_snapshot
 check_env

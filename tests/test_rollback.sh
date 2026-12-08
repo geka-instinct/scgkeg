@@ -33,7 +33,7 @@ reset_env() {
     rm -rf "$TC_STATE" "$STATE/data" "$STATE/config/settings.conf"
     mkdir -p "$TC_STATE" "$STATE/data" "$STATE/config" "$STATE/log"
     rm -f "$PING_STATE/sequence" "$PING_STATE/usage-error" "$PING_STATE/hang"
-    rm -f "$TC_STATE/wrong-rate" "$TC_STATE/fail-rate"
+    rm -f "$TC_STATE/wrong-rate" "$TC_STATE/fail-rate" "$TC_STATE/fail-ipv6"
     : > "$STATE/log/scgkeg.log" 2>/dev/null || true
     : > "$LOG" 2>/dev/null || true
     printf 'default via 192.168.1.1 dev wlan0 proto dhcp metric 600\n' > "$FIXTURE/routes.all"
@@ -229,10 +229,18 @@ run_script qos_engine.sh apply-global 512 wlan1 >/dev/null 2>&1 || fail "M9 setu
 printf '1024' > "$TC_STATE/wrong-rate"
 printf '512' > "$TC_STATE/fail-rate"
 run_script qos_engine.sh apply-global 1024 wlan1 >/dev/null 2>&1 && fail "M9 apply succeeded" || pass "M9 apply fails"
-[ ! -f "$TC_STATE/qdisc.wlan1" ] && pass "M9 owned root is gone after fail-open" || fail "M9 owned root survived fail-open"
-assert_contains "$(cat "$STATE/data/qos.error")" "rollback failed" "M9 qos.error records the failed rollback"
-assert_contains "$(cat "$STATE/data/qos.error")" "cleared" "M9 qos.error says the owned rules were cleared"
-tail -n 1 "$STATE/data/qos.rollback.log" | grep -q '|0$' && pass "M9 rollback log records restore_ok=0" || fail "M9 rollback log does not record restore_ok=0"
+# A failed restore no longer hands back unlimited bandwidth: the rules in
+# the kernel are coherent (a 512 htb tree), so they stay and the user keeps
+# the limit they had. Only a limit that cannot exist is removed.
+# The failed apply leaves the kernel with no owned root. The rollback must
+# read that from the kernel and say so: no limit is in place. It must not
+# claim the limits "in place" were kept — there are none — and it must not
+# remove anything further.
+[ ! -f "$TC_STATE/qdisc.wlan1" ] && pass "M9 the kernel holds no owned root after the failed apply" || fail "M9 the kernel still holds a root the failed apply should have removed"
+assert_contains "$(cat "$STATE/data/qos.error")" "the limit is not in place: nothing was restored and nothing was removed" "M9 qos.error says no limit is in place, in those words"
+assert_not_contains "$(cat "$STATE/data/qos.error")" "the kernel still holds the limits" "M9 qos.error does not claim a limit is in place when the kernel holds none"
+assert_not_contains "$(cat "$STATE/data/qos.error")" "limit removed to keep" "M9 qos.error does not claim a limit was removed when none was"
+tail -n 1 "$STATE/data/qos.rollback.log" | grep -q '|none-in-place$' && pass "M9 rollback log records none-in-place" || fail "M9 rollback log does not record none-in-place: $(tail -n 1 "$STATE/data/qos.rollback.log")"
 assert_contains "$(cat "$STATE/data/global.conf")" "LIMIT_KPS=512" "M9 policy files keep describing the previous policy"
 rm -f "$TC_STATE/wrong-rate" "$TC_STATE/fail-rate"
 run_script qos_engine.sh reconcile >/dev/null 2>&1 && pass "M9 reconcile succeeds" || fail "M9 reconcile failed"
@@ -345,6 +353,455 @@ reset_env
 printf 'qdisc clsact ffff: parent ffff:fff1\n' > "$TC_STATE/ingress.wlan1"
 printf 'filter parent ffff: protocol ip pref 999 u32 match u32 0x0 0x0 police rate 256Kbit burst 3000b drop flowid :1\n' > "$TC_STATE/ingressfilters.wlan1"
 out=$(run_script qos_engine.sh fail-open wlan1 "test orphan" 2>&1) && fail "M16 fail-open reported success with an orphan present" || pass "M16 fail-open reports failure with an orphan present"
-assert_contains "$(cat "$LOG")" "could not be fully cleared" "M16 fail-open message names the uncleared rules"
+assert_contains "$(cat "$LOG")" "could not be removed cleanly" "M16 the removal message names the uncleared rules"
+
+
+# --- M17: a failed per-device upload apply leaves no node and no rollback ---
+# Layer 1 (5.1) makes the end-to-end sweep path untestable: the wrong-rate
+# marker makes the install land at 1kbit, so verification fails — but
+# apply_device_up deletes the unverified filter itself before returning,
+# so the guarded wrapper sees a kernel state identical to the pre-apply
+# fingerprint (post_up == pre_up) and correctly does no rollback at all:
+# no sweep runs, so step 4 is unreachable in this scenario, and no
+# rollback log is written. Step-4 coverage lives in M18/M19 (direct
+# rollback-sweep calls). The second apply, with the marker disarmed,
+# must then succeed with exactly one node at prio 10 at 128Kbit.
+reset_env
+printf 'qdisc clsact ffff: parent ffff:fff1\n' > "$TC_STATE/ingress.wlan1"
+printf '128' > "$TC_STATE/wrong-rate"
+run_script qos_engine.sh apply-device-up 10.0.0.5 128 wlan1 >/dev/null 2>&1 && fail "M17 apply-device-up with the wrong rate succeeded" || pass "M17 apply-device-up fails when verification fails"
+assert_eq "$(grep -c "pref 10" "$TC_STATE/ingressfilters.wlan1")" "0" "M17 no node remains at prio 10"
+assert_contains "$(cat "$LOG")" "apply failed but the kernel state is unchanged; nothing to roll back" "M17 log says the kernel state is unchanged"
+assert_not_contains "$(cat "$LOG")" "removed the apply's unrecorded upload filter for 10.0.0.5" "M17 no step-4 sweep ran"
+[ ! -f "$STATE/data/qos.rollback.log" ] && pass "M17 no rollback log when the kernel state is unchanged" || fail "M17 a rollback was logged though the kernel state was unchanged"
+rm -f "$TC_STATE/wrong-rate"
+run_script qos_engine.sh apply-device-up 10.0.0.5 128 wlan1 >/dev/null 2>&1 || fail "M17 second apply-device-up failed"
+assert_eq "$(grep -c "pref 10" "$TC_STATE/ingressfilters.wlan1")" "1" "M17 second apply leaves exactly one node at prio 10"
+assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "police rate 128Kbit" "M17 second apply node carries 128Kbit"
+
+# --- M18: the sweep's step 4 must not touch a neighbour --------------------
+# A stale node for the same device at another prio, and a foreign node at
+# the apply's prio with no src match, both survive a direct sweep for
+# 10.0.0.5 at prio 10 — the match is exact-field, prio-constrained and
+# block-tracked (P1-5), so neither node qualifies.
+reset_env
+snap_no_policy apply-device-up
+printf '%s\n' 'filter parent ffff: protocol ip pref 11 u32 match ip src 10.0.0.5/32 police rate 128Kbit burst 3000b drop flowid :1' 'filter parent ffff: protocol ip pref 10 u32 match u32 0x0 0x0 police rate 256Kbit burst 3000b drop flowid :1' > "$TC_STATE/ingressfilters.wlan1"
+run_script qos_engine.sh rollback-sweep apply-device-up wlan1 10.0.0.5 1 "" "" 10 0 1 "" 0 0 >/dev/null 2>&1
+assert_eq "$(grep -c "pref 10" "$TC_STATE/ingressfilters.wlan1")" "1" "M18 foreign node at prio 10 survives"
+assert_eq "$(grep -c "pref 11" "$TC_STATE/ingressfilters.wlan1")" "1" "M18 stale 10.0.0.5 node at prio 11 survives"
+assert_not_contains "$(cat "$LOG")" "removed the apply's unrecorded upload filter for 10.0.0.5" "M18 no step-4 delete is logged"
+# Second half: a live node for a NEIGHBOUR address (10.0.0.10) at prio 11
+# must survive a sweep for 10.0.0.1 at prio 10. The node is planted in
+# the hex print form real tc produces (match <hex>/ffffffff at 12), so
+# the old substring `src 10.0.0.1` matches nothing and this half passes
+# before the fix too — it is a regression guard, not a pre-fix failure.
+reset_env
+snap_no_policy apply-device-up
+printf '%s\n' 'filter parent ffff: protocol ip pref 11 u32 match 0a00000a/ffffffff at 12 police rate 128Kbit burst 3000b drop flowid :1' > "$TC_STATE/ingressfilters.wlan1"
+run_script qos_engine.sh rollback-sweep apply-device-up wlan1 10.0.0.1 1 "" "" 10 0 1 "" 0 0 >/dev/null 2>&1
+assert_eq "$(grep -c "pref 11" "$TC_STATE/ingressfilters.wlan1")" "1" "M18 10.0.0.10 node at prio 11 survives"
+assert_not_contains "$(cat "$LOG")" "removed the apply's unrecorded upload filter for 10.0.0.1" "M18 no step-4 delete is logged for the neighbour"
+
+# M19's snapshot: like snap_no_policy, but the previous upload policy
+# lived on wlan1 (global.up.conf IFACE=wlan1 LIMIT_KPS=256, qos.owner.up
+# iface=wlan1), so a sweep for an apply on wlan2 takes the step-2
+# cross-interface branch.
+snap_prev_up_wlan1() {
+    {
+        printf '# SCGKEG pre-apply snapshot — test fixture\n'
+        printf 'epoch=1\n'
+        printf 'trigger=%s\n' "apply-device-up"
+        printf 'iface=wlan2\n'
+        printf 'requested=128\n'
+        printf '%s\n' '--- global.conf'
+        printf 'ABSENT\n'
+        printf '%s\n' '--- qos.devices'
+        printf 'ABSENT\n'
+        printf '%s\n' '--- global.up.conf'
+        printf 'IFACE=wlan1\n'
+        printf 'LIMIT_KPS=256\n'
+        printf '%s\n' '--- qos.devices.up'
+        printf 'ABSENT\n'
+        printf '%s\n' '--- device.bind'
+        printf 'ABSENT\n'
+        printf '%s\n' '--- qos.owner'
+        printf 'iface=wlan1\n'
+        printf '%s\n' '--- qos.owner.up'
+        printf 'iface=wlan1\n'
+        printf '%s\n' '--- kernel'
+    } > "$STATE/data/qos.snapshot"
+}
+# --- M19: the sweep's step 2 deletes both protocols on a cross-interface apply
+# The snapshot names wlan1 as the previous upload interface; the apply
+# ran on wlan2, so the step-2 branch must delete the apply's node there.
+reset_env
+snap_prev_up_wlan1
+printf '32: wlan2: <BROADCAST,UP>\n' >> "$FIXTURE/links"
+printf 'qdisc clsact ffff: parent ffff:fff1\n' > "$TC_STATE/ingress.wlan2"
+printf '%s\n' 'filter parent ffff: protocol ip pref 10 u32 match ip src 10.0.0.5/32 police rate 128Kbit burst 3000b drop flowid :1' > "$TC_STATE/ingressfilters.wlan2"
+run_script qos_engine.sh rollback-sweep apply-device-up wlan2 10.0.0.5 1 "" "" 10 0 1 "" 0 0 >/dev/null 2>&1
+assert_eq "$(grep -c "pref 10" "$TC_STATE/ingressfilters.wlan2")" "0" "M19 no node remains at prio 10 on wlan2"
+assert_contains "$(cat "$LOG")" "removed the apply's upload filter for 10.0.0.5 from wlan2" "M19 sweep log names the step-2 delete"
+# IPv6-sibling half: both protocols at prio 10 must go — the sweep
+# deletes the whole pref (del_pref), not just the IPv4 node the match
+# found. Before the fix the step-2 delete named only `ip`, so the IPv6
+# sibling survived.
+reset_env
+snap_prev_up_wlan1
+printf '32: wlan2: <BROADCAST,UP>\n' >> "$FIXTURE/links"
+printf 'qdisc clsact ffff: parent ffff:fff1\n' > "$TC_STATE/ingress.wlan2"
+printf '%s\n' 'filter parent ffff: protocol ip pref 10 u32 match ip src 10.0.0.5/32 police rate 128Kbit burst 3000b drop flowid :1' 'filter parent ffff: protocol ipv6 pref 10 u32 match ip6 src 2001:db8::5/128 police rate 128Kbit burst 3000b drop flowid :1' > "$TC_STATE/ingressfilters.wlan2"
+run_script qos_engine.sh rollback-sweep apply-device-up wlan2 10.0.0.5 1 "" "" 10 0 1 "" 0 0 >/dev/null 2>&1
+assert_eq "$(grep -c "pref 10" "$TC_STATE/ingressfilters.wlan2")" "0" "M19 both protocols at prio 10 are gone"
+assert_eq "$(grep -c "protocol ipv6" "$TC_STATE/ingressfilters.wlan2")" "0" "M19 IPv6 sibling at prio 10 is gone"
+assert_contains "$(cat "$LOG")" "removed the apply's upload filter for 10.0.0.5 from wlan2" "M19 sweep log names the step-2 delete"
+# Negative case: the same plant, but the markers show the apply added
+# nothing (pre_up=1, post_up=1) — the sweep must not fire at all.
+reset_env
+snap_prev_up_wlan1
+printf '32: wlan2: <BROADCAST,UP>\n' >> "$FIXTURE/links"
+printf 'qdisc clsact ffff: parent ffff:fff1\n' > "$TC_STATE/ingress.wlan2"
+printf '%s\n' 'filter parent ffff: protocol ip pref 10 u32 match ip src 10.0.0.5/32 police rate 128Kbit burst 3000b drop flowid :1' 'filter parent ffff: protocol ipv6 pref 10 u32 match ip6 src 2001:db8::5/128 police rate 128Kbit burst 3000b drop flowid :1' > "$TC_STATE/ingressfilters.wlan2"
+run_script qos_engine.sh rollback-sweep apply-device-up wlan2 10.0.0.5 1 "" "" 10 1 1 "" 0 0 >/dev/null 2>&1
+assert_eq "$(grep -c "pref 10" "$TC_STATE/ingressfilters.wlan2")" "2" "M19 both nodes survive when the markers show no change"
+assert_not_contains "$(cat "$LOG")" "removed the apply's upload filter for 10.0.0.5 from wlan2" "M19 no step-2 delete is logged"
+
+# --- M20: a lost IPv6 catch-all is a partial restore, not a fail-open -----
+# The live-check verifies the global catch-all in both protocols. With the
+# IPv6 node deleted and fail-ipv6 blocking its reinstall, the restore cannot
+# bring that node back. The verdict must be honest and it must not cost the
+# user the limit they still have: every IPv4 rule stays exactly as it is,
+# the rollback reports restore_ok=partial, and it never takes the fail-open
+# branch (which would clear the IPv4 catch-all the device is still using).
+# Before commit 5 the live-check passed on IPv4 alone and falsely certified
+# restore_ok=1; the first fix then failed open instead, which deleted the
+# working IPv4 cap. This test pins the third, correct outcome.
+# The rollback is driven the M2 way (baseline passes, the post-apply
+# connectivity test fails), so the restore is exercised.
+reset_env
+printf 'qdisc clsact ffff: parent ffff:fff1\n' > "$TC_STATE/ingress.wlan1"
+run_script qos_engine.sh apply-global-up 256 wlan1 >/dev/null 2>&1 || fail "M20 setup apply-global-up failed"
+up6_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && up6_count=$(grep -c "protocol ipv6 .*police" "$TC_STATE/ingressfilters.wlan1" || true)
+assert_eq "$up6_count" "1" "M20 IPv6 catch-all installed before the loss"
+grep -v "protocol ipv6" "$TC_STATE/ingressfilters.wlan1" > "$TC_STATE/ingressfilters.wlan1.tmp" && mv "$TC_STATE/ingressfilters.wlan1.tmp" "$TC_STATE/ingressfilters.wlan1"
+up6_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && up6_count=$(grep -c "protocol ipv6 .*police" "$TC_STATE/ingressfilters.wlan1" || true)
+assert_eq "$up6_count" "0" "M20 IPv6 catch-all is gone before the rollback"
+: > "$TC_STATE/fail-ipv6"
+# Baseline T1 pass, T2 pass; after T1 fail + retry fail, T2 pass.
+ping_seq pass pass fail fail pass
+run_script qos_engine.sh apply-device-up 10.0.0.5 128 wlan1 >/dev/null 2>&1 && fail "M20 apply-device-up succeeded despite the post-apply connectivity failure" || pass "M20 apply-device-up fails when connectivity breaks after it"
+assert_eq "$(rollback_lines)" "1" "M20 exactly one rollback log line"
+assert_contains "$(cat "$LOG")" "baseline=pass after=fail restore_ok=partial partial=global(upload,v6)" "M20 the rollback reports a partial restore and names what is missing"
+grep -q '|pass|fail|partial$' "$STATE/data/qos.rollback.log" && pass "M20 structured log line ends in partial" || fail "M20 structured log line is wrong: $(cat "$STATE/data/qos.rollback.log")"
+assert_contains "$(cat "$STATE/data/qos.error")" "IPv6 coverage is partial (global(upload,v6))" "M20 qos.error records the partial restore"
+assert_not_contains "$(cat "$LOG")" "fail open to no-limit" "M20 a v6 catch-all that cannot be reinstalled does not fail open"
+assert_not_contains "$(cat "$STATE/data/qos.error")" "rollback failed" "M20 qos.error does not call the partial restore a failure"
+up4_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && up4_count=$(grep -c "protocol ip .*pref 999 .*police rate 256Kbit" "$TC_STATE/ingressfilters.wlan1" || true)
+assert_eq "$up4_count" "1" "M20 the IPv4 catch-all is still installed at the previous rate"
+up6_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && up6_count=$(grep -c "protocol ipv6" "$TC_STATE/ingressfilters.wlan1" || true)
+assert_eq "$up6_count" "0" "M20 IPv6 catch-all still missing after the partial restore"
+pass "M20: a lost IPv6 catch-all restores IPv4 and reports partial, never fail-open"
+
+# --- M21: a rollback with a per-device upload cap restores it, never fails open
+# The snapshot's per-device rows must be matched against the device's own
+# addresses: with the IPv4 address used as the IPv6 key the live state never
+# matched, the rollback took the fail-open path, deleted every rule and left
+# the device with no cap at all while logging "rollback failed" (review 3.3).
+reset_env
+run_script qos_engine.sh apply-device-up 192.168.43.5 128 wlan1 >/dev/null 2>&1 || fail "M21 setup apply-device-up failed"
+dprio20=$(sed -n '1s/^[^|]*|[^|]*|\([^|]*\)|.*/\1/p' "$STATE/data/qos.devices.up")
+[ -n "$dprio20" ] || fail "M21 no device upload record"
+ping_seq pass pass fail fail pass
+run_script qos_engine.sh apply-device-up 192.168.43.5 512 wlan1 >/dev/null 2>&1 && fail "M21 apply succeeded despite the post-apply connectivity failure" || pass "M21 apply fails when connectivity breaks after it"
+assert_eq "$(grep -c "pref $dprio20" "$TC_STATE/ingressfilters.wlan1")" "1" "M21 the device cap survives the rollback as one node"
+assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "police rate 128Kbit" "M21 the device cap is back at its old 128Kbit"
+assert_contains "$(cat "$STATE/data/qos.devices.up")" "|128|" "M21 the device record is restored to 128"
+assert_contains "$(cat "$LOG")" "restore_ok=1" "M21 the rollback restored the previous policy"
+assert_not_contains "$(cat "$LOG")" "rollback failed" "M21 the rollback did not report a failure"
+assert_not_contains "$(cat "$LOG")" "fail-open" "M21 the rollback did not fail open"
+assert_not_contains "$(cat "$LOG")" "FAIL-OPEN" "M21 no fail-open marker in the log"
+
+# --- M22: a rollback restores the device's IPv6 upload siblings ------------
+# The snapshot records the device's v6 addresses (qos.devices.up.v6) but the
+# restore only ever looked at the IPv4 node: with v4 already right and the v6
+# sibling missing, the live-check failed, the rollback took the fail-open path
+# and wiped the cap while the device file still said 128. Two silent failures
+# ride on this: a device with no v6 node has its limit applied to v4 only with
+# nothing telling the user, and a failed per-device apply clears the v6 filters
+# together with the v4 rules.
+reset_env
+# A global upload policy exists, so the snapshot holds global.up.conf and the
+# restore takes the apply_global_up path, which leaves the per-device filters
+# alone: that is the case where a missing v6 sibling was never repaired.
+run_script qos_engine.sh apply-global-up 512 wlan1 >/dev/null 2>&1 || fail "M22 setup apply-global-up failed"
+printf '192.168.43.5|aa:bb:cc:dd:ee:01|REACHABLE||\n2001:db8::5|aa:bb:cc:dd:ee:01|REACHABLE|wlan1|ipv6\n' > "$STATE/data/clients.snapshot"
+run_script qos_engine.sh apply-device-up 192.168.43.5 128 wlan1 >/dev/null 2>&1 || fail "M22 setup apply-device-up failed"
+dprio22=$(sed -n '1s/^[^|]*|[^|]*|\([^|]*\)|.*/\1/p' "$STATE/data/qos.devices.up")
+[ -n "$dprio22" ] || fail "M22 no device upload record"
+assert_contains "$(cat "$STATE/data/qos.devices.up.v6")" "2001:0db8:0000:0000:0000:0000:0000:0005" "M22 the v6 address is recorded for the device"
+assert_eq "$(grep -c "protocol ipv6 .*match ip6 src 2001:0db8:0000:0000:0000:0000:0000:0005/128 police rate 128Kbit" "$TC_STATE/ingressfilters.wlan1")" "1" "M22 the v6 sibling is installed at the device prio"
+# The v6 node is lost (a failed v6 install, a tc flush); the IPv4 node stays.
+grep -v "protocol ipv6" "$TC_STATE/ingressfilters.wlan1" > "$TC_STATE/ingressfilters.wlan1.tmp" && mv "$TC_STATE/ingressfilters.wlan1.tmp" "$TC_STATE/ingressfilters.wlan1"
+assert_eq "$(grep -c "protocol ipv6" "$TC_STATE/ingressfilters.wlan1")" "0" "M22 the v6 sibling is gone before the rollback"
+ping_seq pass pass fail fail pass
+run_script qos_engine.sh apply-global-up 256 wlan1 >/dev/null 2>&1 && fail "M22 apply-global-up succeeded despite the post-apply connectivity failure" || pass "M22 apply-global-up fails when connectivity breaks after it"
+assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "match ip6 src 2001:0db8:0000:0000:0000:0000:0000:0005/128 police rate 128Kbit" "M22 the rollback reinstalls the v6 sibling at the old 128Kbit"
+assert_eq "$(grep -c "pref $dprio22" "$TC_STATE/ingressfilters.wlan1")" "2" "M22 the device prio holds the v4 node and the v6 sibling again"
+assert_contains "$(cat "$LOG")" "restore_ok=1" "M22 the rollback restored the previous policy"
+assert_not_contains "$(cat "$LOG")" "rollback failed" "M22 the rollback did not report a failure"
+assert_not_contains "$(cat "$LOG")" "fail open to no-limit" "M22 the rollback did not fail open"
+assert_not_contains "$(cat "$LOG")" "ABSENT" "M22 no ABSENT row is applied as a device address"
+pass "M22: a missing IPv6 sibling is restored, not failed open"
+
+# --- M24: a v6 node that cannot be reinstalled is partial, never a fail-open ---
+# The snapshot records the device's v6 upload sibling. The restore runs on a
+# kernel where the v6 install fails (fail-ipv6): apply_device_up_v6 installs
+# nothing, records nothing and still exits 0, so the restore reads it as
+# success. The live-check then demands the v6 node the snapshot recorded, gets
+# a mismatch, and the rollback clears the IPv4 rules too (fail open to
+# no-limit) — the limit disappears from a device that had one. A node that
+# cannot be reinstalled is a partial-coverage fact, not a restore failure:
+# keep the IPv4 rules, mark the device partial, and never fail open.
+reset_env
+run_script qos_engine.sh apply-global-up 512 wlan1 >/dev/null 2>&1 || fail "M24 setup apply-global-up failed"
+printf '192.168.43.5|aa:bb:cc:dd:ee:01|REACHABLE||\n2001:db8::5|aa:bb:cc:dd:ee:01|REACHABLE|wlan1|ipv6\n' > "$STATE/data/clients.snapshot"
+run_script qos_engine.sh apply-device-up 192.168.43.5 128 wlan1 >/dev/null 2>&1 || fail "M24 setup apply-device-up failed"
+dprio24=$(sed -n '1s/^[^|]*|[^|]*|\([^|]*\)|.*/\1/p' "$STATE/data/qos.devices.up")
+[ -n "$dprio24" ] || fail "M24 no device upload record"
+assert_contains "$(cat "$STATE/data/qos.devices.up.v6")" "2001:0db8:0000:0000:0000:0000:0000:0005" "M24 the v6 address is recorded for the device"
+# The v6 node is gone (a tc flush, a failed reinstall) and from here the
+# kernel cannot install an IPv6 filter at all, so the restore cannot put the
+# recorded sibling back: the snapshot says the policy had it, the kernel
+# cannot have it.
+grep -v "protocol ipv6" "$TC_STATE/ingressfilters.wlan1" > "$TC_STATE/ingressfilters.wlan1.tmp" && mv "$TC_STATE/ingressfilters.wlan1.tmp" "$TC_STATE/ingressfilters.wlan1"
+assert_eq "$(grep -c "protocol ipv6" "$TC_STATE/ingressfilters.wlan1")" "0" "M24 the v6 sibling is gone before the rollback"
+: > "$TC_STATE/fail-ipv6"
+ping_seq pass pass fail fail pass
+run_script qos_engine.sh apply-global-up 256 wlan1 >/dev/null 2>&1 && fail "M24 apply-global-up succeeded despite the post-apply connectivity failure" || pass "M24 apply-global-up fails when connectivity breaks after it"
+assert_eq "$(grep -c "pref $dprio24" "$TC_STATE/ingressfilters.wlan1")" "1" "M24 the device prio still holds exactly its IPv4 node"
+assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "match ip src 192.168.43.5/32 police rate 128Kbit" "M24 the IPv4 upload rule survives a v6 reinstall failure"
+assert_not_contains "$(cat "$LOG")" "fail open to no-limit" "M24 a v6 node that cannot be reinstalled does not fail open"
+assert_not_contains "$(cat "$LOG")" "restore_ok=1" "M24 a partial restore is not reported as restored"
+assert_contains "$(cat "$LOG")" "restore_ok=partial" "M24 the rollback reports the partial restore"
+doc=$(run_script doctor.sh 2>&1 || true)
+assert_contains "$doc" "WARN rollback-partial: the last rollback kept the IPv4 limits but could not reinstall the IPv6 upload filter for 192.168.43.5 (this kernel rejected an IPv6 filter). The IPv4 limit is active; IPv6 upload from that device is not limited" "M24 doctor says in words what a partial rollback means"
+assert_not_contains "$doc" "FAIL rollback-partial" "M24 the partial rollback is a warning, not a failure"
+pass "M24: a v6 node that cannot be reinstalled stays partial and keeps the IPv4 rules"
+
+# --- M26: a recorded row whose interface is gone is named, not skipped ------
+# A per-device upload row can outlive its interface (the hotspot moved, the
+# device's row still names wlan1). The live-check skipped such a row with
+# `continue` and still reported restore_ok=1 — a silent "restored" for a rule
+# it never looked at — while the global branch failed the same condition and
+# took the fail-open path. Neither is acceptable: the row cannot be verified,
+# which is a named partial, and it never costs the rules that are still there.
+reset_env
+printf '192.168.43.5|aa:bb:cc:dd:ee:01|REACHABLE||\n2001:db8::5|aa:bb:cc:dd:ee:01|REACHABLE|wlan1|ipv6\n' > "$STATE/data/clients.snapshot"
+run_script qos_engine.sh apply-device-up 192.168.43.5 128 wlan1 >/dev/null 2>&1 || fail "M26 setup apply-device-up failed"
+# The record outlives its interface: the row now names wlan9, which does not
+# exist. The next apply snapshots it as it is.
+awk -F'|' 'BEGIN { OFS = "|" } $1 == "192.168.43.5" { $4 = "wlan9" } { print }' \
+    "$STATE/data/qos.devices.up" > "$STATE/data/qos.devices.up.new" && mv "$STATE/data/qos.devices.up.new" "$STATE/data/qos.devices.up"
+assert_contains "$(cat "$STATE/data/qos.devices.up")" "wlan9" "M26 the record names a missing interface"
+ping_seq pass pass fail fail pass
+run_script qos_engine.sh apply-device-up 192.168.43.5 256 wlan1 >/dev/null 2>&1 && fail "M26 the second apply succeeded despite the post-apply connectivity failure" || pass "M26 the apply fails when connectivity breaks after it"
+assert_contains "$(snap_section qos.devices.up)" "wlan9" "M26 the snapshot carries the row as it stood"
+assert_not_contains "$(cat "$LOG")" "restore_ok=1" "M26 a row the check cannot verify is not reported as restored"
+assert_contains "$(cat "$LOG")" "restore_ok=partial partial=192.168.43.5(upload,iface-missing:wlan9)" "M26 the row with a missing interface is named in the partial list"
+assert_not_contains "$(cat "$LOG")" "fail open to no-limit" "M26 a missing interface does not fail open"
+assert_contains "$(cat "$STATE/data/qos.error")" "iface-missing" "M26 qos.error names the unverifiable row"
+doc=$(run_script doctor.sh 2>&1 || true)
+assert_contains "$doc" "WARN rollback-partial: the last rollback could not verify the upload limit recorded for 192.168.43.5: it was recorded on wlan9, which no longer exists. That device's upload limit is unconfirmed until it connects again" "M26 doctor says the unverifiable limit is unconfirmed, and what to do about it"
+pass "M26: a recorded row whose interface is gone is named, never silently restored"
+
+# --- M27: a snapshot that records partial IPv6 upload restores as partial ----
+# When the recorded policy itself says IPV6=partial-ipv6 (the kernel refused
+# the v6 catch-all when it was applied), the live-check did not require a v6
+# node at all, so the rollback reported a full restore while IPv6 upload was
+# open. Restoring a policy that was never fully installed cannot be a full
+# restore: it is partial, and doctor says which limit is affected.
+reset_env
+printf 'qdisc clsact ffff: parent ffff:fff1\n' > "$TC_STATE/ingress.wlan1"
+: > "$TC_STATE/fail-ipv6"
+run_script qos_engine.sh apply-global-up 512 wlan1 >/dev/null 2>&1
+grep -q "^IPV6=partial-ipv6$\|^IPV6=unsupported$" "$STATE/data/global.up.conf" && pass "M27 the recorded policy says IPv6 upload is not full" || fail "M27 the recorded policy does not record partial IPv6: $(cat "$STATE/data/global.up.conf")"
+ping_seq pass pass fail fail pass
+run_script qos_engine.sh apply-global-up 256 wlan1 >/dev/null 2>&1 && fail "M27 the second apply succeeded despite the post-apply connectivity failure" || pass "M27 the apply fails when connectivity breaks after it"
+assert_not_contains "$(cat "$LOG")" "restore_ok=1" "M27 a policy recorded as partial-ipv6 is not restored as full"
+assert_contains "$(cat "$LOG")" "restore_ok=partial" "M27 the rollback reports the partial restore"
+assert_contains "$(cat "$LOG")" "partial=global(upload,v6)" "M27 the partial list names the IPv6 catch-all"
+assert_not_contains "$(cat "$LOG")" "removed" "M27 the partial restore removes no rule"
+assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "police rate 512Kbit" "M27 the IPv4 catch-all is back at the previous rate"
+doc=$(run_script doctor.sh 2>&1 || true)
+assert_contains "$doc" "rollback-partial" "M27 doctor surfaces the partial restore"
+pass "M27: a partial-ipv6 snapshot restores as partial, never as full"
+
+# --- M28: a malformed policy row never authorises deleting a live limit ---
+# The reviewer's scenario: a healthy kernel holds the 256Kbit upload
+# catch-all, one malformed row (rate 0, no timestamp) appears in
+# qos.devices.up, and the next rollback removed the live limit because
+# qos_kernel_rules_state read the bad row as "broken". Files may inform
+# what to restore; they may never authorise deletion.
+reset_env
+printf 'qdisc clsact ffff: parent ffff:fff1\n' > "$TC_STATE/ingress.wlan1"
+run_script qos_engine.sh apply-global-up 256 wlan1 >/dev/null 2>&1 || fail "M28 setup apply-global-up failed"
+assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "police rate 256Kbit" "M28 the kernel holds the 256Kbit catch-all before the rollback"
+printf '192.168.43.9|0|10|wlan1\n' >> "$STATE/data/qos.devices.up"
+ping_seq pass pass fail fail pass
+run_script qos_engine.sh apply-global-up 512 wlan1 >/dev/null 2>&1 && fail "M28 the second apply succeeded despite the post-apply connectivity failure" || pass "M28 the apply fails when connectivity breaks after it"
+assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "police rate 256Kbit" "M28 the live 256Kbit catch-all is still in the kernel after the rollback"
+assert_not_contains "$(cat "$STATE/data/qos.error")" "limit removed" "M28 qos.error does not say the limit was removed"
+assert_contains "$(cat "$STATE/data/qos.error")" "192.168.43.9" "M28 qos.error names the malformed row"
+assert_not_contains "$(cat "$LOG")" "restore_ok=removed" "M28 the rollback log records no removal"
+assert_contains "$(cat "$LOG")" "restore_ok=kept" "M28 the rollback records that the kernel rules were kept"
+assert_contains "$(cat "$STATE/data/qos.error")" "the download limit is not in place" "M28 qos.error names the direction that is not in place"
+assert_contains "$(cat "$LOG")" "192.168.43.9" "M28 the rollback log names the malformed row"
+doc=$(run_script doctor.sh 2>&1 || true)
+assert_contains "$doc" "192.168.43.9" "M28 doctor names the malformed row"
+pass "M28: a malformed policy row never deletes a live limit"
+
+# --- M29: reconcile never claims a full upload restore from the v4 node ---
+# On a kernel that rejects IPv6 filters the apply records IPV6=partial-ipv6.
+# reconcile then saw the IPv4 catch-all missing, re-applied, and logged
+# "upload limit restored" — a full restore of a policy that was never fully
+# installed. The claim is gated on the same two facts the rollback's
+# live-check uses: what the policy records and what the kernel holds.
+reset_env
+printf 'qdisc clsact ffff: parent ffff:fff1\n' > "$TC_STATE/ingress.wlan1"
+: > "$TC_STATE/fail-ipv6"
+run_script qos_engine.sh apply-global-up 256 wlan1 >/dev/null 2>&1 || fail "M29 setup apply-global-up failed"
+assert_not_contains "$(sed -n 's/^IPV6=//p' "$STATE/data/global.up.conf")" "full" "M29 the recorded policy says IPv6 upload is not full"
+: > "$TC_STATE/ingressfilters.wlan1"
+rm -f "$LOG"
+run_script qos_engine.sh reconcile >/dev/null 2>&1
+assert_not_contains "$(cat "$LOG")" "upload limit restored:" "M29 reconcile does not claim a full upload restore when IPv6 was never installed"
+assert_contains "$(cat "$LOG")" "upload limit restored for IPv4 only" "M29 reconcile says the restore is IPv4 only"
+pass "M29: reconcile does not claim a full upload restore it cannot verify"
+
+# --- M30: a healthy download root reads kept ------------------------------
+# Every state test so far was upload-only, so the download-root line of
+# qos_kernel_rules_state never executed and an undefined rate reader made
+# every kernel with a download root read broken — which means restore_ok=
+# removed and fail-open on a healthy kernel. A download root and a device
+# class that the kernel holds at their recorded rates must read kept.
+reset_env
+run_script qos_engine.sh apply-global 512 wlan1 >/dev/null 2>&1 || fail "M30 setup apply-global failed"
+run_script qos_engine.sh apply-device 192.168.43.5 256 wlan1 >/dev/null 2>&1 || fail "M30 setup apply-device failed"
+assert_contains "$(cat "$TC_STATE/classes.wlan1")" "1:1" "M30 the kernel holds the root class"
+assert_contains "$(cat "$TC_STATE/classes.wlan1")" "512Kbit" "M30 the root class carries its recorded rate"
+printf '192.168.43.9|0|1:110|wlan1\n' >> "$STATE/data/qos.devices"
+ping_seq pass pass fail fail pass
+run_script qos_engine.sh apply-device 192.168.43.6 128 wlan1 >/dev/null 2>&1 && fail "M30 the second apply succeeded despite the post-apply connectivity failure" || pass "M30 the apply fails when connectivity breaks after it"
+assert_contains "$(cat "$TC_STATE/qdisc.wlan1")" "htb" "M30 the healthy download root survives the rollback"
+assert_contains "$(cat "$TC_STATE/classes.wlan1")" "512Kbit" "M30 the root class is still at its recorded rate"
+assert_not_contains "$(cat "$LOG")" "restore_ok=removed" "M30 a healthy download root is never removed"
+assert_contains "$(cat "$LOG")" "restore_ok=1" "M30 the rollback restores the previous policy over the healthy root"
+pass "M30: a healthy download root is never removed by a rollback"
+
+# --- M31: doctor names each rollback outcome, and keeps both lists -------
+# Field 6 of the rollback log can carry two lists: the IPv6 coverage gaps
+# and the policy rows the rollback could not verify. doctor split one on
+# top of the other, so an unverified token swallowed the partial list and
+# the user got three mangled general lines instead of the partial line.
+# Every outcome the rollback can record now gets its own line, in words,
+# naming the interface and saying whether a limit is in place.
+rb_log="$STATE/data/qos.rollback.log"
+printf '1|apply-global-up|wlan1|512|256|connectivity failed after apply; partial: global(upload,v6); unverified: qos.devices.up:192.168.43.9, qos.devices:192.168.43.8|pass|fail|partial\n' > "$rb_log"
+doc=$(run_script doctor.sh 2>&1 || true)
+assert_contains "$doc" "rollback-partial" "M31 the partial outcome keeps its own line"
+assert_contains "$doc" "global(upload,v6)" "M31 the v6 coverage gap is still named"
+assert_contains "$doc" "rollback-unverified" "M31 the unverified rows get a line of their own"
+assert_contains "$doc" "qos.devices.up:192.168.43.9" "M31 the unverified row appears by name"
+assert_contains "$doc" "qos.devices:192.168.43.8" "M31 the second unverified row appears too"
+printf '1|apply-global-up|wlan1|512|256|connectivity failed after apply|pass|fail|kept\n' > "$rb_log"
+doc=$(run_script doctor.sh 2>&1 || true)
+assert_contains "$doc" "rollback-kept" "M31 the kept outcome gets its own line"
+assert_contains "$doc" "nothing was removed" "M31 kept says nothing was removed"
+assert_contains "$doc" "which directions are in place" "M31 kept points at the live reading for directions"
+assert_contains "$doc" "wlan1" "M31 kept names the interface"
+printf '1|apply-global-up|wlan1|512|256|connectivity failed after apply|pass|fail|none-in-place\n' > "$rb_log"
+doc=$(run_script doctor.sh 2>&1 || true)
+assert_contains "$doc" "rollback-none-in-place" "M31 the none-in-place outcome gets its own line"
+assert_contains "$doc" "no limit in place" "M31 none-in-place says the limit is not in place"
+printf '1|apply-global-up|wlan1|512|256|the rules were incoherent|pass|fail|removed\n' > "$rb_log"
+doc=$(run_script doctor.sh 2>&1 || true)
+assert_contains "$doc" "rollback-removed" "M31 the removed outcome gets its own line"
+assert_contains "$doc" "removed the limit" "M31 removed says the limit was removed"
+pass "M31: doctor names every rollback outcome and keeps both lists"
+
+# --- M32: the kept path over a download root, and an unreadable rate ------
+# The kernel reading is its own CLI now (kernel-state), so the four readings
+# can be asserted directly. In the normal restore paths an unreadable rate
+# does not survive to the read — the restore rewrites the class — so the
+# reachable route is an outside hand on tc, a race or a partially applied
+# state. It still matters because the other outcome for it is deletion.
+reset_env
+# The reviewer's own experiment: only the upload police survived and the
+# download root is gone. kept must not read as "everything is fine".
+printf 'qdisc clsact ffff: parent ffff:fff1\n' > "$TC_STATE/ingress.wlan1"
+run_script qos_engine.sh apply-global-up 256 wlan1 >/dev/null 2>&1 || fail "M32 setup apply-global-up failed"
+m32_out=$(run_script qos_engine.sh kernel-state wlan1 2>&1 | tail -1)
+assert_eq "${m32_out%% *}" "kept" "M32 a valid upload rule alone reads kept"
+assert_contains "$m32_out" "upload=in-place" "M32 the upload direction is reported in place"
+assert_contains "$m32_out" "download=not-in-place" "M32 the download direction is reported not in place"
+doc=$(run_script doctor.sh 2>&1 || true)
+assert_contains "$doc" "download limit is not in place" "M32 doctor says the download limit is not in place"
+
+reset_env
+printf 'qdisc htb 1: root\n' > "$TC_STATE/qdisc.wlan1"
+printf 'class htb 1:1 root prio 0 rate 512Kbit ceil 512Kbit\n' > "$TC_STATE/classes.wlan1"
+printf 'iface=wlan1\nroot=1:\nkind=htb\n' > "$STATE/data/qos.owner"
+st=$(run_script qos_engine.sh kernel-state wlan1 2>&1 | tail -1 | cut -d" " -f1)
+assert_eq "$st" "kept" "M32 a download root at a rate tc can honour reads kept"
+# The read-only assertions below cannot pass on absence: a command that
+# does nothing changes nothing. First make sure the reader answers.
+m32_verdict=$(run_script qos_engine.sh kernel-state wlan1 2>&1 | tail -1 | cut -d" " -f1)
+m32_reader_ok=0
+case "$m32_verdict" in
+    kept|none|broken|unknown) pass "M32 the reader answers with a known verdict"; m32_reader_ok=1 ;;
+    *) fail "M32 the reader did not answer with a known verdict: ${m32_verdict:-<empty>}" ;;
+esac
+printf 'class htb 1:1 root prio 0 rate garbage ceil garbage\n' > "$TC_STATE/classes.wlan1"
+st=$(run_script qos_engine.sh kernel-state wlan1 2>&1 | tail -1 | cut -d" " -f1)
+if [ "$m32_reader_ok" = "1" ]; then
+    assert_eq "$st" "unknown" "M32 an unreadable root rate reads unknown, not broken"
+    assert_contains "$(cat "$TC_STATE/qdisc.wlan1")" "htb" "M32 the reading is read-only"
+    assert_contains "$(cat "$TC_STATE/classes.wlan1")" "rate garbage" "M32 the reading changes nothing in the kernel"
+else
+    fail "M32 the read-only assertions were skipped because the reader did not answer"
+fi
+printf 'class htb 1:1 root prio 0 rate 0Kbit ceil 0Kbit\n' > "$TC_STATE/classes.wlan1"
+st=$(run_script qos_engine.sh kernel-state wlan1 2>&1 | tail -1 | cut -d" " -f1)
+assert_eq "$st" "broken" "M32 a rate of zero is broken, not unknown"
+rm -f "$TC_STATE/qdisc.wlan1" "$TC_STATE/classes.wlan1" "$STATE/data/qos.owner"
+st=$(run_script qos_engine.sh kernel-state wlan1 2>&1 | tail -1 | cut -d" " -f1)
+assert_eq "$st" "none" "M32 no rules at all reads none"
+doc=$(run_script doctor.sh 2>&1 || true)
+assert_contains "$doc" "kernel-rules" "M32 doctor reports the live reading from the same function"
+pass "M32: the kernel reading has four values and never changes the kernel"
+
+# --- M35: the v6 live-check reads the rate on the v6 side -------------------
+# A device with two IPv6 addresses gets one police node per address at the same
+# prio. The check took the pref-wide "first rate", so a node whose rate drifted
+# on the second address read clean off the first node and the rollback reported
+# "restored" for a filter that no longer carried the recorded rate.
+reset_env
+run_script qos_engine.sh apply-global-up 512 wlan1 >/dev/null 2>&1 || fail "M35 setup apply-global-up failed"
+printf '192.168.43.5|aa:bb:cc:dd:ee:01|REACHABLE||\n2001:db8::5|aa:bb:cc:dd:ee:01|REACHABLE|wlan1|ipv6\n2001:db8::6|aa:bb:cc:dd:ee:01|REACHABLE|wlan1|ipv6\n' > "$STATE/data/clients.snapshot"
+run_script qos_engine.sh apply-device-up 192.168.43.5 128 wlan1 >/dev/null 2>&1 || fail "M35 setup apply-device-up failed"
+assert_eq "$(grep -c "match ip6 src 2001:0db8:0000:0000:0000:0000:0000:0006/128 police rate 128Kbit" "$TC_STATE/ingressfilters.wlan1")" "1" "M35 the second address gets its own node at 128Kbit"
+sed -i 's|\(match ip6 src 2001:0db8:0000:0000:0000:0000:0000:0006/128 police rate \)128Kbit|\1512Kbit|' "$TC_STATE/ingressfilters.wlan1"
+assert_eq "$(grep -c "0000:0006/128 police rate 512Kbit" "$TC_STATE/ingressfilters.wlan1")" "1" "M35 the second address node drifted to 512Kbit"
+ping_seq pass pass fail fail pass
+run_script qos_engine.sh apply-global-up 256 wlan1 >/dev/null 2>&1 && fail "M35 apply-global-up succeeded despite the post-apply connectivity failure" || pass "M35 the apply fails when connectivity breaks after it"
+# The rollback must put the recorded rate back on that address's own node.
+# Before the fix the check read the pref-wide first rate, found the first
+# address's 128Kbit, called the second node clean, skipped the reinstall and
+# left the device capped at 512Kbit while reporting a full restore.
+assert_eq "$(grep -c "0000:0006/128 police rate 128Kbit" "$TC_STATE/ingressfilters.wlan1")" "1" "M35 the rollback restores the recorded rate on the second address"
+assert_eq "$(grep -c "0000:0006/128 police rate 512Kbit" "$TC_STATE/ingressfilters.wlan1")" "0" "M35 the drifted 512Kbit node is not left in place"
+assert_contains "$(cat "$LOG")" "restore_ok=1" "M35 a repaired v6 rate is a full restore"
+pass "M35: the v6 check reads the rate on the v6 side, per address"
 
 finish

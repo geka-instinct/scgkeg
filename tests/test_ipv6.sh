@@ -93,6 +93,12 @@ assert_contains "$st" 'IPv6 coverage 192.168.43.5 (aa:bb:cc:dd:ee:01): full' "st
 doc=$(run_script doctor.sh 2>&1 || true)
 assert_contains "$doc" 'ipv6-shaped' "the doctor reports every known address shaped"
 assert_not_contains "$doc" 'ipv6-unshaped' "the doctor does not warn about shaped addresses"
+# A healthy report said "every known global IPv6 address of a limited device
+# is shaped" and then, one line later, "no client with a global IPv6 address
+# seen (limits are IPv4-only)". The second line is only true when there is no
+# v6 client at all, which is a different condition from "there are clients and
+# they are all shaped".
+assert_not_contains "$doc" 'no client with a global IPv6 address seen' "a healthy report does not also claim there are no IPv6 clients"
 
 # (c) IPv4 unaffected: a device with no global IPv6 address gets no IPv6
 # tc calls at all, and a failed probe leaves IPv4 working.
@@ -111,6 +117,11 @@ assert_contains "$st" 'ipv6-unsupported' "status names the unsupported state dis
 doc=$(run_script doctor.sh 2>&1 || true)
 assert_contains "$doc" 'ipv6-unsupported' "the doctor reports ipv6-unsupported when the probe fails"
 assert_not_contains "$doc" 'ipv6-unshaped' "an unsupported kernel is not reported as unshaped"
+# The device has a global IPv6 address and the kernel will not shape it: the
+# old doctor printed "no client with a global IPv6 address seen" for this,
+# a false OK in the same report that said IPv6 traffic is unshaped.
+assert_not_contains "$doc" 'no client with a global IPv6 address seen' "an unsupported kernel is not reported as having no IPv6 client"
+assert_contains "$doc" 'has a global IPv6 address this kernel cannot shape' "the doctor says the address exists and cannot be shaped"
 export SCGKEG_TC_IPV6_OVERRIDE=1
 
 # (d) Repeated Apply Regression Test (mandatory): ten applies, then a rate
@@ -352,5 +363,15 @@ rm -f "$TC_STATE/fail-ipv6"
 rm -f "$UPRUN"; : > "$SCGKEG_LOG_FILE"
 SCGKEG_TC_IPV6_OVERRIDE=0 run_script qos_engine.sh reconcile >/dev/null 2>&1
 assert_not_contains "$(cat "$SCGKEG_LOG_FILE" 2>/dev/null)" 'IPv6 upload catch-all' "g3: capability 0 means no retry and no noise"
+
+
+# --- A probe that answers nothing is not "nothing to see" -------------------
+# rc=2 (unknown: the probe did not answer) fell through to the same OK line
+# rc=1 used to print, so an unprobed kernel read as a report with no IPv6
+# clients. Kept last and wrapped so the capability answer cannot leak.
+reset_env
+doc=$(env SCGKEG_TC_IPV6_OVERRIDE= SCGKEG_TC_IPV6=unknown "$TEST_SH" "$PROJECT_ROOT/scripts/doctor.sh" 2>&1 || true)
+assert_not_contains "$doc" 'no client with a global IPv6 address seen' "an unprobed kernel is not reported as having no IPv6 client"
+assert_contains "$doc" 'ipv6-unknown' "an unprobed kernel is reported as unknown coverage, not as an OK"
 
 finish

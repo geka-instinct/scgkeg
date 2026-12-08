@@ -306,6 +306,55 @@ grep -q 'qdisc del dev wlan1 ingress' "$TC_STATE/calls" \
 [ -f "$STATE/data/qos.owner.up" ] && fail "upload ownership survived cleanup on shared clsact" || pass "upload ownership removed by cleanup on shared clsact"
 [ -f "$STATE/data/qos.devices.up" ] && fail "device upload records survived cleanup on shared clsact" || pass "device upload records removed by cleanup on shared clsact"
 
+
+# --- 5.1: a failed per-device upload apply deletes the unverified filter ----
+# Layer 1: with rollback disabled (rollback_auto=0) no sweep runs, so the
+# delete-before-return in apply_device_up is the only thing standing
+# between a failed apply and a live, unrecorded cap. The wrong-rate marker
+# makes the install land at 1kbit, so verification fails; the filter must
+# be gone before the apply returns, and a second apply with the marker
+# disarmed must then succeed with exactly one node at prio 10.
+mkdir -p "$STATE/config"
+printf 'rollback_auto=0\n' > "$STATE/config/settings.conf"
+printf 'qdisc clsact ffff: parent ffff:fff1\n' > "$TC_STATE/ingress.wlan1"
+printf '128' > "$TC_STATE/wrong-rate"
+run_script qos_engine.sh apply-device-up 10.0.0.5 128 wlan1 >/dev/null 2>&1 && fail "5.1 apply-device-up with the wrong rate succeeded" || pass "5.1 apply-device-up fails when verification fails"
+up_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && up_count=$(grep -c "pref 10" "$TC_STATE/ingressfilters.wlan1" || true)
+assert_eq "$up_count" "0" "5.1 no node remains at prio 10 after a failed apply"
+rm -f "$TC_STATE/wrong-rate"
+run_script qos_engine.sh apply-device-up 10.0.0.5 128 wlan1 >/dev/null 2>&1 || fail "5.1 second apply-device-up failed"
+up_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && up_count=$(grep -c "pref 10" "$TC_STATE/ingressfilters.wlan1" || true)
+assert_eq "$up_count" "1" "5.1 second apply leaves exactly one node at prio 10"
+assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "police rate 128Kbit" "5.1 second apply node carries 128Kbit"
+run_script qos_engine.sh remove-device-up 10.0.0.5 >/dev/null 2>&1 || fail "5.1 cleanup remove-device-up failed"
+rm -f "$STATE/config/settings.conf"
+
+# --- 5.2: reconcile repairs a lost IPv6 catch-all (global only) --------------
+# With no device upload records, reconcile's upload branch checks the
+# global catch-all in both protocols: losing the IPv6 node must make the
+# branch reinstall the global upload limit (both protocols). The
+# per-device ipv6 lines were dropped from commit 5: the IPv4 record has
+# no IPv6 node to check, so per-device IPv6 lives in the dedicated v6 paths.
+run_script qos_engine.sh apply-global-up 256 wlan1 >/dev/null 2>&1 && pass "5.2 global upload applied" || fail "5.2 global upload failed"
+up6_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && up6_count=$(grep -c "protocol ipv6 .*police" "$TC_STATE/ingressfilters.wlan1" || true)
+assert_eq "$up6_count" "1" "5.2 IPv6 catch-all installed before the loss"
+grep -v "protocol ipv6" "$TC_STATE/ingressfilters.wlan1" > "$TC_STATE/ingressfilters.wlan1.tmp" && mv "$TC_STATE/ingressfilters.wlan1.tmp" "$TC_STATE/ingressfilters.wlan1"
+up6_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && up6_count=$(grep -c "protocol ipv6 .*police" "$TC_STATE/ingressfilters.wlan1" || true)
+assert_eq "$up6_count" "0" "5.2 IPv6 catch-all is gone before reconcile"
+rm -f "$TC_STATE/calls"
+run_script qos_engine.sh reconcile >/dev/null 2>&1
+up6_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && up6_count=$(grep -c "protocol ipv6 .*police" "$TC_STATE/ingressfilters.wlan1" || true)
+assert_eq "$up6_count" "1" "5.2 reconcile reinstalls the lost IPv6 catch-all"
+# The repair comes from reconcile_up_ipv6 (the retry path #35 introduced),
+# which installs the node through the shared ingress helper, so either
+# mechanism counts: what matters is exactly one reinstall.
+after6=$(grep -cE 'protocol ipv6.*(pref|prio) 999' "$TC_STATE/calls" 2>/dev/null || true)
+[ "${after6:-0}" -ge 1 ] 2>/dev/null && pass "5.2 reconcile adds the IPv6 catch-all back" \
+    || fail "5.2 reconcile adds the IPv6 catch-all back (no v6 install call: $after6)"
+up_count=0; [ -f "$TC_STATE/ingressfilters.wlan1" ] && up_count=$(grep -c "protocol ip .*police" "$TC_STATE/ingressfilters.wlan1" || true)
+assert_eq "$up_count" "1" "5.2 IPv4 catch-all still present after the repair"
+run_script qos_engine.sh clear-global-up >/dev/null 2>&1 && pass "5.2 cleanup clear-global-up succeeds" || fail "5.2 cleanup clear-global-up failed"
+
 # --- a re-apply leaves exactly one node at the pref -----------------------
 # The capability probe is pinned on for the upload tests below, so the IPv6
 # catch-all behaviour is deterministic instead of depending on whatever
@@ -540,14 +589,61 @@ assert_contains "$(cat "$STATE/data/qos.events" 2>/dev/null)" "device-policy-los
 
 # --- reconcile restores a per-device upload filter that disappeared ----
 # (V2-B: reconcile used to repair only download policies.)
-run_script qos_engine.sh apply-device-up 192.168.43.9 128 wlan1 >/dev/null 2>&1
+# 192.168.43.9 is known by MAC and has no IPv6 address: that is the `none`
+# case, and the line must say so rather than guess at another cause.
+printf '192.168.43.9|aa:bb:cc:dd:ee:09|REACHABLE||\n' >> "$STATE/data/clients.snapshot"
+out=$(run_script qos_engine.sh apply-device-up 192.168.43.9 128 wlan1 2>&1)
 assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "192.168.43.9" "device upload filter installed"
+assert_contains "$out" "IPv4 only — no IPv6 address is recorded for this device, so its IPv6 upload is not limited" "a known device with no IPv6 address says its IPv6 upload is not limited"
+assert_not_contains "$out" "could not be identified" "a known device is not reported as unidentified"
 grep -v "192.168.43.9" "$TC_STATE/ingressfilters.wlan1" > "$TC_STATE/f.new" 2>/dev/null; mv "$TC_STATE/f.new" "$TC_STATE/ingressfilters.wlan1"
 rm -f "$SCGKEG_LOG_FILE"
 run_script qos_engine.sh reconcile >/dev/null 2>&1
 assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "192.168.43.9" "lost device upload filter is restored"
 assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "128Kbit" "the restored upload filter carries the recorded rate"
 assert_contains "$(cat "$SCGKEG_LOG_FILE")" "device upload policy restored" "the upload repair is logged"
+
+# --- a device the module cannot identify says so, not "no address" -----
+# The `none` coverage word covers two different facts: a known device with
+# no IPv6 address (nothing to shape) and a device the module could not
+# identify at all. Telling the user "no IPv6 address is recorded" in the
+# second case sends them looking in the wrong place.
+out=$(run_script qos_engine.sh apply-device-up 192.168.43.77 128 wlan1 2>&1)
+assert_contains "$out" "this device could not be identified" "an unidentified device says its IPv6 upload is not confirmed"
+assert_not_contains "$out" "no IPv6 address is recorded for this device" "an unidentified device is not told an address is missing"
+run_script qos_engine.sh remove-device-up 192.168.43.77 >/dev/null 2>&1 || true
+
+# --- a lost v6 sibling is repaired without emptying the device pref ----
+# The repair used a pref-scoped `filter del` and then re-installed IPv4 only.
+# Whether a pref-scoped delete takes both protocols is unestablished on real
+# kernels (Q3); where it does, every reconcile cycle emptied the device's
+# pref — the cap disappeared for a moment every tick — and the v6 sibling
+# never came back. The repair must name the IPv4 node and put the v6
+# siblings back in the same pass.
+printf '192.168.43.9|aa:bb:cc:dd:ee:09|REACHABLE||\n2001:db8::9|aa:bb:cc:dd:ee:09|REACHABLE|wlan1|ipv6\n' > "$STATE/data/clients.snapshot"
+run_script qos_engine.sh apply-device-up 192.168.43.9 128 wlan1 >/dev/null 2>&1
+up9_prio=$(awk -F'|' '$1 == "192.168.43.9" { print $3; exit }' "$STATE/data/qos.devices.up" 2>/dev/null)
+[ -n "$up9_prio" ] || fail "M25 no device upload record"
+assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "match ip6 src 2001:0db8:0000:0000:0000:0000:0000:0009/128" "M25 the v6 sibling is installed"
+# Only the v6 sibling is lost; the IPv4 node is untouched.
+grep -v "protocol ipv6" "$TC_STATE/ingressfilters.wlan1" > "$TC_STATE/f.new" 2>/dev/null; mv "$TC_STATE/f.new" "$TC_STATE/ingressfilters.wlan1"
+rm -f "$SCGKEG_LOG_FILE"
+: > "$TC_STATE/calls"
+run_script qos_engine.sh reconcile >/dev/null 2>&1
+assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "match ip6 src 2001:0db8:0000:0000:0000:0000:0000:0009/128" "M25 the v6 sibling comes back"
+assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "match ip src 192.168.43.9/32 police rate 128Kbit" "M25 the IPv4 node is still the recorded one"
+assert_eq "$(grep -c "pref $up9_prio" "$TC_STATE/ingressfilters.wlan1")" "2" "M25 the pref holds the v4 node and its v6 sibling"
+assert_eq "$(grep -cE "filter del .*pref $up9_prio" "$TC_STATE/calls" 2>/dev/null || true)" "0" "M25 the repair never deletes the pref the cap lives on"
+assert_not_contains "$(cat "$SCGKEG_LOG_FILE")" "restored on IPv4 only" "M25 the repair does not report IPv4-only coverage when the v6 sibling came back"
+
+# --- the IPv6 summary follows the coverage lines above it -----------------
+# It said "every known global IPv6 address belongs to a limited device" while
+# the line above said PARTIAL: covered, when it is not.
+grep -v "protocol ipv6" "$TC_STATE/filters.wlan1" > "$TC_STATE/f.new" 2>/dev/null; mv "$TC_STATE/f.new" "$TC_STATE/filters.wlan1"
+out=$(run_script qos_engine.sh status 2>&1)
+assert_contains "$out" "IPv6 coverage" "the per-device coverage line is present"
+assert_not_contains "$out" "belongs to a limited device and is shaped" "the summary does not claim shaping when coverage is partial"
+assert_contains "$out" "coverage is PARTIAL" "the summary follows the coverage verdict"
 
 # --- one writer at a time --------------------------------------------
 mkdir -p "$STATE/run/state.lock"; printf '%s\n' "$$" > "$STATE/run/state.lock/pid"
