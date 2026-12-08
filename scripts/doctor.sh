@@ -663,15 +663,33 @@ check_ipv6() {
         cov_rc=0
         if [ -n "$iface" ]; then
             scgkeg_tc_ipv6 "$iface" 2>/dev/null || cov_rc=$?
-        fi
-        if [ "$cov_rc" = "1" ]; then
-            warn ipv6-unsupported "IPv6 traffic is not shaped: this kernel rejects IPv6 filters, so any global IPv6 address a client holds is unshaped (limits are IPv4-only)"
         else
-            ok ipv6 "no client with a global IPv6 address seen (limits are IPv4-only)"
+            cov_rc=2
         fi
+        case "$cov_rc" in
+            0) ok ipv6 "no client with a global IPv6 address seen (limits are IPv4-only)" ;;
+            1) warn ipv6-unsupported "IPv6 traffic is not shaped: this kernel rejects IPv6 filters, so any global IPv6 address a client holds is unshaped (limits are IPv4-only)" ;;
+            # rc=2 is a probe that did not answer. Treating that as "nothing
+            # to see" printed an OK about clients under the doctor's own
+            # unknown-coverage warning.
+            *) warn ipv6-unknown "IPv6 coverage was not probed${iface:+ on $iface}: the kernel's answer is unknown, so no client's IPv6 state is confirmed (limits are IPv4-only)" ;;
+        esac
         reported=1
     fi
-    [ "$reported" = "1" ] || ok ipv6 "no client with a global IPv6 address seen"
+    if [ "$reported" != "1" ]; then
+        # Nothing was reported above: say why only when the kernel answered.
+        cov_rc=0
+        if [ -n "$iface" ]; then
+            scgkeg_tc_ipv6 "$iface" 2>/dev/null || cov_rc=$?
+        else
+            cov_rc=2
+        fi
+        case "$cov_rc" in
+            0) ok ipv6 "no client with a global IPv6 address seen" ;;
+            1) warn ipv6-unsupported "IPv6 traffic is not shaped: this kernel rejects IPv6 filters (limits are IPv4-only)" ;;
+            *) warn ipv6-unknown "IPv6 coverage was not probed${iface:+ on $iface}: the kernel's answer is unknown, so no client's IPv6 state is confirmed" ;;
+        esac
+    fi
 }
 
 check_quotas() {
