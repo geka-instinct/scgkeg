@@ -698,4 +698,34 @@ assert_not_contains "$(cat "$LOG")" "restore_ok=removed" "M30 a healthy download
 assert_contains "$(cat "$LOG")" "restore_ok=1" "M30 the rollback restores the previous policy over the healthy root"
 pass "M30: a healthy download root is never removed by a rollback"
 
+# --- M31: doctor names each rollback outcome, and keeps both lists -------
+# Field 6 of the rollback log can carry two lists: the IPv6 coverage gaps
+# and the policy rows the rollback could not verify. doctor split one on
+# top of the other, so an unverified token swallowed the partial list and
+# the user got three mangled general lines instead of the partial line.
+# Every outcome the rollback can record now gets its own line, in words,
+# naming the interface and saying whether a limit is in place.
+rb_log="$STATE/data/qos.rollback.log"
+printf '1|apply-global-up|wlan1|512|256|connectivity failed after apply; partial: global(upload,v6); unverified: qos.devices.up:192.168.43.9, qos.devices:192.168.43.8|pass|fail|partial\n' > "$rb_log"
+doc=$(run_script doctor.sh 2>&1 || true)
+assert_contains "$doc" "rollback-partial" "M31 the partial outcome keeps its own line"
+assert_contains "$doc" "global(upload,v6)" "M31 the v6 coverage gap is still named"
+assert_contains "$doc" "rollback-unverified" "M31 the unverified rows get a line of their own"
+assert_contains "$doc" "qos.devices.up:192.168.43.9" "M31 the unverified row appears by name"
+assert_contains "$doc" "qos.devices:192.168.43.8" "M31 the second unverified row appears too"
+printf '1|apply-global-up|wlan1|512|256|connectivity failed after apply|pass|fail|kept\n' > "$rb_log"
+doc=$(run_script doctor.sh 2>&1 || true)
+assert_contains "$doc" "rollback-kept" "M31 the kept outcome gets its own line"
+assert_contains "$doc" "the limit is in place" "M31 kept says a limit is in place"
+assert_contains "$doc" "wlan1" "M31 kept names the interface"
+printf '1|apply-global-up|wlan1|512|256|connectivity failed after apply|pass|fail|none-in-place\n' > "$rb_log"
+doc=$(run_script doctor.sh 2>&1 || true)
+assert_contains "$doc" "rollback-none-in-place" "M31 the none-in-place outcome gets its own line"
+assert_contains "$doc" "no limit in place" "M31 none-in-place says the limit is not in place"
+printf '1|apply-global-up|wlan1|512|256|the rules were incoherent|pass|fail|removed\n' > "$rb_log"
+doc=$(run_script doctor.sh 2>&1 || true)
+assert_contains "$doc" "rollback-removed" "M31 the removed outcome gets its own line"
+assert_contains "$doc" "removed the limit" "M31 removed says the limit was removed"
+pass "M31: doctor names every rollback outcome and keeps both lists"
+
 finish

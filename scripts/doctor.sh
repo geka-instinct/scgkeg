@@ -826,9 +826,15 @@ check_rollback() {
         # restore is not a failure and it is not a full restore: it gets
         # its own line, in words, naming what could not be put back.
         last_state=$("$SCGKEG_TAIL" -n 1 "$rollback_log" 2>/dev/null | "$SCGKEG_AWK" -F'|' 'END { print $NF }')
+        last_iface=$("$SCGKEG_TAIL" -n 1 "$rollback_log" 2>/dev/null | "$SCGKEG_AWK" -F'|' '{ print $3 }')
+        last_reason=$("$SCGKEG_TAIL" -n 1 "$rollback_log" 2>/dev/null | "$SCGKEG_AWK" -F'|' '{ print $6 }')
+        # Field 6 can carry two lists: the IPv6 coverage gaps and the policy
+        # rows the rollback could not verify. Splitting one on top of the
+        # other swallowed the partial list, so each is taken out on its own.
+        partial_list=$(printf '%s' "$last_reason" | "$SCGKEG_AWK" '{ n = index($0, "; partial: "); if (!n) exit; s = substr($0, n + 11); m = index(s, "; unverified: "); if (m) s = substr(s, 1, m - 1); print s }')
+        unverified_list=$(printf '%s' "$last_reason" | "$SCGKEG_AWK" '{ n = index($0, "; unverified: "); if (n) print substr($0, n + 14) }')
+        rb_partial_lines=0
         if [ "$last_state" = "partial" ]; then
-            partial_list=$("$SCGKEG_TAIL" -n 1 "$rollback_log" 2>/dev/null | "$SCGKEG_AWK" -F'|' '{ n = split($6, a, "; partial: "); if (n > 1) print a[2] }')
-            rb_partial_lines=0
             # Entries are separated by ", "; the comma inside "(upload,v6)"
             # belongs to the entry, so a plain tr would split it in half.
             for rb_entry in $(printf '%s\n' "$partial_list" | "$SCGKEG_AWK" -F', ' '{ for (i = 1; i <= NF; i++) print $i }'); do
@@ -859,10 +865,21 @@ check_rollback() {
                 esac
             done
             [ "$rb_partial_lines" -gt 0 ] || warn rollback-partial "the last rollback restored the IPv4 rules but reported partial coverage: ${last:-unreadable}"
-            warn rollback-log "last rollback: ${last:-unreadable}"
-        else
-            warn rollback-log "last rollback: ${last:-unreadable}"
+        elif [ "$last_state" = "kept" ]; then
+            # The kernel kept the rules it holds, so a limit is in place even
+            # though the previous policy could not be restored.
+            warn rollback-kept "the last rollback could not restore the previous policy on ${last_iface:-the interface}; the kernel kept the limits it holds, so the limit is in place and nothing was removed"
+        elif [ "$last_state" = "none-in-place" ]; then
+            warn rollback-none-in-place "the last rollback left no limit in place on ${last_iface:-the interface}: nothing was restored and nothing was removed, and the next tick re-applies the previous policy"
+        elif [ "$last_state" = "removed" ]; then
+            warn rollback-removed "the last rollback removed the limit on ${last_iface:-the interface} to keep the connection working; the previous policy is still recorded and the next tick retries the restore"
         fi
+        # A policy row the rollback could not verify is named whatever the
+        # outcome: the kernel's own rules decided what stayed.
+        if [ -n "$unverified_list" ]; then
+            warn rollback-unverified "the last rollback could not verify these policy rows: $(printf '%s' "$unverified_list" | "$SCGKEG_SED" 's/,/, /g') — the kernel's rules decided what stayed, and nothing was removed because of a file"
+        fi
+        warn rollback-log "last rollback: ${last:-unreadable}"
     else
         ok rollback-log "no rollback recorded"
     fi
