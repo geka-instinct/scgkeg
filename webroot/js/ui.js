@@ -245,6 +245,7 @@ function deviceRow(row) {
   // is labelled as such and never guessed, and the model is only the DHCP
   // name (a guess), never the codename.
   const deviceCell = document.createElement("td");
+  deviceCell.dataset.label = "Device";
   deviceCell.textContent = orUnknown(id);
   const identityParts = [];
   if (vendor && vendor !== "Unknown") identityParts.push(vendor);
@@ -258,8 +259,9 @@ function deviceRow(row) {
 
   const stateText = state === "offline" ? `offline · last seen ${relativeTime(lastSeen)}` : state;
   const cells = [deviceCell];
-  [[ip], [mac], [stateText], [iface], [shownPolicy]].forEach(([value]) => {
+  [["IP", ip], ["MAC", mac], ["State", stateText], ["Interface", iface], ["Limit", shownPolicy]].forEach(([label, value]) => {
     const td = document.createElement("td");
+    td.dataset.label = label;
     td.textContent = orUnknown(value);
     cells.push(td);
   });
@@ -267,12 +269,14 @@ function deviceRow(row) {
   // the page used to drop it on the floor. Empty means no quota is set, which
   // is a fact, not a missing reading.
   const quotaCell = document.createElement("td");
+  quotaCell.dataset.label = "Quota";
   const quotaText = String(quota ?? "").trim();
   quotaCell.textContent = !quotaText || quotaText === "-" || quotaText === "none" ? "no quota" : quotaText;
   cells.push(quotaCell);
   // The timer cell is filled by the backend once; the countdown ticker takes
   // it over below (refreshDevices registers it from timers.sh list).
   const timerCell = document.createElement("td");
+  timerCell.dataset.label = "Timer";
   const timerText = String(timer ?? "").trim();
   timerCell.textContent = !timerText || timerText === "-" ? "no timer" : timerText;
   cells.push(timerCell);
@@ -282,6 +286,7 @@ function deviceRow(row) {
 
   const action = document.createElement("td");
   action.className = "actions";
+  action.dataset.label = "Action";
   const input = document.createElement("input");
   input.placeholder = "512 or 1M";
   input.inputMode = "numeric";
@@ -511,6 +516,15 @@ function setAge(id, epochMs) {
   setText(id, ageText(epochMs));
 }
 
+// Column names come from the table's own header row, so the stacked phone
+// layout can put a name in front of every value without a second list of
+// labels to keep in step with the markup.
+function tableLabels(body) {
+  const table = body.closest("table");
+  if (!table) return [];
+  return Array.from(table.querySelectorAll("thead th")).map(th => th.textContent.trim());
+}
+
 // fillTable(tbodyId, rows, emptyText, columnCount, mapRow)
 function fillTable(tbodyId, rows, emptyText, columns, mapRow) {
   const body = $(tbodyId);
@@ -520,11 +534,13 @@ function fillTable(tbodyId, rows, emptyText, columns, mapRow) {
     body.replaceChildren(tableMessage(emptyText));
     return;
   }
+  const labels = tableLabels(body);
   rows.forEach(row => {
     const tr = document.createElement("tr");
     const cells = mapRow(row);
     for (let i = 0; i < columns; i += 1) {
       const td = document.createElement("td");
+      td.dataset.label = labels[i] || "";
       td.textContent = orUnknown(cells[i]);
       tr.appendChild(td);
     }

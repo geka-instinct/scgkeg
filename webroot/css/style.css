@@ -144,3 +144,27 @@ canvas { width: 100%; height: 240px; display: block; }
 .kv .v { font-variant-numeric: tabular-nums; }
 .age { margin-top: 8px; color: var(--muted); font-size: 12px; }
 h2.sub { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 16px 0 6px; }
+
+/* Phone width: a nine-column devices table cannot be read sideways on a
+ * 412px screen, and the controls that apply a limit must not be the thing
+ * that scrolls out of reach. Below 640px the tab bar wraps so every tab is
+ * visible, and each table row becomes a block with its column name in
+ * front of every value, so the action buttons sit under the row instead of
+ * off the right edge. The desktop layout is untouched above 640px. */
+@media (max-width: 640px) {
+  .tabs { flex-wrap: wrap; overflow: visible; }
+  .scroll { overflow: visible; }
+  table { min-width: 0; }
+  table thead { display: none; }
+  table tr { display: block; border: 1px solid var(--line); border-radius: 8px; margin: 0 0 10px; padding: 6px 10px; }
+  table td { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 12px; border: 0; padding: 4px 0; text-align: right; }
+  table td::before { content: attr(data-label); color: var(--muted); text-align: left; flex: 0 0 auto; }
+  table td[data-label=""]::before { content: none; }
+  table td.actions { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-start; padding-top: 8px; }
+  table td.actions::before { content: none; }
+  /* The identity line belongs under the id it describes, not beside it. */
+  .device-sub { flex-basis: 100%; text-align: right; }
+  /* The rate field has to show what it accepts: the 600px rule narrows
+   * it to 76px, which cut "512 or 1M" down to "512 or 1V". */
+  .rate-inline { width: 104px; }
+}
