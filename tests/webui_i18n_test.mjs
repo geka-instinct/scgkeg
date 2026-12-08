@@ -8,7 +8,7 @@
 // a key that exists in one language only, a key used in markup that no
 // dictionary defines, a theme missing a token, or a physical direction left
 // in the stylesheet where a logical one belongs.
-import { cpSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { cpSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -235,17 +235,23 @@ check(i18n.t("no.such.key.at.all") === "no.such.key.at.all",
 // identifiers (device, generic, permissive, KernelSU, a kernel version).
 // Only the words belong in a dictionary; anything the lookup does not know is
 // shown exactly as the script printed it, never guessed at.
-const quotasScript = readFileSync(join(projectRoot, "scripts/quotas.sh"), "utf8");
+// The words come from more than one script (a quota period from quotas.sh, an
+// address type from device_manager.sh), so the "still emitted" check reads the
+// whole scripts directory rather than one file.
+const scriptsText = readdirSync(join(projectRoot, "scripts"))
+  .map(name => readFileSync(join(projectRoot, "scripts", name), "utf8"))
+  .join("\n");
 const enumWords = [
   ["quotas.period", "daily"], ["quotas.period", "weekly"], ["quotas.period", "monthly"],
-  ["quotas.action", "throttle"], ["quotas.action", "soft-block"]
+  ["quotas.action", "throttle"], ["quotas.action", "soft-block"],
+  ["devices.badge", "real"], ["devices.badge", "randomized"]
 ];
 for (const [group, word] of enumWords) {
   const key = `${group}.${word}`;
   check(Object.prototype.hasOwnProperty.call(en, key) && Object.prototype.hasOwnProperty.call(ar, key),
     `the word "${word}" is translated in both languages`);
-  check(quotasScript.indexOf(word) !== -1,
-    `quotas.sh still emits "${word}", so the label is not dead`);
+  check(scriptsText.indexOf(word) !== -1,
+    `the scripts still emit "${word}", so the label is not dead`);
 }
 check(ui.indexOf('enumLabel("quotas.period"') !== -1 && ui.indexOf('enumLabel("quotas.action"') !== -1,
   "the quotas table sends both columns through the word lookup");

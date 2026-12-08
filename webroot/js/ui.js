@@ -260,24 +260,28 @@ function deviceRow(row, labels = []) {
   const [id, ip, mac, state, iface, policy, quota, lastSeen, timer, vendor, name, badge] = row;
   const tr = document.createElement("tr");
   if (state === "offline") tr.className = "offline";
-  const shownPolicy = policy === "1kps" ? t("devices.softBlocked") : policy;
+  // One record, two render paths: this row and the detail page both draw the
+  // record that normalizeDevice() built, so the list and the page cannot
+  // disagree about what the backend said.
+  const record = normalizeDevice(row);
+  const shownPolicy = devicePolicyText(record);
 
-  // Device: the id on the first line, the identification under it. The
-  // vendor is certain only for a real MAC with an OUI hit; a randomized MAC
-  // is labelled as such and never guessed, and the model is only the DHCP
+  // Device: the id opens the detail page, the identification sits under it.
+  // The vendor is certain only for a real MAC with an OUI hit; a randomized
+  // MAC is labelled as such and never guessed, and the model is only the DHCP
   // name (a guess), never the codename.
   const deviceCell = document.createElement("td");
   deviceCell.dataset.label = labels[0] || "";
-  deviceCell.textContent = orUnknown(id);
-  const identityParts = [];
-  if (vendor && vendor !== "Unknown") identityParts.push(vendor);
-  if (name) identityParts.push(name);
-  let identity = identityParts.join(" · ");
-  if (badge && badge !== "unknown") identity += identity ? ` (${badge})` : `(${badge})`;
+  const openButton = document.createElement("button");
+  openButton.type = "button";
+  openButton.className = "linkish";
+  openButton.textContent = orUnknown(id);
+  openButton.setAttribute("aria-label", t("device.openAria", { device: orUnknown(id) }));
+  openButton.addEventListener("click", () => openDevice(record));
   const sub = document.createElement("span");
   sub.className = "device-sub";
-  sub.textContent = identity || t("devices.unknownDevice");
-  deviceCell.appendChild(sub);
+  sub.textContent = deviceIdentityText(record);
+  deviceCell.append(openButton, sub);
 
   const stateText = state === "offline" ? t("devices.offlineLastSeen", { age: relativeTime(lastSeen) }) : state;
   const cells = [deviceCell];
@@ -293,14 +297,14 @@ function deviceRow(row, labels = []) {
   const quotaCell = document.createElement("td");
   quotaCell.dataset.label = labels[6] || "";
   const quotaText = String(quota ?? "").trim();
-  quotaCell.textContent = !quotaText || quotaText === "-" || quotaText === "none" ? t("devices.noQuota") : quotaText;
+  quotaCell.textContent = deviceQuotaText(record);
   cells.push(quotaCell);
   // The timer cell is filled by the backend once; the countdown ticker takes
   // it over below (refreshDevices registers it from timers.sh list).
   const timerCell = document.createElement("td");
   timerCell.dataset.label = labels[7] || "";
   const timerText = String(timer ?? "").trim();
-  timerCell.textContent = !timerText || timerText === "-" ? t("devices.noTimer") : timerText;
+  timerCell.textContent = deviceTimerText(record);
   cells.push(timerCell);
   cells.forEach(td => tr.appendChild(td));
   tr._timerCell = timerCell;
@@ -821,8 +825,351 @@ function bindDisplaySettings() {
   });
 }
 
+/* ---------- device detail page ---------- */
+// normalizeDevice() is the single place a device row becomes a record. The
+// list row and this page both render that record, and the record holds raw
+// values only: every word is looked up at render time, so switching language
+// cannot leave a label from the previous language sitting in a stored record.
+export function normalizeDevice(row) {
+  const [id, ip, mac, state, iface, policy, quota, lastSeen, timer, vendor, name, badge] = row;
+  const text = value => String(value ?? "").trim();
+  return {
+    id: text(id),
+    ip: text(ip),
+    mac: text(mac),
+    state: text(state),
+    offline: text(state) === "offline",
+    iface: text(iface),
+    policy: text(policy),
+    quota: text(quota),
+    timer: text(timer),
+    lastSeen: Number(lastSeen || 0),
+    vendor: text(vendor),
+    name: text(name),
+    badge: text(badge)
+  };
+}
+
+export function deviceIdentityText(record) {
+  const parts = [];
+  if (record.vendor && record.vendor !== "Unknown") parts.push(record.vendor);
+  if (record.name) parts.push(record.name);
+  let text = parts.join(" · ");
+  if (record.badge && record.badge !== "unknown") {
+    const badge = enumLabel("devices.badge", record.badge);
+    text += text ? ` (${badge})` : `(${badge})`;
+  }
+  return text || t("devices.unknownDevice");
+}
+
+export function devicePolicyText(record) {
+  if (!record.policy) return t("common.unknown");
+  return record.policy === "1kps" ? t("devices.softBlocked") : record.policy;
+}
+
+export function deviceQuotaText(record) {
+  const value = record.quota;
+  return !value || value === "-" || value === "none" ? t("devices.noQuota") : value;
+}
+
+export function deviceTimerText(record) {
+  return !record.timer || record.timer === "-" ? t("devices.noTimer") : record.timer;
+}
+
+let currentDevice = null;
+
+function detailField(labelKey, value) {
+  const wrap = document.createElement("div");
+  wrap.className = "detail-field";
+  const k = document.createElement("span");
+  k.className = "k";
+  k.textContent = t(labelKey);
+  const v = document.createElement("span");
+  v.className = "v";
+  v.textContent = value;
+  wrap.append(k, v);
+  return wrap;
+}
+
+function detailBlock(titleKey, id) {
+  const box = document.createElement("div");
+  box.className = "detail-block";
+  const heading = document.createElement("h2");
+  heading.className = "sub";
+  heading.textContent = t(titleKey);
+  box.appendChild(heading);
+  if (id) box.id = id;
+  return box;
+}
+
+function devicePage(record) {
+  const body = $("deviceBody");
+  if (!body) return;
+  body.replaceChildren();
+  const title = $("deviceTitle");
+  if (title) title.textContent = record.id || record.mac || t("device.title");
+
+  const identity = detailBlock("device.identity");
+  const kv = document.createElement("div");
+  kv.className = "kv";
+  kv.append(
+    detailField("device.fields.mac", orUnknown(record.mac)),
+    detailField("device.fields.ip", orUnknown(record.ip)),
+    detailField("device.fields.vendor", record.vendor && record.vendor !== "Unknown" ? record.vendor : t("common.unknown")),
+    detailField("device.fields.name", record.name || t("common.unknown")),
+    detailField("device.fields.badge", record.badge && record.badge !== "unknown" ? enumLabel("devices.badge", record.badge) : t("common.unknown")),
+    detailField("device.fields.iface", orUnknown(record.iface)),
+    detailField("device.fields.state", record.offline ? t("devices.offlineLastSeen", { age: relativeTime(record.lastSeen) }) : orUnknown(record.state))
+  );
+  identity.appendChild(kv);
+  body.appendChild(identity);
+
+  const policy = detailBlock("device.policy");
+  const policyKv = document.createElement("div");
+  policyKv.className = "kv";
+  policyKv.append(
+    detailField("device.fields.downloadLimit", devicePolicyText(record)),
+    detailField("device.fields.uploadLimit", t("device.uploadNotReported")),
+    detailField("device.fields.quota", deviceQuotaText(record))
+  );
+  policy.appendChild(policyKv);
+
+  const rate = document.createElement("input");
+  rate.inputMode = "numeric";
+  rate.className = "rate-inline";
+  rate.placeholder = t("devices.ratePlaceholder");
+  const duration = document.createElement("input");
+  duration.className = "rate-inline";
+  duration.placeholder = t("devices.durationPlaceholder");
+  const applyDown = document.createElement("button");
+  applyDown.type = "button";
+  applyDown.className = "primary";
+  applyDown.textContent = t("common.apply");
+  const applyUp = document.createElement("button");
+  applyUp.type = "button";
+  applyUp.textContent = t("device.applyUpload");
+  const clearUp = document.createElement("button");
+  clearUp.type = "button";
+  clearUp.textContent = t("device.clearUpload");
+  const block = document.createElement("button");
+  block.type = "button";
+  block.textContent = t("devices.softBlock");
+  const remove = document.createElement("button");
+  remove.type = "button";
+  remove.className = "danger";
+  remove.textContent = t("common.remove");
+  const actions = document.createElement("div");
+  actions.className = "row";
+  actions.append(rate, duration, applyDown, applyUp, clearUp, block, remove);
+  policy.appendChild(actions);
+
+  const uploadNote = document.createElement("p");
+  uploadNote.className = "hint";
+  uploadNote.textContent = t("device.uploadNote");
+  policy.appendChild(uploadNote);
+  body.appendChild(policy);
+
+  applyDown.addEventListener("click", async () => {
+    try {
+      const value = assertRate(rate.value);
+      busy(applyDown, true);
+      if (duration.value.trim()) notice(await runJob(t("job.applyingTimedDeviceLimit"), "timers.sh", ["device", record.ip, value, assertDuration(duration.value)]), "ok");
+      else notice(await runJob(t("job.applyingDeviceLimit"), "device_manager.sh", ["apply", record.ip, value]), "ok");
+      await refreshDevices({ fresh: false });
+      await refreshDeviceDetail();
+    } catch (error) {
+      noticeError(error);
+    } finally {
+      busy(applyDown, false);
+    }
+  });
+
+  applyUp.addEventListener("click", async () => {
+    try {
+      const value = assertRate(rate.value);
+      busy(applyUp, true);
+      notice(await runJob(t("job.applyingDeviceUpload"), "qos_engine.sh", ["apply-device-up", record.ip, value]), "ok");
+      await refreshDeviceDetail();
+    } catch (error) {
+      noticeError(error);
+    } finally {
+      busy(applyUp, false);
+    }
+  });
+
+  clearUp.addEventListener("click", async () => {
+    try {
+      busy(clearUp, true);
+      notice(await runJob(t("job.clearingDeviceUpload"), "qos_engine.sh", ["remove-device-up", record.ip]), "ok");
+      await refreshDeviceDetail();
+    } catch (error) {
+      noticeError(error);
+    } finally {
+      busy(clearUp, false);
+    }
+  });
+
+  block.addEventListener("click", async () => {
+    try {
+      busy(block, true);
+      const args = ["block", record.ip];
+      if (duration.value.trim()) args.push(assertDuration(duration.value));
+      notice(await runJob(t("job.softBlocking"), "timers.sh", args), "ok");
+      await refreshDevices({ fresh: false });
+      await refreshDeviceDetail();
+    } catch (error) {
+      noticeError(error);
+    } finally {
+      busy(block, false);
+    }
+  });
+
+  remove.addEventListener("click", async () => {
+    try {
+      busy(remove, true);
+      await runJob(t("job.removingDeviceLimit"), "device_manager.sh", ["remove", record.ip]);
+      notice(t("devices.limitRemoved", { ip: record.ip }), "ok");
+      await refreshDevices({ fresh: false });
+      await refreshDeviceDetail();
+    } catch (error) {
+      noticeError(error);
+    } finally {
+      busy(remove, false);
+    }
+  });
+
+  const live = document.createElement("div");
+  live.id = "deviceLive";
+  body.appendChild(live);
+}
+
+async function openDevice(record) {
+  currentDevice = record;
+  devicePage(record);
+  activateTab("device");
+  await refreshDeviceDetail();
+}
+
+// The live half of the detail page: what the backend reports now, for this
+// device. Every block says where its number came from, and anything the
+// backend does not report per device stays unknown rather than borrowed from
+// an interface-wide reading.
+async function refreshDeviceDetail() {
+  const live = $("deviceLive");
+  const record = currentDevice;
+  if (!live || !record) return;
+  live.replaceChildren();
+
+  const timers = detailBlock("device.fields.timer");
+  const timerKv = document.createElement("div");
+  timerKv.className = "kv";
+  timers.appendChild(timerKv);
+  live.appendChild(timers);
+
+  const kernel = detailBlock("device.kernel");
+  const kernelKv = document.createElement("div");
+  kernelKv.className = "kv";
+  kernel.appendChild(kernelKv);
+  const kernelNote = document.createElement("p");
+  kernelNote.className = "hint";
+  kernelNote.textContent = t("device.kernelNote");
+  kernel.appendChild(kernelNote);
+  live.appendChild(kernel);
+
+  const traffic = detailBlock("device.traffic");
+  const scroll = document.createElement("div");
+  scroll.className = "scroll";
+  const table = document.createElement("table");
+  const thead = document.createElement("thead");
+  const headRow = document.createElement("tr");
+  ["traffic.col.day", "traffic.col.down", "traffic.col.up", "traffic.col.dropped"].forEach(key => {
+    const th = document.createElement("th");
+    th.textContent = t(key);
+    headRow.appendChild(th);
+  });
+  thead.appendChild(headRow);
+  const tbody = document.createElement("tbody");
+  table.append(thead, tbody);
+  scroll.appendChild(table);
+  traffic.appendChild(scroll);
+  const readAt = document.createElement("div");
+  readAt.className = "age";
+  traffic.appendChild(readAt);
+  live.appendChild(traffic);
+
+  try {
+    const rows = await api.timers();
+    const mine = rows.find(row => row[0] === "device" && row[1] === record.ip);
+    timerKv.appendChild(detailField("device.fields.timer", mine ? t("time.endsIn", { time: formatRemaining(Number(mine[2])) }) : deviceTimerText(record)));
+  } catch (error) {
+    timerKv.appendChild(detailField("device.fields.timer", error.message || t("common.unknown")));
+  }
+
+  try {
+    const state = await api.kernelState(record.iface);
+    const parsed = parseKernelState(state.stdout);
+    kernelKv.append(
+      detailField("dash.upload", kernelLabel(parsed.upload)),
+      detailField("dash.download", kernelLabel(parsed.download)),
+      detailField("dash.verdict", kernelLabel(parsed.verdict, "verdict"))
+    );
+  } catch (error) {
+    kernelKv.append(
+      detailField("dash.upload", t("common.unknown")),
+      detailField("dash.download", t("common.unknown")),
+      detailField("dash.verdict", error.message || t("common.unknown"))
+    );
+  }
+
+  try {
+    const result = await api.analyticsDevices();
+    const rows = String(result.stdout || "").trim().split(/\r?\n/).filter(Boolean).map(line => line.split("|"))
+      .filter(row => row[1] === record.mac);
+    if (!rows.length) {
+      fillTableIn(tbody, [], result.ok ? t("device.noTraffic") : t("common.notAvailable", { detail: orUnknown(result.stderr || result.code) }), 4, row => row);
+    } else {
+      fillTableIn(tbody, rows.slice(-14).reverse(), t("device.noTraffic"), 4, row => [
+        row[0], bytesCell(row[2]), bytesCell(row[3]), row[4]
+      ]);
+    }
+    readAt.textContent = ageText(Date.now());
+  } catch (error) {
+    fillTableIn(tbody, [], error.message || t("common.unknown"), 4, row => row);
+    readAt.textContent = ageText(0);
+  }
+}
+
+// fillTable() looks its tbody up by id; the detail page builds its table at
+// render time, so it fills the node it just created instead of a second id.
+function fillTableIn(body, rows, emptyText, columns, mapRow) {
+  if (!body) return;
+  body.replaceChildren();
+  if (!rows.length) {
+    const tr = document.createElement("tr");
+    const td = document.createElement("td");
+    td.colSpan = columns;
+    td.textContent = emptyText;
+    tr.appendChild(td);
+    body.appendChild(tr);
+    return;
+  }
+  const labels = tableLabels(body);
+  rows.forEach(row => {
+    const tr = document.createElement("tr");
+    const cells = mapRow(row);
+    for (let i = 0; i < columns; i += 1) {
+      const td = document.createElement("td");
+      td.dataset.label = labels[i] || "";
+      td.textContent = orUnknown(cells[i]);
+      tr.appendChild(td);
+    }
+    body.appendChild(tr);
+  });
+}
+
 function bind() {
   bindDisplaySettings();
+  $("deviceBack")?.addEventListener("click", () => activateTab("devices"));
   document.querySelectorAll(".tab").forEach(tab => tab.addEventListener("click", () => activateTab(tab.dataset.tab)));
 
   $("refreshClients")?.addEventListener("click", refreshClients);

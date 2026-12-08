@@ -374,6 +374,20 @@ resetBridgeState();
     eq(uiModule.usageSubsetNote(30, 30), "", "usageSubsetNote: exactly one page is not a subset");
     eq(uiModule.bytesCell("0"), "0 B", "bytesCell: a real zero is still shown as a zero");
     check(typeof serviceHealthState === "function", "ui.js exports serviceHealthState");
+
+    // --- the device detail page renders the same record as the list -------
+    contains(uiSource, "export function normalizeDevice", "ui.js builds one device record");
+    check(/deviceRow[\s\S]{0,600}normalizeDevice\(row\)/.test(uiSource),
+      "the device row renders the shared record");
+    check(/function devicePage\(record\)[\s\S]{0,2000}devicePolicyText\(record\)/.test(uiSource),
+      "the device page renders the same record through the same helpers");
+    contains(uiSource, "refreshDeviceDetail", "ui.js refreshes the live half of the device page");
+    contains(pageHtml, 'id="deviceBody"', "index.html has the device detail section");
+    contains(pageHtml, 'id="deviceBack"', "the device page can go back to the list");
+    contains(uiSource, 't("device.uploadNotReported")',
+      "the device page says a per-device upload limit is not reported instead of borrowing one");
+    check(!/device\.fields\.uploadLimit", record\.policy/.test(uiSource),
+      "the device page never fills the upload limit with the download policy");
     const running = "Interface: wlan0\nMode: devices-only\nSupervisor: running (heartbeat 3s ago)\n";
     const unknown = "Interface: wlan0\nMode: devices-only\nSupervisor: running (heartbeat unknown)\n";
     const justStarted = "Interface: wlan0\nMode: devices-only\nSupervisor: running (heartbeat 0s ago)\n";

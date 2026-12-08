@@ -348,6 +348,30 @@ h2.sub { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; colo
 [dir="rtl"] input, [dir="rtl"] select, [dir="rtl"] button { text-align: right; }
 [dir="rtl"] table td::before { text-align: right; }
 
+/* The device id in the list is the way into the detail page: a button that
+ * reads as the text it replaces, so the row still looks like a row. */
+.linkish {
+  background: none;
+  border: 0;
+  padding: 0;
+  min-height: 0;
+  color: var(--accent-strong);
+  font: inherit;
+  font-weight: 600;
+  text-align: start;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.linkish:hover:not(:disabled) { border: 0; color: var(--accent); }
+
+/* Device detail blocks: a heading, then key/value pairs that stack on a
+ * phone. */
+.detail-block { margin-top: 16px; }
+.detail-block:first-child { margin-top: 0; }
+.detail-block .kv { grid-template-columns: minmax(96px, auto) 1fr; }
+.detail-field { display: contents; }
+.device-head { justify-content: space-between; }
+
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; animation: none !important; }
 }
