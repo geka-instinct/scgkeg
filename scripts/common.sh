@@ -1575,6 +1575,41 @@ scgkeg_ingress_police_count_for_ip() {
         END { print n + 0 }'
 }
 
+# Rate in kbit of the ingress police node that matches this exact address at
+# this prio. The pref-wide "first rate" is wrong for a device holding two IPv6
+# addresses: it reports whichever node sits first in the listing, so a node
+# whose rate drifted on the second address reads clean and the rollback says
+# "restored" for a filter that no longer carries the recorded rate.
+scgkeg_ingress_rate_for_ip() {
+    rate_iface="$1"
+    rate_prio="$2"
+    rate_address="$3"
+    rate_proto="${4:-ipv6}"
+    scgkeg_valid_iface "$rate_iface" || return 1
+    scgkeg_valid_uint "$rate_prio" || return 1
+    rate_address=${rate_address%/128}
+    rate_address=$(scgkeg_ipv6_expand "$rate_address" 2>/dev/null) || return 1
+    text=$(scgkeg_ingress_listing "$rate_iface" 2>/dev/null | "$SCGKEG_AWK" -v want="$rate_prio" -v proto="$rate_proto" -v addr="$rate_address" '
+        function pad6(x) { x = tolower(x); gsub(/^0+/, "", x); if (x == "") x = "0"; while (length(x) < 4) x = "0" x; return x }
+        function expand6(a,   i, left, right, lg, rg, miss, out, L, R, k, n) { sub(/\/.*$/, "", a); a = tolower(a); i = index(a, "::"); if (i == 0) { n = split(a, L, ":"); out = ""; for (k = 1; k <= n; k++) out = out pad6(L[k]) (k < n ? ":" : ""); return out } left = substr(a, 1, i - 1); right = substr(a, i + 2); lg = (left == "" ? 0 : split(left, L, ":")); rg = (right == "" ? 0 : split(right, R, ":")); miss = 8 - lg - rg; out = ""; for (k = 1; k <= lg; k++) out = out pad6(L[k]) ":"; for (k = 1; k <= miss; k++) out = out "0000:"; for (k = 1; k <= rg; k++) out = out pad6(R[k]) (k < rg ? ":" : ""); return out }
+        BEGIN { split(addr, g, ":"); w1 = g[1] g[2]; w2 = g[3] g[4]; w3 = g[5] g[6]; w4 = g[7] g[8] }
+        /^filter / { cur = ""; pr = ""; matched = 0; h8 = 0; h12 = 0; h16 = 0; h20 = 0
+            for (i = 1; i <= NF; i++) { if ($i == "pref" || $i == "prio") cur = $(i + 1); if ($i == "protocol") pr = $(i + 1) } }
+        $1 == "match" && $2 == "ip6" && $3 == "src" && expand6($4) == addr { matched = 1 }
+        $1 == "match" && $3 == "at" && ($4 == 8 || $4 == 12 || $4 == 16 || $4 == 20) {
+            w = tolower($2); sub(/\/.*$/, "", w)
+            if ($4 == 8 && w == w1) h8 = 1
+            if ($4 == 12 && w == w2) h12 = 1
+            if ($4 == 16 && w == w3) h16 = 1
+            if ($4 == 20 && w == w4) h20 = 1
+        }
+        /police/ && /rate/ && cur == want && pr == proto && (matched || (h8 && h12 && h16 && h20)) {
+            for (i = 1; i < NF; i++) if ($i == "rate") { print $(i + 1); exit }
+        }')
+    [ -n "$text" ] || return 1
+    scgkeg_rate_text_kbit "$text"
+}
+
 # Number of filter nodes at one pref on the egress root of IFACE, for one
 # protocol (third argument, default `ip`). A node line carries a flowid;
 # the chain header and the hash-table header do not.

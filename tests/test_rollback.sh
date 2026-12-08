@@ -781,4 +781,27 @@ doc=$(run_script doctor.sh 2>&1 || true)
 assert_contains "$doc" "kernel-rules" "M32 doctor reports the live reading from the same function"
 pass "M32: the kernel reading has four values and never changes the kernel"
 
+# --- M35: the v6 live-check reads the rate on the v6 side -------------------
+# A device with two IPv6 addresses gets one police node per address at the same
+# prio. The check took the pref-wide "first rate", so a node whose rate drifted
+# on the second address read clean off the first node and the rollback reported
+# "restored" for a filter that no longer carried the recorded rate.
+reset_env
+run_script qos_engine.sh apply-global-up 512 wlan1 >/dev/null 2>&1 || fail "M35 setup apply-global-up failed"
+printf '192.168.43.5|aa:bb:cc:dd:ee:01|REACHABLE||\n2001:db8::5|aa:bb:cc:dd:ee:01|REACHABLE|wlan1|ipv6\n2001:db8::6|aa:bb:cc:dd:ee:01|REACHABLE|wlan1|ipv6\n' > "$STATE/data/clients.snapshot"
+run_script qos_engine.sh apply-device-up 192.168.43.5 128 wlan1 >/dev/null 2>&1 || fail "M35 setup apply-device-up failed"
+assert_eq "$(grep -c "match ip6 src 2001:0db8:0000:0000:0000:0000:0000:0006/128 police rate 128Kbit" "$TC_STATE/ingressfilters.wlan1")" "1" "M35 the second address gets its own node at 128Kbit"
+sed -i 's|\(match ip6 src 2001:0db8:0000:0000:0000:0000:0000:0006/128 police rate \)128Kbit|\1512Kbit|' "$TC_STATE/ingressfilters.wlan1"
+assert_eq "$(grep -c "0000:0006/128 police rate 512Kbit" "$TC_STATE/ingressfilters.wlan1")" "1" "M35 the second address node drifted to 512Kbit"
+ping_seq pass pass fail fail pass
+run_script qos_engine.sh apply-global-up 256 wlan1 >/dev/null 2>&1 && fail "M35 apply-global-up succeeded despite the post-apply connectivity failure" || pass "M35 the apply fails when connectivity breaks after it"
+# The rollback must put the recorded rate back on that address's own node.
+# Before the fix the check read the pref-wide first rate, found the first
+# address's 128Kbit, called the second node clean, skipped the reinstall and
+# left the device capped at 512Kbit while reporting a full restore.
+assert_eq "$(grep -c "0000:0006/128 police rate 128Kbit" "$TC_STATE/ingressfilters.wlan1")" "1" "M35 the rollback restores the recorded rate on the second address"
+assert_eq "$(grep -c "0000:0006/128 police rate 512Kbit" "$TC_STATE/ingressfilters.wlan1")" "0" "M35 the drifted 512Kbit node is not left in place"
+assert_contains "$(cat "$LOG")" "restore_ok=1" "M35 a repaired v6 rate is a full restore"
+pass "M35: the v6 check reads the rate on the v6 side, per address"
+
 finish

@@ -2046,7 +2046,7 @@ ingress_device_single() (
     iface="$1"; prio="$2"; address="$3"; kbps="$4"; proto="${5:-ip}"
     if [ "$proto" = "ipv6" ]; then
         [ "$(scgkeg_ingress_police_count_for_ip "$iface" "$prio" "$address/128" ipv6 2>/dev/null)" = "1" ] || return 1
-        rate=$(scgkeg_ingress_first_rate_kbit "$iface" "$prio" ipv6 2>/dev/null || true)
+        rate=$(scgkeg_ingress_rate_for_ip "$iface" "$prio" "$address" ipv6 2>/dev/null || true)
         [ -n "$rate" ] && [ "$rate" = "$kbps" ] || return 1
         scgkeg_ingress_has_ip6 "$iface" "$prio" "$address" 2>/dev/null
         return $?
