@@ -739,7 +739,7 @@ qos_kernel_rules_state() (
     # A class the kernel does not hold is not a broken rule: it is simply
     # not in place, and the next tick re-applies it.
     if [ -f "$DEVICE_FILE" ]; then
-        while IFS='|' read -r ks_ip ks_kbps ks_class ks_dev_if _ks_ts; do
+        while IFS='|' read -r ks_ip _ks_kbps ks_class ks_dev_if _ks_ts; do
             [ -n "$ks_ip" ] || continue
             [ -n "$ks_class" ] || continue
             [ -n "$ks_dev_if" ] || continue
@@ -753,7 +753,7 @@ qos_kernel_rules_state() (
     fi
     # Device upload nodes: same rule, read from the kernel's police node.
     if [ -f "$DEVICE_UP_FILE" ]; then
-        while IFS='|' read -r ks_ip ks_kbps ks_prio ks_dev_if _ks_ts; do
+        while IFS='|' read -r ks_ip _ks_kbps ks_prio ks_dev_if _ks_ts; do
             [ -n "$ks_ip" ] || continue
             [ -n "$ks_prio" ] || continue
             [ -n "$ks_dev_if" ] || continue
@@ -899,11 +899,11 @@ qos_rollback() (
     # A policy row nobody can verify against the kernel is a reporting fact,
     # never a deletion reason. It is named in qos.error, in the rollback log
     # and in doctor, and it changes no kernel decision (M28).
-    rb_unverified_list=$(qos_policy_unverifiable_rows 2>/dev/null | "$SCGKEG_AWK" '!seen[$0]++ { if (n++) printf ", "; printf "%s", $0 } END { if (n) print "" }' 2>/dev/null || true)
+    rb_unverified_list=$(qos_policy_unverifiable_rows 2>/dev/null | "$SCGKEG_AWK" '!seen[$0]++ { if (n++) printf ","; printf "%s", $0 } END { if (n) print "" }' 2>/dev/null || true)
     rb_unverified_note=""
     rb_unverified_token=""
     if [ -n "$rb_unverified_list" ]; then
-        rb_unverified_note=" (policy rows that could not be verified: $rb_unverified_list)"
+        rb_unverified_note=" (policy rows that could not be verified: $(printf '%s' "$rb_unverified_list" | "$SCGKEG_SED" 's/,/, /g'))"
         rb_unverified_token=" unverified=$rb_unverified_list"
     fi
     case "$rb_state" in
@@ -3360,7 +3360,18 @@ reconcile() (
             reconcile_up_ipv6 "$active" "$up_rate"
         elif apply_global_up "$up_rate" "$active" >/dev/null 2>&1; then
             record_limit_lost upload upload-policy-lost "iface=$active rate=${up_rate}kps"
-            scgkeg_log "upload limit restored: iface=$active rate=${up_rate}kps"
+            # "restored" is a claim about the whole recorded policy, and the
+            # v4 catch-all alone cannot support it: on a kernel that rejects
+            # IPv6 filters the re-apply leaves IPv6 upload open while the v4
+            # node reads fine. Gate the claim on the same two facts the
+            # rollback's live-check uses — what the policy now records, and
+            # whether the kernel holds the v6 node (M29).
+            up_v6_after=$(scgkeg_get_config "$POLICY_UP_FILE" IPV6 2>/dev/null || true)
+            if [ "$up_v6_after" = "full" ] && ingress_global_matches "$active" "$up_rate" ipv6; then
+                scgkeg_log "upload limit restored: iface=$active rate=${up_rate}kps"
+            else
+                scgkeg_log "upload limit restored for IPv4 only: iface=$active rate=${up_rate}kps ipv6=${up_v6_after:-unknown} — IPv6 upload is not limited"
+            fi
         else
             record_limit_lost upload repair-failed "iface=$active rate=${up_rate}kps"
             scgkeg_log "WARNING: upload limit repair failed on $active: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"

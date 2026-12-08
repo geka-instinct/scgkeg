@@ -108,4 +108,17 @@ else
     pass "workers handle both relative and absolute invocation"
 fi
 
+# --- every scgkeg_* helper that is called is defined ----------------------
+# An undefined helper is an empty value at runtime, not an error: the
+# download-root state read called scgkeg_class_rate_kbit for a whole
+# release cycle and silently read every healthy kernel as broken.
+undefined_helpers=$(
+    grep -ohE '(^|[[:space:];&|(])scgkeg_[a-z0-9_]+([[:space:]]|$)' "$PROJECT_ROOT"/scripts/*.sh "$PROJECT_ROOT"/*.sh 2>/dev/null | grep -oE 'scgkeg_[a-z0-9_]+' | sort -u |
+    while read -r fn; do
+        [ -n "$fn" ] || continue
+        grep -qE "^[[:space:]]*${fn}[[:space:]]*\(\)" "$PROJECT_ROOT"/scripts/*.sh "$PROJECT_ROOT"/*.sh 2>/dev/null || printf '%s\n' "$fn"
+    done
+)
+assert_eq "$undefined_helpers" "" "every scgkeg_* helper that is called is defined somewhere in the repo"
+
 finish

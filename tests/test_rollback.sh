@@ -660,4 +660,42 @@ doc=$(run_script doctor.sh 2>&1 || true)
 assert_contains "$doc" "192.168.43.9" "M28 doctor names the malformed row"
 pass "M28: a malformed policy row never deletes a live limit"
 
+# --- M29: reconcile never claims a full upload restore from the v4 node ---
+# On a kernel that rejects IPv6 filters the apply records IPV6=partial-ipv6.
+# reconcile then saw the IPv4 catch-all missing, re-applied, and logged
+# "upload limit restored" — a full restore of a policy that was never fully
+# installed. The claim is gated on the same two facts the rollback's
+# live-check uses: what the policy records and what the kernel holds.
+reset_env
+printf 'qdisc clsact ffff: parent ffff:fff1\n' > "$TC_STATE/ingress.wlan1"
+: > "$TC_STATE/fail-ipv6"
+run_script qos_engine.sh apply-global-up 256 wlan1 >/dev/null 2>&1 || fail "M29 setup apply-global-up failed"
+assert_not_contains "$(sed -n 's/^IPV6=//p' "$STATE/data/global.up.conf")" "full" "M29 the recorded policy says IPv6 upload is not full"
+: > "$TC_STATE/ingressfilters.wlan1"
+rm -f "$LOG"
+run_script qos_engine.sh reconcile >/dev/null 2>&1
+assert_not_contains "$(cat "$LOG")" "upload limit restored:" "M29 reconcile does not claim a full upload restore when IPv6 was never installed"
+assert_contains "$(cat "$LOG")" "upload limit restored for IPv4 only" "M29 reconcile says the restore is IPv4 only"
+pass "M29: reconcile does not claim a full upload restore it cannot verify"
+
+# --- M30: a healthy download root reads kept ------------------------------
+# Every state test so far was upload-only, so the download-root line of
+# qos_kernel_rules_state never executed and an undefined rate reader made
+# every kernel with a download root read broken — which means restore_ok=
+# removed and fail-open on a healthy kernel. A download root and a device
+# class that the kernel holds at their recorded rates must read kept.
+reset_env
+run_script qos_engine.sh apply-global 512 wlan1 >/dev/null 2>&1 || fail "M30 setup apply-global failed"
+run_script qos_engine.sh apply-device 192.168.43.5 256 wlan1 >/dev/null 2>&1 || fail "M30 setup apply-device failed"
+assert_contains "$(cat "$TC_STATE/classes.wlan1")" "1:1" "M30 the kernel holds the root class"
+assert_contains "$(cat "$TC_STATE/classes.wlan1")" "512Kbit" "M30 the root class carries its recorded rate"
+printf '192.168.43.9|0|1:110|wlan1\n' >> "$STATE/data/qos.devices"
+ping_seq pass pass fail fail pass
+run_script qos_engine.sh apply-device 192.168.43.6 128 wlan1 >/dev/null 2>&1 && fail "M30 the second apply succeeded despite the post-apply connectivity failure" || pass "M30 the apply fails when connectivity breaks after it"
+assert_contains "$(cat "$TC_STATE/qdisc.wlan1")" "htb" "M30 the healthy download root survives the rollback"
+assert_contains "$(cat "$TC_STATE/classes.wlan1")" "512Kbit" "M30 the root class is still at its recorded rate"
+assert_not_contains "$(cat "$LOG")" "restore_ok=removed" "M30 a healthy download root is never removed"
+assert_contains "$(cat "$LOG")" "restore_ok=1" "M30 the rollback restores the previous policy over the healthy root"
+pass "M30: a healthy download root is never removed by a rollback"
+
 finish

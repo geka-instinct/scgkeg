@@ -1372,6 +1372,17 @@ scgkeg_rate_field_kbit() {
     }'
 }
 
+# The rate field of a class record, in kbit/s (as a number), read from tc.
+# Nothing when the class is not in the kernel. Display and verification
+# helper: it never installs anything.
+scgkeg_class_rate_kbit() {
+    rate_iface="${1:-}"
+    rate_id="${2:-}"
+    line=$(scgkeg_class_line "$rate_iface" "$rate_id" 2>/dev/null) || return 1
+    [ -n "$line" ] || return 1
+    scgkeg_rate_text_kbit "$(scgkeg_rate_field_kbit "$line")" 2>/dev/null
+}
+
 scgkeg_class_rate_ok() {
     class_iface="$1"
     class_id="$2"
