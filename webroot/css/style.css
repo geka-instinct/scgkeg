@@ -1,21 +1,151 @@
 /* SCGKEG WebUI — shared stylesheet
  * Author: GEKA (@GEKA_EP)
  * Channel: https://t.me/SCGKEG
+ *
+ * Three themes, one structure. Every colour the page draws is a token, and
+ * every token a theme needs is declared in each of the three theme blocks
+ * below: the node harness asserts that, so a new token cannot land in one
+ * theme and be missing in another (which is how a light theme ends up with
+ * an unreadable card). `:root` carries the dark values as the default, so a
+ * page whose prefs script failed still renders correctly.
+ *
+ * Layout uses logical properties (inline start/end) throughout, so the same
+ * stylesheet serves the left-to-right and the right-to-left page without a
+ * second set of overrides.
  */
 
 :root {
   color-scheme: dark;
+
+  /* structure, not colour: the same in every theme */
+  --blur: 18px;
+  --radius: 18px;
+  --radius-sm: 10px;
+  --shadow: 0 20px 44px -26px var(--glass-shadow);
+  --font: 14px/1.45 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+
+  /* dark (default) */
   --bg: #0b1120;
-  --panel: #111827;
+  --bg-grad-a: #16233f;
+  --bg-grad-b: #0c1626;
+  --panel: rgba(24, 34, 54, 0.55);
   --panel-raised: #172033;
-  --line: #26344d;
+  --line: rgba(148, 168, 204, 0.22);
   --text: #e5edf8;
   --muted: #91a0b8;
   --accent: #4f9cff;
   --accent-strong: #75b4ff;
+  --accent-soft: rgba(79, 156, 255, 0.16);
+  --on-accent: #06101f;
   --good: #30c48d;
   --warn: #f2b84b;
   --bad: #ef6b73;
+  --glass-bg: rgba(24, 34, 54, 0.55);
+  --glass-bg-strong: rgba(30, 42, 66, 0.78);
+  --glass-border: rgba(160, 190, 235, 0.18);
+  --glass-highlight: rgba(255, 255, 255, 0.14);
+  --glass-shadow: rgba(3, 8, 18, 0.5);
+  --code-bg: #0d1526;
+  --pre-bg: rgba(8, 13, 24, 0.75);
+  --notice-bg: #15243c;
+  --notice-text: #b9d5ff;
+  --notice-error-bg: #351c28;
+  --notice-error-text: #ffb7bd;
+  --notice-ok-bg: #123328;
+  --notice-ok-text: #a6f1d1;
+  --danger-border: #783b47;
+  --danger-text: #ffadb4;
+  --chart-1: #4f9cff;
+  --chart-2: #30c48d;
+  --chart-grid: #26344d;
+  --chart-text: #91a0b8;
+}
+
+html[data-theme="light"] {
+  color-scheme: light;
+  --bg: #eef2f8;
+  --bg-grad-a: #dfe8f5;
+  --bg-grad-b: #f7fafd;
+  --panel: rgba(255, 255, 255, 0.72);
+  --panel-raised: #ffffff;
+  --line: #c9d5e6;
+  --text: #0f1b2d;
+  --muted: #56657d;
+  --accent: #1f6fd0;
+  --accent-strong: #1659a8;
+  --accent-soft: rgba(31, 111, 208, 0.12);
+  --on-accent: #ffffff;
+  --good: #12855f;
+  --warn: #a8730c;
+  --bad: #c03744;
+  --glass-bg: rgba(255, 255, 255, 0.62);
+  --glass-bg-strong: rgba(255, 255, 255, 0.86);
+  --glass-border: rgba(120, 145, 180, 0.3);
+  --glass-highlight: rgba(255, 255, 255, 0.9);
+  --glass-shadow: rgba(48, 66, 94, 0.18);
+  --code-bg: #e3ebf6;
+  --pre-bg: rgba(233, 240, 250, 0.92);
+  --notice-bg: #dbe8fb;
+  --notice-text: #123b6d;
+  --notice-error-bg: #fbe0e3;
+  --notice-error-text: #7c1c26;
+  --notice-ok-bg: #d9f2e6;
+  --notice-ok-text: #0b5138;
+  --danger-border: #d38b95;
+  --danger-text: #a3262f;
+  --chart-1: #1f6fd0;
+  --chart-2: #12855f;
+  --chart-grid: #cfdcec;
+  --chart-text: #56657d;
+}
+
+html[data-theme="amoled"] {
+  color-scheme: dark;
+  --bg: #000000;
+  --bg-grad-a: #000000;
+  --bg-grad-b: #000000;
+  --panel: rgba(255, 255, 255, 0.035);
+  --panel-raised: #0a0a0c;
+  --line: rgba(255, 255, 255, 0.14);
+  --text: #e8eef8;
+  --muted: #8b97a8;
+  --accent: #4f9cff;
+  --accent-strong: #7cbcff;
+  --accent-soft: rgba(79, 156, 255, 0.14);
+  --on-accent: #000000;
+  --good: #35d39a;
+  --warn: #ffc65c;
+  --bad: #ff7a83;
+  --glass-bg: rgba(255, 255, 255, 0.035);
+  --glass-bg-strong: rgba(255, 255, 255, 0.06);
+  --glass-border: rgba(255, 255, 255, 0.12);
+  --glass-highlight: rgba(255, 255, 255, 0.09);
+  --glass-shadow: rgba(0, 0, 0, 0.9);
+  --code-bg: #0b0b0d;
+  --pre-bg: #050506;
+  --notice-bg: #0d1622;
+  --notice-text: #a8c8f0;
+  --notice-error-bg: #1e0e12;
+  --notice-error-text: #ffb0b6;
+  --notice-ok-bg: #08170f;
+  --notice-ok-text: #8fe6c0;
+  --danger-border: #5c2b32;
+  --danger-text: #ff9aa2;
+  --chart-1: #4f9cff;
+  --chart-2: #35d39a;
+  --chart-grid: rgba(255, 255, 255, 0.12);
+  --chart-text: #8b97a8;
+}
+
+/* Reduced effects: the glass becomes opaque paint. Nothing is lost from the
+ * page except the blur, which is the most expensive thing a WebView can be
+ * asked to draw per frame. Opaque surfaces keep every contrast ratio. */
+html[data-effects="reduced"] {
+  --blur: 0px;
+  --glass-bg: var(--panel-raised);
+  --glass-bg-strong: var(--panel-raised);
+  --glass-highlight: transparent;
+  --shadow: 0 6px 16px -12px var(--glass-shadow);
 }
 
 * { box-sizing: border-box; }
@@ -24,19 +154,34 @@ html { min-width: 320px; background: var(--bg); }
 
 body {
   margin: 0;
-  background: var(--bg);
+  min-height: 100vh;
+  background:
+    radial-gradient(1100px 560px at 12% -12%, var(--bg-grad-a), transparent 62%),
+    radial-gradient(900px 520px at 108% 4%, var(--bg-grad-b), transparent 58%),
+    var(--bg);
+  background-attachment: fixed;
   color: var(--text);
-  font: 14px/1.45 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font: var(--font);
+  -webkit-text-size-adjust: 100%;
 }
+
+/* Values that are read on the device — addresses, rates, byte counts,
+ * versions — keep their own direction inside an Arabic sentence. */
+td, th, .v, .metric, pre, code, .stamp, .age, input, select { unicode-bidi: plaintext; }
 
 a { color: var(--accent-strong); text-decoration: none; }
 a:hover { text-decoration: underline; }
-code { background: #0d1526; padding: 1px 5px; border-radius: 5px; }
+code { background: var(--code-bg); padding: 1px 5px; border-radius: 5px; }
+
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 .app-header {
   padding: 22px 18px 16px;
-  background: linear-gradient(135deg, #14213d, #111827);
-  border-bottom: 1px solid var(--line);
+  background: linear-gradient(135deg, var(--bg-grad-a), var(--glass-bg-strong));
+  border-bottom: 1px solid var(--glass-border);
+  backdrop-filter: blur(var(--blur)) saturate(140%);
+  -webkit-backdrop-filter: blur(var(--blur)) saturate(140%);
+  box-shadow: inset 0 1px 0 var(--glass-highlight);
 }
 .app-header h1 { margin: 0; font-size: 22px; letter-spacing: .02em; }
 .app-header p { margin: 5px 0 0; color: var(--muted); }
@@ -45,22 +190,23 @@ code { background: #0d1526; padding: 1px 5px; border-radius: 5px; }
 
 .app-main { max-width: 1100px; margin: auto; padding: 16px; }
 
-.tabs { display: flex; gap: 8px; overflow: auto; margin-bottom: 16px; }
+.tabs { display: flex; gap: 8px; overflow: auto; margin-bottom: 16px; padding-bottom: 2px; }
 
 button, input, select {
   border: 1px solid var(--line);
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   background: var(--panel-raised);
   color: var(--text);
   padding: 10px 12px;
   font: inherit;
+  min-height: 42px;
 }
 button { cursor: pointer; }
 button:hover:not(:disabled) { border-color: var(--accent); }
 button:disabled { opacity: .55; cursor: default; }
-button.primary { background: var(--accent); border-color: var(--accent); color: #06101f; font-weight: 700; }
-button.danger { border-color: #783b47; color: #ffadb4; }
-.tab.active { background: var(--accent); color: #06101f; border-color: var(--accent); font-weight: 700; }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 700; }
+button.danger { border-color: var(--danger-border); color: var(--danger-text); }
+.tab.active { background: var(--accent); color: var(--on-accent); border-color: var(--accent); font-weight: 700; }
 
 section { display: none; }
 section.active { display: block; }
@@ -68,19 +214,27 @@ section.active { display: block; }
 .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; }
 .spaced { margin-top: 12px; }
 
+/* The liquid glass surface: a translucent pane, a hairline of light on the
+ * top edge, and one soft shadow. The blur is what makes it glass instead of
+ * flat translucency, so it is the first thing reduced effects drops. */
 .card {
-  background: var(--panel);
-  border: 1px solid var(--line);
-  border-radius: 12px;
+  position: relative;
+  background: var(--glass-bg);
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius);
   padding: 15px;
+  box-shadow: var(--shadow), inset 0 1px 0 var(--glass-highlight);
+  backdrop-filter: blur(var(--blur)) saturate(140%);
+  -webkit-backdrop-filter: blur(var(--blur)) saturate(140%);
 }
 .card h2 { margin: 0 0 12px; font-size: 16px; }
 
-.label { color: var(--muted); }
+.label, .field-label { color: var(--muted); }
+.field-label { display: block; margin-bottom: 8px; }
 .metric { font-size: 24px; font-weight: 700; margin-top: 5px; word-break: break-word; }
 .metric.small { font-size: 16px; }
 .status { display: inline-flex; align-items: center; gap: 7px; font-size: 16px; }
-.dot { width: 9px; height: 9px; border-radius: 50%; background: var(--warn); }
+.dot { width: 9px; height: 9px; border-radius: 50%; background: var(--warn); flex: 0 0 auto; }
 .dot.good { background: var(--good); }
 .dot.bad { background: var(--bad); }
 
@@ -89,7 +243,7 @@ section.active { display: block; }
 input[type=number], #rate, #interval { width: 140px; }
 
 table { width: 100%; border-collapse: collapse; min-width: 640px; }
-th, td { padding: 9px 8px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: middle; }
+th, td { padding: 9px 8px; border-bottom: 1px solid var(--line); text-align: start; vertical-align: middle; }
 th { color: var(--muted); font-weight: 600; font-size: 13px; }
 .scroll { overflow: auto; }
 
@@ -104,9 +258,9 @@ tr.offline td { opacity: .55; }
 pre {
   white-space: pre-wrap;
   word-break: break-word;
-  background: #080d18;
+  background: var(--pre-bg);
   border: 1px solid var(--line);
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   padding: 12px;
   max-height: 380px;
   overflow: auto;
@@ -116,11 +270,19 @@ pre {
 
 canvas { width: 100%; height: 240px; display: block; }
 
-.notice { margin: 0 0 14px; padding: 10px 12px; border-radius: 8px; background: #15243c; color: #b9d5ff; }
-.notice.error { background: #351c28; color: #ffb7bd; }
-.notice.ok { background: #123328; color: #a6f1d1; }
+.notice { margin: 0 0 14px; padding: 10px 12px; border-radius: var(--radius-sm); background: var(--notice-bg); color: var(--notice-text); }
+.notice.error { background: var(--notice-error-bg); color: var(--notice-error-text); }
+.notice.ok { background: var(--notice-ok-bg); color: var(--notice-ok-text); }
 
 .hint { color: var(--muted); font-size: 13px; margin: 10px 0 0; }
+
+/* Display settings: a segmented choice reads as one control, so the current
+ * theme is visible without opening anything. */
+.field { margin: 16px 0; }
+.segmented { display: inline-flex; gap: 6px; flex-wrap: wrap; }
+.seg { padding: 8px 14px; }
+.seg[aria-pressed="true"] { background: var(--accent); color: var(--on-accent); border-color: var(--accent); font-weight: 700; }
+select { min-width: 160px; }
 
 @media (max-width: 600px) {
   .app-main { padding: 12px; }
@@ -128,7 +290,6 @@ canvas { width: 100%; height: 240px; display: block; }
   table { font-size: 12px; }
   .rate-inline { width: 76px; }
 }
-
 
 /* Structured key/value cards and reading ages (WebUI v2).
  * A value the backend could not measure is written as "unknown" in the same
@@ -150,21 +311,37 @@ h2.sub { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; colo
  * that scrolls out of reach. Below 640px the tab bar wraps so every tab is
  * visible, and each table row becomes a block with its column name in
  * front of every value, so the action buttons sit under the row instead of
- * off the right edge. The desktop layout is untouched above 640px. */
+ * off the inline end edge. The desktop layout is untouched above 640px. */
 @media (max-width: 640px) {
   .tabs { flex-wrap: wrap; overflow: visible; }
   .scroll { overflow: visible; }
   table { min-width: 0; }
   table thead { display: none; }
-  table tr { display: block; border: 1px solid var(--line); border-radius: 8px; margin: 0 0 10px; padding: 6px 10px; }
-  table td { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 12px; border: 0; padding: 4px 0; text-align: right; }
-  table td::before { content: attr(data-label); color: var(--muted); text-align: left; flex: 0 0 auto; }
+  table tr { display: block; border: 1px solid var(--glass-border); border-radius: var(--radius-sm); margin: 0 0 10px; padding: 6px 10px; background: var(--glass-bg); }
+  table td { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 12px; border: 0; padding: 4px 0; text-align: end; }
+  table td::before { content: attr(data-label); color: var(--muted); text-align: start; flex: 0 0 auto; }
   table td[data-label=""]::before { content: none; }
   table td.actions { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-start; padding-top: 8px; }
   table td.actions::before { content: none; }
   /* The identity line belongs under the id it describes, not beside it. */
-  .device-sub { flex-basis: 100%; text-align: right; }
+  .device-sub { flex-basis: 100%; text-align: end; }
   /* The rate field has to show what it accepts: the 600px rule narrows
    * it to 76px, which cut "512 or 1M" down to "512 or 1V". */
   .rate-inline { width: 104px; }
+  .row > label { min-width: 0; }
+}
+
+/* An LTR value inside the RTL page: `unicode-bidi: plaintext` keeps the
+ * value's own direction (an IP address never mirrors), and these rules keep
+ * it on the page's start edge instead of the value's. Each rule is one line
+ * so the stylesheet test can allow a physical alignment that exists only to
+ * mirror the page. */
+[dir="rtl"] td, [dir="rtl"] th, [dir="rtl"] .v, [dir="rtl"] .metric { text-align: right; }
+[dir="rtl"] pre, [dir="rtl"] .age, [dir="rtl"] .stamp, [dir="rtl"] .label { text-align: right; }
+[dir="rtl"] .field-label, [dir="rtl"] .hint, [dir="rtl"] h1, [dir="rtl"] h2, [dir="rtl"] p { text-align: right; }
+[dir="rtl"] input, [dir="rtl"] select, [dir="rtl"] button { text-align: right; }
+[dir="rtl"] table td::before { text-align: right; }
+
+@media (prefers-reduced-motion: reduce) {
+  * { transition: none !important; animation: none !important; }
 }

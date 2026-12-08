@@ -8,7 +8,8 @@
  */
 
 import api, { assertRate, assertDuration, parseJobStatus } from "./api.js";
-import { parseDaily, formatBytes, bindResponsive } from "./charts.js";
+import { parseDaily, formatBytes, bindResponsive, redrawLast } from "./charts.js";
+import { t, setLang, applyToDom } from "./i18n.js";
 
 const $ = id => document.getElementById(id);
 
@@ -28,14 +29,14 @@ function noticeError(error) {
 
 function setText(id, value) {
   const element = $(id);
-  if (element) element.textContent = value === undefined || value === null || value === "" ? "—" : String(value);
+  if (element) element.textContent = value === undefined || value === null || value === "" ? t("common.dash") : String(value);
 }
 
 function busy(button, isBusy) {
   if (!button) return;
   if (isBusy) {
     button.dataset.label = button.textContent;
-    button.textContent = "Working…";
+    button.textContent = t("common.working");
     button.disabled = true;
   } else {
     button.textContent = button.dataset.label || button.textContent;
@@ -48,13 +49,24 @@ function statusField(text, field) {
   return match ? match[1].trim() : "";
 }
 
+// Returns a state code, not a sentence: the label is looked up at render
+// time, so the health verdict follows the chosen language and the dot colour
+// keeps comparing one stable value instead of translated text.
+// The keys are listed rather than composed, so a reader (and the harness)
+// can see which labels the health state can produce.
+const HEALTH_LABEL = {
+  active: "service.health.active",
+  supervisorStopped: "service.health.supervisorStopped",
+  needsAttention: "service.health.needsAttention"
+};
+
 export function serviceHealthState(iface, caps, qosText) {
   const supervisor = statusField(qosText, "Supervisor");
   const tcOk = caps ? caps.tc_available === "1" : false;
   const baseOk = Boolean(iface) && tcOk;
-  if (baseOk && supervisor.startsWith("running")) return "Active";
-  if (baseOk) return "Supervisor not running";
-  return "Needs attention";
+  if (baseOk && supervisor.startsWith("running")) return "active";
+  if (baseOk) return "supervisorStopped";
+  return "needsAttention";
 }
 
 let capabilities = {};
@@ -74,12 +86,12 @@ async function runJob(label, scriptName, args = [], timeoutMs = 120000) {
     for (;;) {
       const parsed = parseJobStatus(await api.jobStatus(id));
       if (parsed.status === "done") {
-        if (parsed.code !== 0) throw new Error(parsed.output || `${label} failed (exit ${parsed.code}).`);
+        if (parsed.code !== 0) throw new Error(parsed.output || t("job.failedExit", { label, code: parsed.code }));
         return parsed.output;
       }
-      if (parsed.status !== "running") throw new Error(parsed.output || `${label} failed: ${parsed.status}.`);
-      if (Date.now() - started > timeoutMs) throw new Error(`${label} timed out after ${Math.floor(timeoutMs / 1000)}s.`);
-      notice(`${label}… ${Math.floor((Date.now() - started) / 1000)}s`, "");
+      if (parsed.status !== "running") throw new Error(parsed.output || t("job.failedStatus", { label, status: parsed.status }));
+      if (Date.now() - started > timeoutMs) throw new Error(t("job.timedOut", { label, seconds: Math.floor(timeoutMs / 1000) }));
+      notice(t("job.running", { label, seconds: Math.floor((Date.now() - started) / 1000) }), "");
       await new Promise(resolve => setTimeout(resolve, 1000));
     }
   } finally {
@@ -100,19 +112,19 @@ let delayedRefresh = null;
 
 function formatRemaining(total) {
   const left = Math.max(0, Math.floor(total));
-  if (left >= 3600) return `${Math.floor(left / 3600)}h${String(Math.floor((left % 3600) / 60)).padStart(2, "0")}m`;
-  if (left >= 60) return `${Math.floor(left / 60)}m${String(left % 60).padStart(2, "0")}s`;
-  return `${left}s`;
+  if (left >= 3600) return t("time.hoursMinutes", { h: Math.floor(left / 3600), m: String(Math.floor((left % 3600) / 60)).padStart(2, "0") });
+  if (left >= 60) return t("time.minutesSeconds", { m: Math.floor(left / 60), s: String(left % 60).padStart(2, "0") });
+  return t("time.seconds", { s: left });
 }
 
 function relativeTime(epochSeconds) {
   const epoch = Number(epochSeconds || 0);
-  if (!epoch) return "unknown";
+  if (!epoch) return t("common.unknown");
   const ago = Math.max(0, Math.floor(Date.now() / 1000) - epoch);
-  if (ago < 60) return "just now";
-  if (ago < 3600) return `${Math.floor(ago / 60)}m ago`;
-  if (ago < 86400) return `${Math.floor(ago / 3600)}h ago`;
-  return `${Math.floor(ago / 86400)}d ago`;
+  if (ago < 60) return t("time.justNow");
+  if (ago < 3600) return t("time.minutesAgo", { n: Math.floor(ago / 60) });
+  if (ago < 86400) return t("time.hoursAgo", { n: Math.floor(ago / 3600) });
+  return t("time.daysAgo", { n: Math.floor(ago / 86400) });
 }
 
 function registerCountdown(scope, element, base, expiryEpochMs, onZero) {
@@ -132,12 +144,13 @@ function tickCountdowns() {
   countdowns.forEach((entry, element) => {
     const left = Math.floor((entry.expiry - now) / 1000);
     if (left > 0) {
-      element.textContent = entry.base ? `${entry.base} (ends in ${formatRemaining(left)})` : `ends in ${formatRemaining(left)}`;
+      const remaining = formatRemaining(left);
+      element.textContent = entry.base ? t("time.withEndsIn", { base: entry.base, time: remaining }) : t("time.endsIn", { time: remaining });
       return;
     }
     if (entry.fired) return;
     entry.fired = true;
-    element.textContent = entry.base ? `${entry.base} (restoring…)` : "restoring…";
+    element.textContent = entry.base ? t("time.withRestoring", { base: entry.base }) : t("time.restoring");
     if (typeof entry.onZero === "function") entry.onZero();
   });
 }
@@ -155,15 +168,20 @@ function stampUpdated(ok = true) {
   const element = $("lastUpdated");
   if (!element) return;
   const time = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", timeZone: "UTC" });
-  element.textContent = ok ? `Updated ${time} UTC` : `Refresh failed at ${time} UTC`;
+  element.textContent = ok ? t("common.updated", { time }) : t("common.refreshFailedAt", { time });
 }
 
 function warnings() {
   const list = [];
-  if (capabilities.tc_available === "0") list.push("No tc binary found: bandwidth limits cannot be applied on this device.");
-  else if (capabilities.tc_htb === "0") list.push("Only BusyBox tc is available: the global limit works, per-device shaping needs iproute2 tc in bin/tc.");
+  if (capabilities.tc_available === "0") list.push(t("warn.noTc"));
+  else if (capabilities.tc_htb === "0") list.push(t("warn.busyboxTc"));
   return list;
 }
+
+// The interface the dashboard last read. refreshKernel used to compare the
+// text in the iface slot against "no hotspot", which breaks the moment the
+// page is translated; the read state is kept here instead.
+let currentIface = "";
 
 async function refreshDashboard() {
   resetCountdowns("dashboard");
@@ -173,7 +191,8 @@ async function refreshDashboard() {
       api.qosStatus(),
       api.devices()
     ]);
-    setText("iface", iface || "no hotspot");
+    currentIface = iface || "";
+    setText("iface", currentIface || t("common.noHotspot"));
     setText("mode", statusField(qos, "Mode"));
     const limitBase = statusField(qos, "Saved policy");
     let limitText = limitBase;
@@ -182,13 +201,13 @@ async function refreshDashboard() {
       if (timer) {
         const left = Number(timer[2]);
         if (left > 0) {
-          limitText += ` (ends in ${formatRemaining(left)})`;
+          limitText = t("time.withEndsIn", { base: limitText, time: formatRemaining(left) });
           registerCountdown("dashboard", $("limit"), limitBase, Date.now() + left * 1000, () => {
             refreshDashboard();
             scheduleDelayedRefresh(15000, refreshDashboard);
           });
         } else {
-          limitText += " (restoring…)";
+          limitText = t("time.withRestoring", { base: limitText });
           scheduleDelayedRefresh(10000, refreshDashboard);
         }
       }
@@ -202,17 +221,17 @@ async function refreshDashboard() {
     const records = devices.slice(1);
     const live = records.filter(row => row[3] !== "offline").length;
     const offline = records.length - live;
-    setText("deviceCount", offline > 0 ? `${live} (+${offline} offline)` : String(live));
+    setText("deviceCount", offline > 0 ? t("dash.devicesOffline", { live, offline }) : String(live));
     const rootQdisc = statusField(qos, "Root qdisc");
     const owned = statusField(qos, "Owned");
     const state = $("serviceState");
     if (state) {
       const health = serviceHealthState(iface, capabilities, qos);
       const dot = document.createElement("span");
-      dot.className = `dot ${health === "Active" ? "good" : "bad"}`;
-      state.replaceChildren(dot, document.createTextNode(health));
+      dot.className = `dot ${health === "active" ? "good" : "bad"}`;
+      state.replaceChildren(dot, document.createTextNode(t(HEALTH_LABEL[health] || HEALTH_LABEL.needsAttention)));
     }
-    setText("rootQdisc", rootQdisc ? `${rootQdisc}${owned === "yes" ? " (owned)" : ""}` : "—");
+    setText("rootQdisc", rootQdisc ? `${rootQdisc}${owned === "yes" ? ` ${t("common.owned")}` : ""}` : t("common.dash"));
     const warn = warnings();
     const lastError = statusField(qos, "Last error");
     if (lastError) warn.push(lastError);
@@ -228,7 +247,7 @@ async function refreshDashboard() {
       // script missing, status.sh erroring). Blaming the bridge here made
       // the Service card contradict the bridge line above it; the notice
       // carries the actual reason.
-      state.replaceChildren(dot, document.createTextNode("Status unavailable"));
+      state.replaceChildren(dot, document.createTextNode(t("service.unavailable")));
     }
     noticeError(error);
   }
@@ -241,7 +260,7 @@ function deviceRow(row, labels = []) {
   const [id, ip, mac, state, iface, policy, quota, lastSeen, timer, vendor, name, badge] = row;
   const tr = document.createElement("tr");
   if (state === "offline") tr.className = "offline";
-  const shownPolicy = policy === "1kps" ? "soft-blocked (1 kbit/s)" : policy;
+  const shownPolicy = policy === "1kps" ? t("devices.softBlocked") : policy;
 
   // Device: the id on the first line, the identification under it. The
   // vendor is certain only for a real MAC with an OUI hit; a randomized MAC
@@ -257,10 +276,10 @@ function deviceRow(row, labels = []) {
   if (badge && badge !== "unknown") identity += identity ? ` (${badge})` : `(${badge})`;
   const sub = document.createElement("span");
   sub.className = "device-sub";
-  sub.textContent = identity || "Unknown device";
+  sub.textContent = identity || t("devices.unknownDevice");
   deviceCell.appendChild(sub);
 
-  const stateText = state === "offline" ? `offline · last seen ${relativeTime(lastSeen)}` : state;
+  const stateText = state === "offline" ? t("devices.offlineLastSeen", { age: relativeTime(lastSeen) }) : state;
   const cells = [deviceCell];
   [ip, mac, stateText, iface, shownPolicy].forEach((value, index) => {
     const td = document.createElement("td");
@@ -274,14 +293,14 @@ function deviceRow(row, labels = []) {
   const quotaCell = document.createElement("td");
   quotaCell.dataset.label = labels[6] || "";
   const quotaText = String(quota ?? "").trim();
-  quotaCell.textContent = !quotaText || quotaText === "-" || quotaText === "none" ? "no quota" : quotaText;
+  quotaCell.textContent = !quotaText || quotaText === "-" || quotaText === "none" ? t("devices.noQuota") : quotaText;
   cells.push(quotaCell);
   // The timer cell is filled by the backend once; the countdown ticker takes
   // it over below (refreshDevices registers it from timers.sh list).
   const timerCell = document.createElement("td");
   timerCell.dataset.label = labels[7] || "";
   const timerText = String(timer ?? "").trim();
-  timerCell.textContent = !timerText || timerText === "-" ? "no timer" : timerText;
+  timerCell.textContent = !timerText || timerText === "-" ? t("devices.noTimer") : timerText;
   cells.push(timerCell);
   cells.forEach(td => tr.appendChild(td));
   tr._timerCell = timerCell;
@@ -291,21 +310,21 @@ function deviceRow(row, labels = []) {
   action.className = "actions";
   action.dataset.label = labels[8] || "";
   const input = document.createElement("input");
-  input.placeholder = "512 or 1M";
+  input.placeholder = t("devices.ratePlaceholder");
   input.inputMode = "numeric";
   input.className = "rate-inline";
   const forInput = document.createElement("input");
-  forInput.placeholder = "30m (opt.)";
+  forInput.placeholder = t("devices.durationPlaceholder");
   forInput.className = "rate-inline";
   const block = document.createElement("button");
   block.type = "button";
-  block.textContent = "Soft-block";
+  block.textContent = t("devices.softBlock");
   const apply = document.createElement("button");
   apply.type = "button";
-  apply.textContent = "Apply";
+  apply.textContent = t("common.apply");
   const remove = document.createElement("button");
   remove.type = "button";
-  remove.textContent = "Remove";
+  remove.textContent = t("common.remove");
   remove.className = "danger";
 
   apply.addEventListener("click", async () => {
@@ -313,9 +332,9 @@ function deviceRow(row, labels = []) {
       const rate = assertRate(input.value);
       busy(apply, true);
       if (forInput.value.trim()) {
-        notice(await runJob("Applying timed device limit", "timers.sh", ["device", ip, rate, assertDuration(forInput.value)]), "ok");
+        notice(await runJob(t("job.applyingTimedDeviceLimit"), "timers.sh", ["device", ip, rate, assertDuration(forInput.value)]), "ok");
       } else {
-        notice(await runJob("Applying device limit", "device_manager.sh", ["apply", ip, rate]), "ok");
+        notice(await runJob(t("job.applyingDeviceLimit"), "device_manager.sh", ["apply", ip, rate]), "ok");
       }
       await refreshDevices({ fresh: false });
     } catch (error) {
@@ -328,8 +347,8 @@ function deviceRow(row, labels = []) {
   remove.addEventListener("click", async () => {
     try {
       busy(remove, true);
-      await runJob("Removing device limit", "device_manager.sh", ["remove", ip]);
-      notice(`Limit removed from ${ip}.`, "ok");
+      await runJob(t("job.removingDeviceLimit"), "device_manager.sh", ["remove", ip]);
+      notice(t("devices.limitRemoved", { ip }), "ok");
       await refreshDevices({ fresh: false });
     } catch (error) {
       noticeError(error);
@@ -343,7 +362,7 @@ function deviceRow(row, labels = []) {
       busy(block, true);
       const args = ["block", ip];
       if (forInput.value.trim()) args.push(assertDuration(forInput.value));
-      notice(await runJob("Soft-blocking device", "timers.sh", args), "ok");
+      notice(await runJob(t("job.softBlocking"), "timers.sh", args), "ok");
       await refreshDevices({ fresh: false });
     } catch (error) {
       noticeError(error);
@@ -375,13 +394,13 @@ function tableMessage(text) {
 async function refreshDevices({ fresh = false } = {}) {
   resetCountdowns("devices");
   const body = $("deviceRows");
-  if (body) body.replaceChildren(tableMessage("Loading…"));
+  if (body) body.replaceChildren(tableMessage(t("common.loading")));
   try {
     const rows = await api.devices({ refresh: fresh });
     if (!body) return;
     body.replaceChildren();
     if (rows.length < 2) {
-      body.replaceChildren(tableMessage("No devices seen yet. Connect a phone to the hotspot and refresh."));
+      body.replaceChildren(tableMessage(t("devices.empty")));
       return;
     }
     // Live devices first, offline records last (muted, with last seen).
@@ -467,8 +486,8 @@ async function runDoctor() {
   const button = $("runDoctor");
   try {
     busy(button, true);
-    setText("doctorOut", "Running checks…");
-    setText("doctorOut", await runJob("Running doctor", "doctor.sh", []));
+    setText("doctorOut", t("diag.runningChecks"));
+    setText("doctorOut", await runJob(t("job.runningDoctor"), "doctor.sh", []));
   } catch (error) {
     setText("doctorOut", error.message);
   } finally {
@@ -484,10 +503,14 @@ function activateTab(name) {
   if (name === "quotas") refreshQuotas();
   if (name === "admin") { refreshAdmin(); refreshEnvironment(); }
   if (name === "raw") { refreshAdmin(); refreshQuotas(); }
+  if (name === "display") paintPrefControls();
 }
 
 /* ---------- shared formatting for measured values ---------- */
 
+// A token, not display text: the kernel and the backend answer with these
+// words, the page translates them at render through kernelLabel() and
+// common.unknown, and no parser ever compares a translated string.
 const UNKNOWN = "unknown";
 
 // A value that was not measured is "unknown", never blank and never zero.
@@ -495,25 +518,25 @@ const UNKNOWN = "unknown";
 // field must not read as "this device used nothing".
 export function bytesCell(value) {
   const text = String(value ?? "").trim();
-  if (!text || text === "-" || !/^\d+$/.test(text)) return UNKNOWN;
+  if (!text || text === "-" || !/^\d+$/.test(text)) return t("common.unknown");
   return formatBytes(Number(text));
 }
 
 export function orUnknown(value) {
   const text = String(value ?? "").trim();
-  return text ? text : UNKNOWN;
+  return text ? text : t("common.unknown");
 }
 
 // Every reading carries its age: a number with no age on it is how a stale
 // reading turns into a false statement.
 export function ageText(epochMs) {
-  if (!epochMs) return "not read yet";
+  if (!epochMs) return t("age.notReadYet");
   const seconds = Math.max(0, Math.round((Date.now() - epochMs) / 1000));
-  if (seconds < 5) return "read just now";
-  if (seconds < 90) return `read ${seconds}s ago`;
+  if (seconds < 5) return t("age.justNow");
+  if (seconds < 90) return t("age.secondsAgo", { n: seconds });
   const minutes = Math.round(seconds / 60);
-  if (minutes < 90) return `read ${minutes}m ago`;
-  return `read ${Math.round(minutes / 60)}h ago`;
+  if (minutes < 90) return t("age.minutesAgo", { n: minutes });
+  return t("age.hoursAgo", { n: Math.round(minutes / 60) });
 }
 
 function setAge(id, epochMs) {
@@ -554,6 +577,18 @@ function fillTable(tbodyId, rows, emptyText, columns, mapRow) {
 
 /* ---------- kernel state: what the kernel holds, per direction ---------- */
 
+// The kernel answers with fixed tokens (kept / none / broken / unknown and
+// in-place / broken / none / unknown). They stay tokens in the code and are
+// translated only at render, so a translated page cannot change what the
+// parser compares.
+export function kernelLabel(token, kind = "value") {
+  const text = String(token || "").trim();
+  if (!text) return t("common.unknown");
+  const key = `kernel.${kind}.${text}`;
+  const label = t(key);
+  return label === key ? text : label;
+}
+
 // "kept upload=in-place download=in-place", or one of none / broken / unknown.
 export function parseKernelState(text) {
   const line = String(text || "").trim();
@@ -569,25 +604,25 @@ export function parseKernelState(text) {
 }
 
 async function refreshKernel() {
-  const iface = String($("iface")?.textContent || "").trim();
-  if (!iface || iface === "no hotspot" || iface === "—") {
-    setText("kernelUp", UNKNOWN);
-    setText("kernelDown", UNKNOWN);
-    setText("kernelStateVerdict", "no hotspot interface to read");
+  const iface = currentIface;
+  if (!iface) {
+    setText("kernelUp", t("common.unknown"));
+    setText("kernelDown", t("common.unknown"));
+    setText("kernelStateVerdict", t("kernel.noHotspot"));
     setAge("kernelReadAt", 0);
     return;
   }
   try {
     const result = await api.kernelState(iface);
     const parsed = parseKernelState(result.stdout);
-    setText("kernelUp", parsed.upload);
-    setText("kernelDown", parsed.download);
-    setText("kernelStateVerdict", parsed.verdict);
+    setText("kernelUp", kernelLabel(parsed.upload));
+    setText("kernelDown", kernelLabel(parsed.download));
+    setText("kernelStateVerdict", kernelLabel(parsed.verdict, "verdict"));
     setAge("kernelReadAt", Date.now());
   } catch (error) {
-    setText("kernelUp", UNKNOWN);
-    setText("kernelDown", UNKNOWN);
-    setText("kernelStateVerdict", error.message || UNKNOWN);
+    setText("kernelUp", t("common.unknown"));
+    setText("kernelDown", t("common.unknown"));
+    setText("kernelStateVerdict", error.message || t("common.unknown"));
     setAge("kernelReadAt", 0);
   }
 }
@@ -601,13 +636,13 @@ async function refreshOffloadState() {
     // offload.sh restart-needed answers with the exit code only: 0 = a restart
     // is needed, 1 = it is not, anything else (usage error, missing common.sh)
     // is not an answer and must not be shown as "no".
-    setText("offloadRestart", restart.code === 0 ? "yes" : (restart.code === 1 ? "no" : UNKNOWN));
+    setText("offloadRestart", restart.code === 0 ? t("common.yes") : (restart.code === 1 ? t("common.no") : t("common.unknown")));
     const verdict = String(connectivity.stdout || "").trim();
-    setText("connectivityOut", verdict ? verdict.replace(/\|/g, " — ") : (connectivity.ok ? UNKNOWN : "not tested"));
+    setText("connectivityOut", verdict ? verdict.replace(/\|/g, " — ") : (connectivity.ok ? t("common.unknown") : t("common.notTested")));
     setAge("offloadReadAt", Date.now());
   } catch (error) {
-    setText("offloadRestart", UNKNOWN);
-    setText("connectivityOut", UNKNOWN);
+    setText("offloadRestart", t("common.unknown"));
+    setText("connectivityOut", t("common.unknown"));
     setAge("offloadReadAt", 0);
   }
 }
@@ -618,10 +653,10 @@ async function refreshClients() {
   try {
     const result = await api.hotspotClients();
     const rows = String(result.stdout || "").trim().split(/\r?\n/).filter(Boolean).map(line => line.split("|"));
-    fillTable("clientRows", rows, result.ok ? "no clients seen" : `not available (${orUnknown(result.stderr || result.code)})`, 5, row => row);
+    fillTable("clientRows", rows, result.ok ? t("clients.empty") : t("common.notAvailable", { detail: orUnknown(result.stderr || result.code) }), 5, row => row);
     setAge("clientReadAt", Date.now());
   } catch (error) {
-    fillTable("clientRows", [], error.message || UNKNOWN, 5, row => row);
+    fillTable("clientRows", [], error.message || t("common.unknown"), 5, row => row);
     setAge("clientReadAt", 0);
   }
 }
@@ -637,7 +672,7 @@ let quotaUsageLimit = QUOTA_USAGE_PAGE;
 
 export function usageSubsetNote(shown, total) {
   if (!(total > shown)) return "";
-  return `showing usage for the first ${shown} of ${total} quotas`;
+  return t("quotas.usageSubset", { shown, total });
 }
 
 // quotas.sh list prints the config rows: mac|period|down_bytes|up_bytes|action|throttle_kbps|cycle_day
@@ -647,7 +682,7 @@ async function refreshQuotas() {
   try {
     const list = await api.quotaList();
     const rows = String(list.stdout || "").trim().split(/\r?\n/).filter(Boolean).map(line => line.split("|"));
-    fillTable("quotaRows", rows, list.ok ? "no quotas set" : `not available (${orUnknown(list.stderr || list.code)})`, 7, row => [
+    fillTable("quotaRows", rows, list.ok ? t("quotas.empty") : t("common.notAvailable", { detail: orUnknown(list.stderr || list.code) }), 7, row => [
       row[0], row[1], bytesCell(row[2]), bytesCell(row[3]), row[4], row[5], row[6]
     ]);
     const usageLines = [];
@@ -657,22 +692,22 @@ async function refreshQuotas() {
         const usage = await api.quotaUsageRaw(row[0]);
         const text = String(usage.stdout || "").trim();
         if (text) usageLines.push(text);
-        else if (!usage.ok) usageLines.push(`${row[0]}: no usage row (exit ${usage.code})`);
+        else if (!usage.ok) usageLines.push(t("quotas.noUsageRow", { mac: row[0], code: usage.code }));
       } catch (error) {
         usageLines.push(`${row[0]}: ${error.message}`);
       }
     }
-    setText("quotaUsageOut", usageLines.length ? usageLines.join("\n") : "no usage rows recorded yet");
+    setText("quotaUsageOut", usageLines.length ? usageLines.join("\n") : t("quotas.noUsageRows"));
     const note = usageSubsetNote(page.length, rows.length);
-    setText("quotaUsageSubset", note || "usage for every quota");
+    setText("quotaUsageSubset", note || t("quotas.usageAll"));
     const more = $("quotaUsageMore");
     if (more) {
       more.hidden = !note;
-      more.textContent = note ? `Show usage for all ${rows.length}` : "";
+      more.textContent = note ? t("quotas.showAll", { total: rows.length }) : "";
     }
     setAge("quotaReadAt", Date.now());
   } catch (error) {
-    fillTable("quotaRows", [], error.message || UNKNOWN, 7, row => row);
+    fillTable("quotaRows", [], error.message || t("common.unknown"), 7, row => row);
     setAge("quotaReadAt", 0);
   }
 }
@@ -682,12 +717,12 @@ async function refreshTrafficDevices() {
   try {
     const result = await api.analyticsDevices();
     const rows = String(result.stdout || "").trim().split(/\r?\n/).filter(Boolean).map(line => line.split("|"));
-    fillTable("trafficDeviceRows", rows.slice(-30).reverse(), result.ok ? "no device usage recorded yet" : `not available (${orUnknown(result.stderr || result.code)})`, 5, row => [
+    fillTable("trafficDeviceRows", rows.slice(-30).reverse(), result.ok ? t("traffic.empty") : t("common.notAvailable", { detail: orUnknown(result.stderr || result.code) }), 5, row => [
       row[0], row[1], bytesCell(row[2]), bytesCell(row[3]), row[4]
     ]);
     setAge("trafficDeviceReadAt", Date.now());
   } catch (error) {
-    fillTable("trafficDeviceRows", [], error.message || UNKNOWN, 5, row => row);
+    fillTable("trafficDeviceRows", [], error.message || t("common.unknown"), 5, row => row);
     setAge("trafficDeviceReadAt", 0);
   }
 }
@@ -703,15 +738,91 @@ async function refreshEnvironment() {
         const at = line.indexOf("=");
         return [line.slice(0, at), line.slice(at + 1)];
       });
-    fillTable("envRows", rows, result.ok ? "nothing recorded yet" : `not available (${orUnknown(result.stderr || result.code)})`, 2, row => row);
+    fillTable("envRows", rows, result.ok ? t("diag.envEmpty") : t("common.notAvailable", { detail: orUnknown(result.stderr || result.code) }), 2, row => row);
     setAge("envReadAt", Date.now());
   } catch (error) {
-    fillTable("envRows", [], error.message || UNKNOWN, 2, row => row);
+    fillTable("envRows", [], error.message || t("common.unknown"), 2, row => row);
     setAge("envReadAt", 0);
   }
 }
 
+/* ---------- display settings ---------- */
+// Theme, language and glass effects are page state, kept in this app's own
+// browser storage by prefs.js. Nothing here writes a module config file:
+// display preferences are not module settings, and database.sh only accepts
+// the module's own files.
+function prefsApi() {
+  return globalThis.__scgkegPrefs || {
+    get: () => ({ theme: "dark", lang: "en", effects: "full" }),
+    set: () => ({})
+  };
+}
+
+function paintPrefControls() {
+  const prefs = prefsApi().get();
+  const lang = $("prefLang");
+  if (lang) lang.value = prefs.lang;
+  document.querySelectorAll("[data-theme-choice]").forEach(button => {
+    button.setAttribute("aria-pressed", button.dataset.themeChoice === prefs.theme ? "true" : "false");
+  });
+  document.querySelectorAll("[data-effects-choice]").forEach(button => {
+    button.setAttribute("aria-pressed", button.dataset.effectsChoice === prefs.effects ? "true" : "false");
+  });
+}
+
+function announceSaved() {
+  const stamp = $("displaySaved");
+  if (stamp) stamp.textContent = t("display.saved");
+}
+
+// A language change re-renders through the same functions that drew the page
+// first: the static markup through applyToDom, and every live value by
+// re-running the refresh for the tab on screen. Patching text in place would
+// leave values rendered by the old language next to the new one.
+async function relanguage() {
+  const active = document.querySelector(".tab.active")?.dataset.tab || "dashboard";
+  applyToDom();
+  paintPrefControls();
+  if (active === "devices") { await refreshDevices({ fresh: false }); await refreshClients(); }
+  else if (active === "analytics") { await refreshAnalytics(); await refreshTrafficDevices(); }
+  else if (active === "quotas") await refreshQuotas();
+  else if (active === "admin") { await refreshAdmin(); await refreshEnvironment(); }
+  else if (active === "raw") { await refreshAdmin(); await refreshQuotas(); }
+  else if (active !== "display") await refreshDashboard();
+  if (active !== "display") {
+    refreshKernel();
+    refreshOffloadState();
+  }
+  redrawLast();
+}
+
+function bindDisplaySettings() {
+  $("prefLang")?.addEventListener("change", async event => {
+    const value = event.currentTarget.value;
+    prefsApi().set({ lang: value });
+    setLang(value);
+    await relanguage();
+    announceSaved();
+  });
+  document.querySelectorAll("[data-theme-choice]").forEach(button => {
+    button.addEventListener("click", () => {
+      prefsApi().set({ theme: button.dataset.themeChoice });
+      paintPrefControls();
+      redrawLast();
+      announceSaved();
+    });
+  });
+  document.querySelectorAll("[data-effects-choice]").forEach(button => {
+    button.addEventListener("click", () => {
+      prefsApi().set({ effects: button.dataset.effectsChoice });
+      paintPrefControls();
+      announceSaved();
+    });
+  });
+}
+
 function bind() {
+  bindDisplaySettings();
   document.querySelectorAll(".tab").forEach(tab => tab.addEventListener("click", () => activateTab(tab.dataset.tab)));
 
   $("refreshClients")?.addEventListener("click", refreshClients);
@@ -733,9 +844,9 @@ function bind() {
       busy(button, true);
       const forText = $("rateFor")?.value.trim();
       if (forText) {
-        notice(await runJob("Applying timed global limit", "timers.sh", ["global", rate, assertDuration(forText)]), "ok");
+        notice(await runJob(t("job.applyingTimedGlobal"), "timers.sh", ["global", rate, assertDuration(forText)]), "ok");
       } else {
-        notice(await runJob("Applying global limit", "qos_engine.sh", ["apply-global", rate]), "ok");
+        notice(await runJob(t("job.applyingGlobal"), "qos_engine.sh", ["apply-global", rate]), "ok");
       }
       await refreshDashboard();
     } catch (error) {
@@ -749,8 +860,8 @@ function bind() {
     const button = event.currentTarget;
     try {
       busy(button, true);
-      await runJob("Clearing global limit", "qos_engine.sh", ["clear-global"]);
-      notice("Global limit cleared.", "ok");
+      await runJob(t("job.clearingGlobal"), "qos_engine.sh", ["clear-global"]);
+      notice(t("notice.globalCleared"), "ok");
       await refreshDashboard();
     } catch (error) {
       noticeError(error);
@@ -770,7 +881,7 @@ function bind() {
     try {
       const rate = assertRate($("upRate").value);
       busy(button, true);
-      notice(await runJob("Applying upload limit", "qos_engine.sh", ["apply-global-up", rate]), "ok");
+      notice(await runJob(t("job.applyingUpload"), "qos_engine.sh", ["apply-global-up", rate]), "ok");
       await refreshDashboard();
     } catch (error) {
       noticeError(error);
@@ -783,8 +894,8 @@ function bind() {
     const button = event.currentTarget;
     try {
       busy(button, true);
-      await runJob("Clearing upload limit", "qos_engine.sh", ["clear-global-up"]);
-      notice("Upload limit cleared.", "ok");
+      await runJob(t("job.clearingUpload"), "qos_engine.sh", ["clear-global-up"]);
+      notice(t("notice.uploadCleared"), "ok");
       await refreshDashboard();
     } catch (error) {
       noticeError(error);
@@ -798,8 +909,8 @@ function bind() {
     const button = event.currentTarget;
     try {
       busy(button, true);
-      await runJob("Clearing all device limits", "device_manager.sh", ["clear"]);
-      notice("All device limits cleared.", "ok");
+      await runJob(t("job.clearingAllDeviceLimits"), "device_manager.sh", ["clear"]);
+      notice(t("notice.allDevicesCleared"), "ok");
       await refreshDevices({ fresh: false });
     } catch (error) {
       noticeError(error);
@@ -812,8 +923,8 @@ function bind() {
     const button = event.currentTarget;
     try {
       busy(button, true);
-      await runJob("Taking sample", "analytics.sh", ["sample"]);
-      notice("Sample recorded.", "ok");
+      await runJob(t("job.takingSample"), "analytics.sh", ["sample"]);
+      notice(t("notice.sampleRecorded"), "ok");
       await refreshAnalytics();
     } catch (error) {
       noticeError(error);
@@ -825,9 +936,9 @@ function bind() {
     const button = $("exportDiag");
     try {
       busy(button, true);
-      setText("diagOut", "Collecting…");
-      setText("diagOut", await runJob("Exporting diagnostic bundle", "diag_export.sh", []));
-      notice("Diagnostic bundle exported.", "ok");
+      setText("diagOut", t("diag.collecting"));
+      setText("diagOut", await runJob(t("job.exportingDiag"), "diag_export.sh", []));
+      notice(t("notice.diagExported"), "ok");
     } catch (error) {
       setText("diagOut", error.message);
     } finally {
@@ -857,8 +968,8 @@ function bind() {
     const button = event.currentTarget;
     try {
       busy(button, true);
-      setText("proofOut", "Measuring for 10 seconds…");
-      setText("proofOut", await runJob("Measuring traffic", "proof.sh", ["10"]));
+      setText("proofOut", t("diag.measuring"));
+      setText("proofOut", await runJob(t("job.measuring"), "proof.sh", ["10"]));
     } catch (error) {
       setText("proofOut", error.message);
     } finally {
@@ -876,7 +987,7 @@ function bind() {
     const button = event.currentTarget;
     try {
       busy(button, true);
-      setText("backupResult", await runJob("Backing up state", "database.sh", ["backup"]));
+      setText("backupResult", await runJob(t("job.backingUp"), "database.sh", ["backup"]));
     } catch (error) {
       setText("backupResult", error.message);
     } finally {
@@ -887,10 +998,10 @@ function bind() {
     try {
       const value = String($("interval").value || "").trim();
       if (!/^[0-9]+$/.test(value) || Number(value) < 10 || Number(value) > 3600) {
-        throw new Error("Interval must be a whole number of seconds between 10 and 3600.");
+        throw new Error(t("notice.intervalError"));
       }
       await api.setSetting("interval", value);
-      notice(`Service interval saved: ${value}s (applies on the next service start).`, "ok");
+      notice(t("notice.intervalSaved", { value }), "ok");
     } catch (error) {
       noticeError(error);
     }
@@ -899,7 +1010,7 @@ function bind() {
     try {
       const value = $("allowForeign").checked ? "1" : "0";
       await api.setSetting("allow_replace_foreign", value);
-      notice("Setting saved.", "ok");
+      notice(t("notice.settingSaved"), "ok");
     } catch (error) {
       noticeError(error);
     }
@@ -907,12 +1018,16 @@ function bind() {
 }
 
 async function init() {
+  const prefs = prefsApi().get();
+  setLang(prefs.lang);
+  applyToDom();
+  paintPrefControls();
   bind();
   // Report which root manager / bridge shape was found, not just "WebUI
   // unavailable": on APatch/MMRL the page used to fail without saying why.
   try {
     const info = await api.bridgeInfo();
-    setText("bridgeInfo", info.ok ? `${info.manager} · ${info.callForm} bridge (${info.returnShape})` : info.detail);
+    setText("bridgeInfo", info.ok ? t("common.bridgeLine", { manager: info.manager, callForm: info.callForm, returnShape: info.returnShape }) : info.detail);
     if (!info.ok) notice(info.detail, "error");
   } catch (error) {
     setText("bridgeInfo", error.message);

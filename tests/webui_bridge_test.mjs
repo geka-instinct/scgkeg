@@ -7,7 +7,7 @@
 // Each fixture installs a fake globalThis.ksu that emulates one manager's
 // exec() return shape; a tiny shell emulator answers exactly the command
 // shapes the WebUI issues.
-import { copyFileSync, mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -314,14 +314,15 @@ resetBridgeState();
 {
   const uiWork = mkdtempSync(join(tmpdir(), "scgkeg-ui-"));
   try {
-    writeFileSync(join(uiWork, "api.mjs"), readFileSync(join(projectRoot, "webroot/js/api.js"), "utf8"));
-    writeFileSync(join(uiWork, "charts.mjs"), readFileSync(join(projectRoot, "webroot/js/charts.js"), "utf8"));
-    const uiSource = readFileSync(join(projectRoot, "webroot/js/ui.js"), "utf8")
-      .replace('"./api.js"', '"./api.mjs"')
-      .replace('"./charts.js"', '"./charts.mjs"');
-    writeFileSync(join(uiWork, "ui.mjs"), uiSource);
+    // The controller imports api.js, charts.js and i18n.js, and i18n.js
+    // imports the two dictionaries. Copy the whole js directory and declare
+    // it a module package rather than rewriting each import by hand: a new
+    // import in ui.js must not need a matching line here.
+    cpSync(join(projectRoot, "webroot/js"), join(uiWork, "js"), { recursive: true });
+    writeFileSync(join(uiWork, "package.json"), JSON.stringify({ type: "module" }));
+    const uiSource = readFileSync(join(projectRoot, "webroot/js/ui.js"), "utf8");
     globalThis.document = { getElementById: () => null, querySelectorAll: () => [], querySelector: () => null };
-    const uiModule = await import(pathToFileURL(join(uiWork, "ui.mjs")).href);
+    const uiModule = await import(pathToFileURL(join(uiWork, "js/ui.js")).href);
     // Let init()'s async bridge calls settle against the stub.
     await new Promise((resolve) => setTimeout(resolve, 50));
     const { serviceHealthState } = uiModule;
@@ -344,9 +345,9 @@ resetBridgeState();
     eq(uiModule.parseKernelState("").upload, "unknown", "parseKernelState: empty is unknown, not blank");
     const pageHtml = readFileSync(join(projectRoot, "webroot/index.html"), "utf8");
     const cssSource = readFileSync(join(projectRoot, "webroot/css/style.css"), "utf8");
-    contains(pageHtml, "<th>Quota</th>", "index.html: the devices table has the quota column the backend sends");
+    contains(pageHtml, 'data-i18n="devices.col.quota"', "index.html: the devices table has the quota column the backend sends");
     contains(pageHtml, 'id="quotaRows"', "index.html: the quotas table exists");
-    contains(pageHtml, "<th>Down allowance</th>", "index.html: the quota table headers name the allowance columns, not usage");
+    contains(pageHtml, 'data-i18n="quotas.col.down"', "index.html: the quota table headers name the allowance columns, not usage");
     check(!pageHtml.includes("<th>Down used</th>"), "index.html: the quota table does not label the allowance as usage");
     contains(pageHtml, 'id="kernelUp"', "index.html: the kernel-state card exists");
     contains(pageHtml, 'id="trafficDeviceRows"', "index.html: the per-device traffic table exists");
@@ -358,7 +359,7 @@ resetBridgeState();
     contains(cssSource, ".tabs { flex-wrap: wrap", "style.css: the tab bar wraps on a phone instead of hiding tabs");
     contains(uiSource, "quotaCell", "ui.js: the quota field is rendered, not dropped");
     check(!uiSource.includes("Bridge error"), "ui.js: a failed status read is not reported as a bridge error");
-    contains(uiSource, "Status unavailable", "ui.js: a failed status read says the status is unavailable");
+    contains(uiSource, 'service.unavailable', "ui.js: a failed status read says the status is unavailable");
     check(!pageHtml.includes("Usage as the backend prints it"), "index.html: raw quota usage is not dumped inside the Quotas tab");
     check(pageHtml.indexOf('id="raw"') < pageHtml.indexOf('id="quotaUsageOut"'), "index.html: raw quota usage lives in the Raw tab");
     contains(pageHtml, 'id="quotaUsageSubset"', "index.html: the page can say how many quotas of how many are shown");
@@ -382,21 +383,25 @@ resetBridgeState();
     const noLine = "Interface: wlan0\nMode: devices-only\n";
     const tc1 = { tc_available: "1" };
     const tc0 = { tc_available: "0" };
-    eq(serviceHealthState("wlan0", tc1, running), "Active", "healthy when the supervisor is running");
-    eq(serviceHealthState("wlan0", tc1, unknown), "Active", "healthy when the heartbeat is unknown but running");
-    eq(serviceHealthState("wlan0", tc1, justStarted), "Active", "healthy with a 0s-old heartbeat");
-    eq(serviceHealthState("wlan0", tc1, midText), "Active", "supervisor line is found mid-status");
-    eq(serviceHealthState("wlan0", tc1, stale), "Supervisor not running", "stale heartbeat is not healthy");
-    eq(serviceHealthState("wlan0", tc1, stopped), "Supervisor not running", "stopped supervisor is labelled");
-    eq(serviceHealthState("wlan0", tc1, noLine), "Supervisor not running", "missing supervisor line is not healthy");
-    eq(serviceHealthState("wlan0", tc1, ""), "Supervisor not running", "empty status is not healthy");
-    eq(serviceHealthState("", tc1, running), "Needs attention", "no interface needs attention");
-    eq(serviceHealthState(null, tc1, running), "Needs attention", "null interface needs attention");
-    eq(serviceHealthState("wlan0", tc0, running), "Needs attention", "tc unavailable needs attention");
-    eq(serviceHealthState("wlan0", {}, running), "Needs attention", "missing tc flag needs attention");
-    eq(serviceHealthState("wlan0", { tc_available: 1 }, running), "Needs attention", "numeric tc flag is not strictly 1");
-    eq(serviceHealthState("wlan0", tc0, stopped), "Needs attention", "tc beats supervisor when both are bad");
-    eq(serviceHealthState("", tc1, stopped), "Needs attention", "no interface beats supervisor");
+    // The verdict is a state code, not a sentence: the label is looked up in
+    // the dictionaries at render time (tests/test_webui_i18n.sh asserts both
+    // languages define service.health.*), so the dot colour and the state
+    // comparison never depend on translated text.
+    eq(serviceHealthState("wlan0", tc1, running), "active", "healthy when the supervisor is running");
+    eq(serviceHealthState("wlan0", tc1, unknown), "active", "healthy when the heartbeat is unknown but running");
+    eq(serviceHealthState("wlan0", tc1, justStarted), "active", "healthy with a 0s-old heartbeat");
+    eq(serviceHealthState("wlan0", tc1, midText), "active", "supervisor line is found mid-status");
+    eq(serviceHealthState("wlan0", tc1, stale), "supervisorStopped", "stale heartbeat is not healthy");
+    eq(serviceHealthState("wlan0", tc1, stopped), "supervisorStopped", "stopped supervisor is labelled");
+    eq(serviceHealthState("wlan0", tc1, noLine), "supervisorStopped", "missing supervisor line is not healthy");
+    eq(serviceHealthState("wlan0", tc1, ""), "supervisorStopped", "empty status is not healthy");
+    eq(serviceHealthState("", tc1, running), "needsAttention", "no interface needs attention");
+    eq(serviceHealthState(null, tc1, running), "needsAttention", "null interface needs attention");
+    eq(serviceHealthState("wlan0", tc0, running), "needsAttention", "tc unavailable needs attention");
+    eq(serviceHealthState("wlan0", {}, running), "needsAttention", "missing tc flag needs attention");
+    eq(serviceHealthState("wlan0", { tc_available: 1 }, running), "needsAttention", "numeric tc flag is not strictly 1");
+    eq(serviceHealthState("wlan0", tc0, stopped), "needsAttention", "tc beats supervisor when both are bad");
+    eq(serviceHealthState("", tc1, stopped), "needsAttention", "no interface beats supervisor");
   } finally {
     rmSync(uiWork, { recursive: true, force: true });
   }

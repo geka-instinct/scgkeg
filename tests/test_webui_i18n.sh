@@ -1,0 +1,68 @@
+#!/bin/sh
+# WebUI translation and theme tests: the two dictionaries, the keys the
+# markup and the controller actually use, the three theme token sets, and
+# the direction-neutral stylesheet. The behaviour is exercised by
+# tests/webui_i18n_test.mjs under node; this file wires it into the shell
+# suite and keeps the structural assertions that need no runtime at all.
+set -u
+. "$(dirname "$0")/lib.sh"
+
+for f in webroot/js/prefs.js webroot/js/i18n.js webroot/js/lang/en.js webroot/js/lang/ar.js; do
+    [ -f "$PROJECT_ROOT/$f" ] \
+        && pass "the WebUI ships ${f#webroot/}" \
+        || fail "missing $f"
+done
+
+grep -q 'id="prefLang"' "$PROJECT_ROOT/webroot/index.html" \
+    && pass "the display page has a language control" \
+    || fail "index.html has no language control"
+
+grep -q 'data-theme-choice="amoled"' "$PROJECT_ROOT/webroot/index.html" \
+    && pass "the display page offers all three themes" \
+    || fail "index.html does not offer the three themes"
+
+grep -q 'data-effects-choice="reduced"' "$PROJECT_ROOT/webroot/index.html" \
+    && pass "the display page offers reduced glass effects" \
+    || fail "index.html has no reduced-effects control"
+
+# The theme and the direction have to be on <html> before the stylesheet is
+# applied, or the page paints the wrong theme and, in Arabic, the wrong way.
+awk '/<head>/,/<\/head>/' "$PROJECT_ROOT/webroot/index.html" \
+    | grep -n 'js/prefs.js\|css/style.css' > "$TMP/head-order.txt"
+prefs_line=$(grep 'js/prefs.js' "$TMP/head-order.txt" | cut -d: -f1)
+style_line=$(grep 'css/style.css' "$TMP/head-order.txt" | cut -d: -f1)
+if [ -n "$prefs_line" ] && [ -n "$style_line" ] && [ "$prefs_line" -lt "$style_line" ]; then
+    pass "the preference bootstrap runs before the stylesheet"
+else
+    fail "prefs.js must load before the stylesheet in <head>"
+fi
+
+grep -q 'setAttribute("dir"' "$PROJECT_ROOT/webroot/js/prefs.js" \
+    && pass "the bootstrap sets the text direction" \
+    || fail "prefs.js never sets dir"
+
+if grep -q 'service.health.supervisorStopped' "$PROJECT_ROOT/webroot/js/ui.js"; then
+    pass "ui.js looks up the stopped-supervisor label"
+else
+    fail "ui.js does not use the service.health.supervisorStopped key"
+fi
+grep -q 'Supervisor not running' "$PROJECT_ROOT/webroot/js/lang/en.js" \
+    && pass "the English dictionary labels a stopped supervisor" \
+    || fail "no English label for a stopped supervisor"
+
+if command -v node >/dev/null 2>&1; then
+    node_out=$(node "$PROJECT_ROOT/tests/webui_i18n_test.mjs" "$PROJECT_ROOT" 2>&1)
+    node_rc=$?
+    printf '%s\n' "$node_out"
+    if [ "$node_rc" -ne 0 ]; then
+        fail "node i18n harness failed (exit $node_rc)"
+    elif printf '%s\n' "$node_out" | grep -q '^FAIL:'; then
+        fail "node i18n harness reported failures"
+    else
+        pass "node i18n harness passes (key parity, markup and code keys, three themes, RTL)"
+    fi
+else
+    pass "node is not available, i18n harness skipped"
+fi
+
+finish

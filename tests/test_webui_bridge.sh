@@ -41,9 +41,11 @@ grep -q 'unknownBridge' "$PROJECT_ROOT/webroot/js/api.js" \
 grep -q 'serviceHealthState' "$PROJECT_ROOT/webroot/js/ui.js" \
     && pass "ui.js defines serviceHealthState" \
     || fail "ui.js has no serviceHealthState"    
-grep -q 'Supervisor not running' "$PROJECT_ROOT/webroot/js/ui.js" \
-    && pass "ui.js labels a stopped supervisor" \
-    || fail "ui.js has no Supervisor not running label"
+# The label moved into the dictionaries when the page gained a language
+# switch; what ui.js must still do is map the stopped state to that key.
+grep -q 'service.health.supervisorStopped' "$PROJECT_ROOT/webroot/js/ui.js" \
+    && pass "ui.js labels a stopped supervisor through the dictionary" \
+    || fail "ui.js does not map a stopped supervisor to its label"
 grep -q 'tc_available === "1"' "$PROJECT_ROOT/webroot/js/ui.js" \
     && pass "ui.js gates health on tc_available === \"1\"" \
     || fail "ui.js has no tc_available === \"1\" health gate"

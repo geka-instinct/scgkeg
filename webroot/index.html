@@ -1,239 +1,278 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" dir="ltr" data-theme="dark" data-effects="full">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#111827">
   <title>SCGKEG Control Center</title>
+  <!-- prefs.js is a classic script before the stylesheet on purpose: the
+       theme, the language and the text direction must be on <html> before
+       the first paint, or the page flashes the wrong theme and, in Arabic,
+       the wrong direction. It holds display preferences only. -->
+  <script src="./js/prefs.js"></script>
   <link rel="stylesheet" href="./css/style.css">
 </head>
 <body>
 <header class="app-header">
-  <h1>SCGKEG Control Center</h1>
-  <p>Hotspot traffic control · GEKA · <a href="https://t.me/SCGKEG" target="_blank" rel="noreferrer">Telegram channel</a></p>
+  <h1 data-i18n="app.title">SCGKEG Control Center</h1>
+  <p><span data-i18n="app.subtitle">Hotspot traffic control · GEKA</span> · <a href="https://t.me/SCGKEG" target="_blank" rel="noreferrer" data-i18n="app.channel">Telegram channel</a></p>
   <div class="refresh-bar">
-    <button id="refreshAll" type="button">Refresh</button>
-    <span id="lastUpdated" class="stamp">Not loaded yet</span>
+    <button id="refreshAll" type="button" data-i18n="common.refresh">Refresh</button>
+    <span id="lastUpdated" class="stamp" data-i18n="common.notLoadedYet">Not loaded yet</span>
   </div>
 </header>
 
 <main class="app-main">
-  <nav class="tabs" aria-label="Sections">
-    <button class="tab active" type="button" data-tab="dashboard">Dashboard</button>
-    <button class="tab" type="button" data-tab="devices">Devices</button>
-    <button class="tab" type="button" data-tab="analytics">Traffic</button>
-    <button class="tab" type="button" data-tab="quotas">Quotas</button>
-    <button class="tab" type="button" data-tab="admin">Diagnostics</button>
-    <button class="tab" type="button" data-tab="raw">Raw</button>
+  <nav class="tabs" data-i18n-aria-label="nav.sections" aria-label="Sections">
+    <button class="tab active" type="button" data-tab="dashboard" data-i18n="tab.dashboard">Dashboard</button>
+    <button class="tab" type="button" data-tab="devices" data-i18n="tab.devices">Devices</button>
+    <button class="tab" type="button" data-tab="analytics" data-i18n="tab.analytics">Traffic</button>
+    <button class="tab" type="button" data-tab="quotas" data-i18n="tab.quotas">Quotas</button>
+    <button class="tab" type="button" data-tab="admin" data-i18n="tab.admin">Diagnostics</button>
+    <button class="tab" type="button" data-tab="raw" data-i18n="tab.raw">Raw</button>
+    <button class="tab" type="button" data-tab="display" data-i18n="tab.display">Display</button>
   </nav>
 
   <div id="notice" class="notice" hidden></div>
 
   <section id="dashboard" class="active">
     <div class="grid">
-      <div class="card"><div class="label">Hotspot interface</div><div id="iface" class="metric">—</div></div>
-      <div class="card"><div class="label">Global limit</div><div id="limit" class="metric">—</div></div>
-      <div class="card"><div class="label">Upload limit</div><div id="upLimit" class="metric">—</div></div>
-      <div class="card"><div class="label">Mode</div><div id="mode" class="metric">—</div></div>
-      <div class="card"><div class="label">Connected devices</div><div id="deviceCount" class="metric">—</div></div>
-      <div class="card"><div class="label">Root qdisc</div><div id="rootQdisc" class="metric small">—</div></div>
-      <div class="card"><div class="label">Service</div><div id="serviceState" class="metric status"><span class="dot"></span>Loading</div></div>
-      <div class="card"><div class="label">Root manager</div><div id="bridgeInfo" class="metric small">—</div></div>
+      <div class="card"><div class="label" data-i18n="dash.hotspotInterface">Hotspot interface</div><div id="iface" class="metric">—</div></div>
+      <div class="card"><div class="label" data-i18n="dash.globalLimit">Global limit</div><div id="limit" class="metric">—</div></div>
+      <div class="card"><div class="label" data-i18n="dash.uploadLimit">Upload limit</div><div id="upLimit" class="metric">—</div></div>
+      <div class="card"><div class="label" data-i18n="dash.mode">Mode</div><div id="mode" class="metric">—</div></div>
+      <div class="card"><div class="label" data-i18n="dash.devices">Connected devices</div><div id="deviceCount" class="metric">—</div></div>
+      <div class="card"><div class="label" data-i18n="dash.rootQdisc">Root qdisc</div><div id="rootQdisc" class="metric small">—</div></div>
+      <div class="card"><div class="label" data-i18n="dash.service">Service</div><div id="serviceState" class="metric status"><span class="dot"></span><span data-i18n="common.loading">Loading…</span></div></div>
+      <div class="card"><div class="label" data-i18n="dash.rootManager">Root manager</div><div id="bridgeInfo" class="metric small">—</div></div>
     </div>
 
     <div class="grid spaced">
       <div class="card">
-        <h2>Kernel state</h2>
+        <h2 data-i18n="dash.kernelTitle">Kernel state</h2>
         <div class="kv">
-          <span class="k">Upload</span><span id="kernelUp" class="v">unknown</span>
-          <span class="k">Download</span><span id="kernelDown" class="v">unknown</span>
-          <span class="k">Verdict</span><span id="kernelStateVerdict" class="v">unknown</span>
+          <span class="k" data-i18n="dash.upload">Upload</span><span id="kernelUp" class="v">unknown</span>
+          <span class="k" data-i18n="dash.download">Download</span><span id="kernelDown" class="v">unknown</span>
+          <span class="k" data-i18n="dash.verdict">Verdict</span><span id="kernelStateVerdict" class="v">unknown</span>
         </div>
-        <div id="kernelReadAt" class="age">not read yet</div>
-        <p class="hint">Read from the kernel, not from the saved policy: <em>in place</em> means the kernel holds this module's filter for that direction, <em>broken</em> means it holds a rate it cannot honour, <em>unknown</em> means the rate could not be read.</p>
+        <div id="kernelReadAt" class="age" data-i18n="age.notReadYet">not read yet</div>
+        <p class="hint" data-i18n-html="dash.kernelHint">Read from the kernel, not from the saved policy.</p>
       </div>
       <div class="card">
-        <h2>Tethering offload</h2>
+        <h2 data-i18n="dash.offloadTitle">Tethering offload</h2>
         <div class="kv">
-          <span class="k">Hotspot restart needed</span><span id="offloadRestart" class="v">unknown</span>
-          <span class="k">Connectivity</span><span id="connectivityOut" class="v">unknown</span>
+          <span class="k" data-i18n="dash.restartNeeded">Hotspot restart needed</span><span id="offloadRestart" class="v">unknown</span>
+          <span class="k" data-i18n="dash.connectivity">Connectivity</span><span id="connectivityOut" class="v">unknown</span>
         </div>
-        <div id="offloadReadAt" class="age">not read yet</div>
-        <p class="hint">The module turns tethering hardware offload off while a limit exists, because offloaded traffic never reaches the limit. A restart is needed when the setting changed after the hotspot started. Software cannot confirm the offload state; the traffic proof is the confirmation.</p>
+        <div id="offloadReadAt" class="age" data-i18n="age.notReadYet">not read yet</div>
+        <p class="hint" data-i18n="dash.offloadHint">The module turns tethering hardware offload off while a limit exists.</p>
       </div>
     </div>
 
     <div class="card spaced">
-      <h2>Global bandwidth control</h2>
+      <h2 data-i18n="dash.globalControl">Global bandwidth control</h2>
       <div class="row">
-        <label for="rate">Rate</label>
-        <input id="rate" inputmode="numeric" placeholder="512 or 1M">
+        <label for="rate" data-i18n="dash.rate">Rate</label>
+        <input id="rate" inputmode="numeric" data-i18n-placeholder="dash.ratePlaceholder" placeholder="512 or 1M">
         <button type="button" data-rate="256">256 kps</button>
         <button type="button" data-rate="512">512 kps</button>
         <button type="button" data-rate="1024">1 Mbps</button>
         <button type="button" data-rate="2M">2 Mbps</button>
-        <label for="rateFor">For</label>
-        <input id="rateFor" placeholder="optional: 30m, 2h, 1d" size="14">
-        <button id="apply" class="primary" type="button">Apply</button>
-        <button id="clearGlobal" class="danger" type="button">Clear</button>
+        <label for="rateFor" data-i18n="dash.for">For</label>
+        <input id="rateFor" size="14" data-i18n-placeholder="dash.durationPlaceholder" placeholder="optional: 30m, 2h, 1d">
+        <button id="apply" class="primary" type="button" data-i18n="common.apply">Apply</button>
+        <button id="clearGlobal" class="danger" type="button" data-i18n="common.clear">Clear</button>
       </div>
       <div class="row">
-        <label for="upRate">Upload</label>
-        <input id="upRate" inputmode="numeric" placeholder="512 or 1M">
+        <label for="upRate" data-i18n="dash.upload">Upload</label>
+        <input id="upRate" inputmode="numeric" data-i18n-placeholder="dash.ratePlaceholder" placeholder="512 or 1M">
         <button type="button" data-up-rate="256">256 kps</button>
         <button type="button" data-up-rate="512">512 kps</button>
         <button type="button" data-up-rate="1024">1 Mbps</button>
-        <button id="applyUp" class="primary" type="button">Apply upload</button>
-        <button id="clearUp" class="danger" type="button">Clear upload</button>
+        <button id="applyUp" class="primary" type="button" data-i18n="dash.applyUpload">Apply upload</button>
+        <button id="clearUp" class="danger" type="button" data-i18n="dash.clearUpload">Clear upload</button>
       </div>
-      <p class="hint">Upload is policed on the ingress of the hotspot interface: traffic above the rate is dropped, not queued, because the kernel cannot schedule inbound traffic. Requires iproute2 tc.</p>
-      <p class="hint">A limit is only reported as applied after the backend reads the kernel state back. If the interface already carries a qdisc this module does not own, the engine refuses instead of overwriting it.</p>
+      <p class="hint" data-i18n="dash.uploadHint">Upload is policed on the ingress of the hotspot interface.</p>
+      <p class="hint" data-i18n="dash.verifyHint">A limit is only reported as applied after the backend reads the kernel state back.</p>
     </div>
   </section>
 
   <section id="devices">
     <div class="card">
-      <h2>Connected devices</h2>
+      <h2 data-i18n="devices.title">Connected devices</h2>
       <div class="row">
-        <button id="refreshDevices" class="primary" type="button">Refresh</button>
-        <button id="clearDevices" class="danger" type="button">Clear all device limits</button>
+        <button id="refreshDevices" class="primary" type="button" data-i18n="common.refresh">Refresh</button>
+        <button id="clearDevices" class="danger" type="button" data-i18n="devices.clearAll">Clear all device limits</button>
       </div>
       <div class="scroll">
         <table>
           <thead>
-            <tr><th>Device</th><th>IP</th><th>MAC</th><th>State</th><th>Interface</th><th>Limit</th><th>Quota</th><th>Timer</th><th>Action</th></tr>
+            <tr><th data-i18n="devices.col.device">Device</th><th data-i18n="devices.col.ip">IP</th><th data-i18n="devices.col.mac">MAC</th><th data-i18n="devices.col.state">State</th><th data-i18n="devices.col.interface">Interface</th><th data-i18n="devices.col.limit">Limit</th><th data-i18n="devices.col.quota">Quota</th><th data-i18n="devices.col.timer">Timer</th><th data-i18n="devices.col.action">Action</th></tr>
           </thead>
-          <tbody id="deviceRows"><tr><td colspan="9">Loading…</td></tr></tbody>
+          <tbody id="deviceRows"><tr><td colspan="9" data-i18n="common.loading">Loading…</td></tr></tbody>
         </table>
       </div>
-      <p class="hint">A device limit follows the device: it is tied to the MAC address and moves by itself when the phone gets a new IP. It cannot follow a phone that changes its MAC (Android's "rotating" private address). With a duration the limit ends by itself and the previous limit comes back. Soft-block throttles a device to about 1 kbit/s without disconnecting it.</p>
-      <p class="hint">Per-device limits need iproute2 <code>tc</code> with htb support. A global limit is not required: the first device limit builds the htb tree by itself and every other device keeps full speed. BusyBox tc cannot do this, and the page says so instead of showing a fake success. Limits are dual-stack: each device also gets an IPv6 filter per global IPv6 address — download shares one cap with IPv4, upload is policed per protocol (so upload can reach up to twice the rate across both protocols). If this phone's tc rejects IPv6 filters, IPv4 limits still work and the page reports IPv6 as unsupported instead of shaped.</p>
+      <p class="hint" data-i18n="devices.hint1">A device limit follows the device.</p>
+      <p class="hint" data-i18n-html="devices.hint2">Per-device limits need iproute2 tc with htb support.</p>
     </div>
 
     <div class="card spaced">
-      <h2>Clients seen by the hotspot</h2>
-      <div class="row"><button id="refreshClients" type="button">Refresh</button></div>
+      <h2 data-i18n="clients.title">Clients seen by the hotspot</h2>
+      <div class="row"><button id="refreshClients" type="button" data-i18n="common.refresh">Refresh</button></div>
       <div class="scroll">
         <table>
-          <thead><tr><th>Address</th><th>MAC</th><th>State</th><th>Interface</th><th>Family</th></tr></thead>
-          <tbody id="clientRows"><tr><td colspan="5">Loading…</td></tr></tbody>
+          <thead><tr><th data-i18n="clients.col.address">Address</th><th data-i18n="clients.col.mac">MAC</th><th data-i18n="clients.col.state">State</th><th data-i18n="clients.col.interface">Interface</th><th data-i18n="clients.col.family">Family</th></tr></thead>
+          <tbody id="clientRows"><tr><td colspan="5" data-i18n="common.loading">Loading…</td></tr></tbody>
         </table>
       </div>
-      <div id="clientReadAt" class="age">not read yet</div>
-      <p class="hint">The neighbour table as the kernel reports it. A STALE entry is a device that was seen and has not expired; FAILED means the address did not answer.</p>
+      <div id="clientReadAt" class="age" data-i18n="age.notReadYet">not read yet</div>
+      <p class="hint" data-i18n="clients.hint">The neighbour table as the kernel reports it.</p>
     </div>
   </section>
 
   <section id="analytics">
     <div class="card">
-      <h2>Traffic per day</h2>
-      <canvas id="trafficChart" height="240" aria-label="Traffic per day chart"></canvas>
+      <h2 data-i18n="traffic.title">Traffic per day</h2>
+      <canvas id="trafficChart" height="240" data-i18n-aria-label="traffic.chartAria" aria-label="Traffic per day chart"></canvas>
       <div class="row">
-        <button id="refreshAnalytics" class="primary" type="button">Refresh</button>
-        <button id="sampleNow" type="button">Take sample now</button>
+        <button id="refreshAnalytics" class="primary" type="button" data-i18n="common.refresh">Refresh</button>
+        <button id="sampleNow" type="button" data-i18n="traffic.takeSample">Take sample now</button>
       </div>
     </div>
     <div class="grid spaced">
       <div class="card">
-        <h2>Recent days</h2>
+        <h2 data-i18n="traffic.recentDays">Recent days</h2>
         <table>
-          <thead><tr><th>Day</th><th>Interface</th><th>RX</th><th>TX</th></tr></thead>
-          <tbody id="dailyRows"><tr><td colspan="4">Loading…</td></tr></tbody>
+          <thead><tr><th data-i18n="traffic.col.day">Day</th><th data-i18n="traffic.col.interface">Interface</th><th data-i18n="traffic.col.rx">RX</th><th data-i18n="traffic.col.tx">TX</th></tr></thead>
+          <tbody id="dailyRows"><tr><td colspan="4" data-i18n="common.loading">Loading…</td></tr></tbody>
         </table>
       </div>
       <div class="card">
-        <h2>Per device, recent days</h2>
+        <h2 data-i18n="traffic.perDevice">Per device, recent days</h2>
         <table>
-          <thead><tr><th>Day</th><th>Device</th><th>Down</th><th>Up (estimate)</th><th>Dropped</th></tr></thead>
-          <tbody id="trafficDeviceRows"><tr><td colspan="5">Loading…</td></tr></tbody>
+          <thead><tr><th data-i18n="traffic.col.day">Day</th><th data-i18n="traffic.col.device">Device</th><th data-i18n="traffic.col.down">Down</th><th data-i18n="traffic.col.up">Up (estimate)</th><th data-i18n="traffic.col.dropped">Dropped</th></tr></thead>
+          <tbody id="trafficDeviceRows"><tr><td colspan="5" data-i18n="common.loading">Loading…</td></tr></tbody>
         </table>
-        <div id="trafficDeviceReadAt" class="age">not read yet</div>
-        <p class="hint">Upload is an estimate of the bytes that reached the device (the police counts what it saw, minus what it dropped), so it is labelled an estimate rather than a measurement.</p>
+        <div id="trafficDeviceReadAt" class="age" data-i18n="age.notReadYet">not read yet</div>
+        <p class="hint" data-i18n="traffic.hint">Upload is an estimate of the bytes that reached the device.</p>
       </div>
     </div>
   </section>
 
   <section id="quotas">
     <div class="card">
-      <h2>Quotas</h2>
-      <div class="row"><button id="refreshQuotas" class="primary" type="button">Refresh</button></div>
+      <h2 data-i18n="quotas.title">Quotas</h2>
+      <div class="row"><button id="refreshQuotas" class="primary" type="button" data-i18n="common.refresh">Refresh</button></div>
       <div class="scroll">
         <table>
           <thead>
-            <tr><th>Device</th><th>Period</th><th>Down allowance</th><th>Up allowance</th><th>Action</th><th>Throttle (kbit/s)</th><th>Cycle start day</th></tr>
+            <tr><th data-i18n="quotas.col.device">Device</th><th data-i18n="quotas.col.period">Period</th><th data-i18n="quotas.col.down">Down allowance</th><th data-i18n="quotas.col.up">Up allowance</th><th data-i18n="quotas.col.action">Action</th><th data-i18n="quotas.col.throttle">Throttle (kbit/s)</th><th data-i18n="quotas.col.cycle">Cycle start day</th></tr>
           </thead>
-          <tbody id="quotaRows"><tr><td colspan="7">Loading…</td></tr></tbody>
+          <tbody id="quotaRows"><tr><td colspan="7" data-i18n="common.loading">Loading…</td></tr></tbody>
         </table>
       </div>
-      <div id="quotaReadAt" class="age">not read yet</div>
-      <p class="hint">A quota is a byte allowance per period, not a rate. When a device passes its allowance the module applies the configured action (throttle to a rate, or soft-block). Per-device usage is printed verbatim by the backend in the Raw tab; it is not sliced into columns here, so no field is guessed.</p>
+      <div id="quotaReadAt" class="age" data-i18n="age.notReadYet">not read yet</div>
+      <p class="hint" data-i18n="quotas.hint">A quota is a byte allowance per period, not a rate.</p>
     </div>
   </section>
 
   <section id="admin">
     <div class="card">
-      <h2>Diagnostic</h2>
-      <div class="row"><button id="runDoctor" class="primary" type="button">Run doctor</button></div>
-      <pre id="doctorOut">Press "Run doctor" to check root, tc support, interface detection, ownership and saved state.</pre>
-      <div class="row"><button id="exportDiag" type="button">Export diagnostic bundle</button></div>
-      <pre id="diagOut">Writes one text file to /sdcard/Download with doctor output, tc state, clients, logs and versions. It includes hotspot client IP and MAC addresses.</pre>
+      <h2 data-i18n="diag.title">Diagnostic</h2>
+      <div class="row"><button id="runDoctor" class="primary" type="button" data-i18n="diag.runDoctor">Run doctor</button></div>
+      <pre id="doctorOut" data-i18n="diag.doctorIdle">Press "Run doctor" to check root, tc support, interface detection, ownership and saved state.</pre>
+      <div class="row"><button id="exportDiag" type="button" data-i18n="diag.export">Export diagnostic bundle</button></div>
+      <pre id="diagOut" data-i18n="diag.exportIdle">Writes one text file to /sdcard/Download with doctor output, tc state, clients, logs and versions.</pre>
     </div>
     <div class="card spaced">
-      <h2>Traffic proof</h2>
+      <h2 data-i18n="diag.proofTitle">Traffic proof</h2>
       <div class="row">
-        <button id="runProof" class="primary" type="button">Measure 10 s</button>
-        <button id="showOffload" type="button">Offload status</button>
+        <button id="runProof" class="primary" type="button" data-i18n="diag.measure">Measure 10 s</button>
+        <button id="showOffload" type="button" data-i18n="diag.offloadStatus">Offload status</button>
       </div>
-      <pre id="proofOut">Start a download on the limited device, then press "Measure". It reports the bytes counted in each limit class and says whether the limit holds, or whether the traffic bypasses the kernel (hardware offload).</pre>
-      <p class="hint">SCGKEG switches tethering hardware offload off by itself while a limit exists, because offloaded traffic never reaches the limit. Software cannot confirm that offload is actually off — the Measure verdict above is the only confirmation. If a limit still does not hold, switch the hotspot off and on once.</p>
+      <pre id="proofOut" data-i18n="diag.proofIdle">Start a download on the limited device, then press "Measure".</pre>
+      <p class="hint" data-i18n="diag.proofHint">SCGKEG switches tethering hardware offload off by itself while a limit exists.</p>
     </div>
     <div class="card spaced">
-      <h2>Environment</h2>
-      <div class="row"><button id="refreshEnvironment" type="button">Refresh</button></div>
+      <h2 data-i18n="diag.envTitle">Environment</h2>
+      <div class="row"><button id="refreshEnvironment" type="button" data-i18n="common.refresh">Refresh</button></div>
       <div class="scroll">
         <table>
-          <thead><tr><th>Fact</th><th>Value</th></tr></thead>
-          <tbody id="envRows"><tr><td colspan="2">Loading…</td></tr></tbody>
+          <thead><tr><th data-i18n="diag.col.fact">Fact</th><th data-i18n="diag.col.value">Value</th></tr></thead>
+          <tbody id="envRows"><tr><td colspan="2" data-i18n="common.loading">Loading…</td></tr></tbody>
         </table>
       </div>
-      <div id="envReadAt" class="age">not read yet</div>
-      <p class="hint">Recorded by the module on the device: kernel, Android, SoC, tc and page size. Detection only — these facts never change QoS behaviour.</p>
+      <div id="envReadAt" class="age" data-i18n="age.notReadYet">not read yet</div>
+      <p class="hint" data-i18n="diag.envHint">Recorded by the module on the device.</p>
     </div>
     <div class="card spaced">
-      <h2>Settings</h2>
+      <h2 data-i18n="diag.settingsTitle">Service settings</h2>
       <div class="row">
-        <label for="interval">Service interval (seconds)</label>
+        <label for="interval" data-i18n="diag.intervalLabel">Service interval (seconds)</label>
         <input id="interval" inputmode="numeric" placeholder="30">
-        <button id="saveInterval" type="button">Save</button>
+        <button id="saveInterval" type="button" data-i18n="common.save">Save</button>
       </div>
       <div class="row">
-        <label for="allowForeign">Replace foreign root qdisc</label>
+        <label for="allowForeign" data-i18n="diag.foreignLabel">Replace foreign root qdisc</label>
         <input id="allowForeign" type="checkbox">
-        <button id="saveForeign" type="button">Save</button>
+        <button id="saveForeign" type="button" data-i18n="common.save">Save</button>
       </div>
-      <p class="hint">Replacing a foreign qdisc can break rules another tool installed. Leave it off unless you know the interface is clean.</p>
-      <div class="row"><button id="backup" type="button">Back up state</button></div>
+      <p class="hint" data-i18n="diag.foreignHint">Replacing a foreign qdisc can break rules another tool installed.</p>
+      <div class="row"><button id="backup" type="button" data-i18n="diag.backup">Back up state</button></div>
       <pre id="backupResult"></pre>
     </div>
   </section>
 
   <section id="raw">
     <div class="card">
-      <h2>Raw backend output</h2>
-      <p class="hint">The exact text the backend printed, kept for diagnosis. Every fact above is read from these commands; where a card says <em>unknown</em>, the raw output is where to look for why.</p>
-      <div class="row"><button id="refreshLog" type="button">Refresh raw output</button></div>
+      <h2 data-i18n="raw.title">Raw backend output</h2>
+      <p class="hint" data-i18n-html="raw.hint">The exact text the backend printed, kept for diagnosis.</p>
+      <div class="row"><button id="refreshLog" type="button" data-i18n="raw.refresh">Refresh raw output</button></div>
     </div>
     <div class="grid spaced">
-      <div class="card"><h2>Capabilities</h2><pre id="capsOut">Loading…</pre></div>
-      <div class="card"><h2>QoS state</h2><pre id="qosStatus">Loading…</pre></div>
+      <div class="card"><h2 data-i18n="raw.caps">Capabilities</h2><pre id="capsOut" data-i18n="common.loading">Loading…</pre></div>
+      <div class="card"><h2 data-i18n="raw.qos">QoS state</h2><pre id="qosStatus" data-i18n="common.loading">Loading…</pre></div>
     </div>
     <div class="grid spaced">
-      <div class="card"><h2>Latest analytics sample</h2><pre id="analyticsStatus">Loading…</pre></div>
-      <div class="card"><h2>Service log</h2><pre id="serviceLog">Loading…</pre></div>
-      <div class="card"><h2>Quota usage (verbatim)</h2><pre id="quotaUsageOut">Loading…</pre>
-        <div id="quotaUsageSubset" class="age">usage for every quota</div>
+      <div class="card"><h2 data-i18n="raw.analytics">Latest analytics sample</h2><pre id="analyticsStatus" data-i18n="common.loading">Loading…</pre></div>
+      <div class="card"><h2 data-i18n="raw.log">Service log</h2><pre id="serviceLog" data-i18n="common.loading">Loading…</pre></div>
+      <div class="card"><h2 data-i18n="raw.quotaUsage">Quota usage (verbatim)</h2><pre id="quotaUsageOut" data-i18n="common.loading">Loading…</pre>
+        <div id="quotaUsageSubset" class="age" data-i18n="quotas.usageAll">usage for every quota</div>
         <div class="row"><button id="quotaUsageMore" type="button" hidden>Show usage for all</button></div>
       </div>
+    </div>
+  </section>
+
+  <section id="display">
+    <div class="card">
+      <h2 data-i18n="display.title">Display</h2>
+      <div class="field">
+        <label for="prefLang" data-i18n="display.language">Language</label>
+        <select id="prefLang">
+          <option value="en" data-i18n="display.lang.en">English</option>
+          <option value="ar" data-i18n="display.lang.ar">العربية</option>
+        </select>
+        <p class="hint" data-i18n="display.langHint">Applies immediately.</p>
+      </div>
+      <div class="field">
+        <span class="field-label" data-i18n="display.theme">Theme</span>
+        <div class="segmented" id="themeChoices">
+          <button type="button" class="seg" data-theme-choice="dark" aria-pressed="false" data-i18n="display.theme.dark">Dark</button>
+          <button type="button" class="seg" data-theme-choice="light" aria-pressed="false" data-i18n="display.theme.light">Light</button>
+          <button type="button" class="seg" data-theme-choice="amoled" aria-pressed="false" data-i18n="display.theme.amoled">AMOLED</button>
+        </div>
+        <p class="hint" data-i18n="display.themeHint">AMOLED turns the page black.</p>
+      </div>
+      <div class="field">
+        <span class="field-label" data-i18n="display.effects">Glass effects</span>
+        <div class="segmented" id="effectsChoices">
+          <button type="button" class="seg" data-effects-choice="full" aria-pressed="false" data-i18n="display.effects.full">Full</button>
+          <button type="button" class="seg" data-effects-choice="reduced" aria-pressed="false" data-i18n="display.effects.reduced">Reduced</button>
+        </div>
+        <p class="hint" data-i18n="display.effectsHint">Blur is the most expensive thing this page can ask the phone to draw.</p>
+      </div>
+      <p class="hint" data-i18n="display.persistHint">Saved in this app's own browser storage.</p>
+      <div id="displaySaved" class="age"></div>
     </div>
   </section>
 </main>

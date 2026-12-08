@@ -1,0 +1,96 @@
+/* SCGKEG WebUI preferences
+ * Author: GEKA (@GEKA_EP)
+ * Channel: https://t.me/SCGKEG
+ *
+ * Classic script, loaded in <head> before the stylesheet, because the theme
+ * and the text direction have to be on <html> before the first paint: a
+ * module runs after the document parses, which would flash the wrong theme
+ * and, in Arabic, the wrong direction.
+ *
+ * Only display preferences live here. They are page state, not module state,
+ * so they never touch the module's config files.
+ */
+(function () {
+  var KEY = "scgkeg.webui.settings";
+  var DEFAULTS = { theme: "dark", lang: "", effects: "full" };
+  var THEMES = ["dark", "light", "amoled"];
+  var LANGS = ["en", "ar"];
+  var EFFECTS = ["full", "reduced"];
+  var THEME_COLOR = { dark: "#111827", light: "#eef2f8", amoled: "#000000" };
+
+  function pick(value, allowed, fallback) {
+    return allowed.indexOf(value) === -1 ? fallback : value;
+  }
+
+  function deviceLang() {
+    var tag = String((typeof navigator !== "undefined" && navigator.language) || "en").toLowerCase();
+    return tag.indexOf("ar") === 0 ? "ar" : "en";
+  }
+
+  function read() {
+    var stored = {};
+    try {
+      stored = JSON.parse(window.localStorage.getItem(KEY) || "{}") || {};
+    } catch (_) {
+      stored = {};
+    }
+    var prefs = {
+      theme: pick(stored.theme, THEMES, DEFAULTS.theme),
+      lang: pick(stored.lang, LANGS, DEFAULTS.lang),
+      effects: pick(stored.effects, EFFECTS, DEFAULTS.effects)
+    };
+    // No stored choice means the device language decides, and it is not
+    // written back until the user picks one, so the page follows a device
+    // language change instead of freezing the first guess.
+    if (!prefs.lang) prefs.lang = deviceLang();
+    return prefs;
+  }
+
+  var prefs = read();
+
+  function apply() {
+    var root = document.documentElement;
+    if (!root) return;
+    root.setAttribute("data-theme", prefs.theme);
+    root.setAttribute("data-effects", prefs.effects);
+    root.setAttribute("lang", prefs.lang);
+    root.setAttribute("dir", prefs.lang === "ar" ? "rtl" : "ltr");
+    var meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute("content", THEME_COLOR[prefs.theme] || THEME_COLOR.dark);
+  }
+
+  function save() {
+    try {
+      window.localStorage.setItem(KEY, JSON.stringify({
+        theme: prefs.theme,
+        lang: prefs.lang,
+        effects: prefs.effects
+      }));
+    } catch (_) {
+      // Storage can be unavailable in a locked-down WebView. The page still
+      // works for this session; the settings page says the choice is not kept.
+    }
+  }
+
+  window.__scgkegPrefs = {
+    key: KEY,
+    themes: THEMES,
+    langs: LANGS,
+    effects: EFFECTS,
+    get: function () {
+      return { theme: prefs.theme, lang: prefs.lang, effects: prefs.effects };
+    },
+    set: function (patch) {
+      var next = patch || {};
+      if (next.theme !== undefined) prefs.theme = pick(next.theme, THEMES, prefs.theme);
+      if (next.lang !== undefined) prefs.lang = pick(next.lang, LANGS, prefs.lang);
+      if (next.effects !== undefined) prefs.effects = pick(next.effects, EFFECTS, prefs.effects);
+      apply();
+      save();
+      return window.__scgkegPrefs.get();
+    },
+    apply: apply
+  };
+
+  apply();
+})();
