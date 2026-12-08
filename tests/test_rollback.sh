@@ -637,4 +637,27 @@ doc=$(run_script doctor.sh 2>&1 || true)
 assert_contains "$doc" "rollback-partial" "M27 doctor surfaces the partial restore"
 pass "M27: a partial-ipv6 snapshot restores as partial, never as full"
 
+# --- M28: a malformed policy row never authorises deleting a live limit ---
+# The reviewer's scenario: a healthy kernel holds the 256Kbit upload
+# catch-all, one malformed row (rate 0, no timestamp) appears in
+# qos.devices.up, and the next rollback removed the live limit because
+# qos_kernel_rules_state read the bad row as "broken". Files may inform
+# what to restore; they may never authorise deletion.
+reset_env
+printf 'qdisc clsact ffff: parent ffff:fff1\n' > "$TC_STATE/ingress.wlan1"
+run_script qos_engine.sh apply-global-up 256 wlan1 >/dev/null 2>&1 || fail "M28 setup apply-global-up failed"
+assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "police rate 256Kbit" "M28 the kernel holds the 256Kbit catch-all before the rollback"
+printf '192.168.43.9|0|10|wlan1\n' >> "$STATE/data/qos.devices.up"
+ping_seq pass pass fail fail pass
+run_script qos_engine.sh apply-global-up 512 wlan1 >/dev/null 2>&1 && fail "M28 the second apply succeeded despite the post-apply connectivity failure" || pass "M28 the apply fails when connectivity breaks after it"
+assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "police rate 256Kbit" "M28 the live 256Kbit catch-all is still in the kernel after the rollback"
+assert_not_contains "$(cat "$STATE/data/qos.error")" "limit removed" "M28 qos.error does not say the limit was removed"
+assert_contains "$(cat "$STATE/data/qos.error")" "192.168.43.9" "M28 qos.error names the malformed row"
+assert_not_contains "$(cat "$LOG")" "restore_ok=removed" "M28 the rollback log records no removal"
+assert_contains "$(cat "$LOG")" "restore_ok=kept" "M28 the rollback records that the kernel rules were kept"
+assert_contains "$(cat "$LOG")" "192.168.43.9" "M28 the rollback log names the malformed row"
+doc=$(run_script doctor.sh 2>&1 || true)
+assert_contains "$doc" "192.168.43.9" "M28 doctor names the malformed row"
+pass "M28: a malformed policy row never deletes a live limit"
+
 finish

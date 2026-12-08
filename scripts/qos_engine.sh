@@ -687,22 +687,28 @@ qos_rollback_sweep() (
 # kernel rules and say so loudly. The policy files keep describing the
 # previous policy, so the next supervisor tick retries the restore.
 # Returns 0 when the owned rules are verified gone, 1 otherwise.
-# What the kernel actually holds for this module, read from the kernel and
-# never from the policy files. A policy file that describes a limit the
-# kernel does not hold is exactly the claim this must not make.
+#
+# What the kernel actually holds for this module. The policy files say
+# which kernel objects to look at; only the kernel says whether they are
+# valid, and only the kernel may authorise a deletion. A malformed,
+# missing or contradictory policy row is a reporting fact (see
+# qos_policy_unverifiable_rows), never a reason to remove a live limit:
+# one bad line in a file once cost a working 256Kbit catch-all.
 #   kept    at least one owned rule is present, and every owned rule the
-#           kernel shows is valid (a rate it can honour, a filter that points
-#           at a class that exists)
+#           kernel shows is valid by the kernel's own reading (a class rate
+#           tc can honour, a police rate above zero)
 #   none    the kernel holds no owned rule at all; nothing was restored and
 #           nothing is in place
-#   broken  owned rules are present but at least one is not valid (rate 0 or
-#           garbage, a filter with no class) — leaving them would break the
-#           connection
+#   broken  owned rules are present and at least one of them is not valid
+#           (a class or police node at rate 0 or garbage) — leaving them
+#           would break the connection
 # Read-only.
 qos_kernel_rules_state() (
     ks_iface="${1:-}"
     ks_found=0
     ks_ok=1
+    # Download root: ownership comes from the owner record, the rate from
+    # the kernel's class.
     for ks_cand in "$(scgkeg_get_config "$OWNER_FILE" iface 2>/dev/null || true)" "$ks_iface"; do
         [ -n "$ks_cand" ] || continue
         scgkeg_iface_exists "$ks_cand" || continue
@@ -712,43 +718,51 @@ qos_kernel_rules_state() (
         scgkeg_valid_uint "$ks_rate" || ks_ok=0
         [ "${ks_rate:-0}" -gt 0 ] 2>/dev/null || ks_ok=0
     done
-    if [ -f "$POLICY_UP_FILE" ]; then
-        ks_up_iface=$(scgkeg_get_config "$POLICY_UP_FILE" IFACE 2>/dev/null || true)
-        ks_up_rate=$(scgkeg_get_config "$POLICY_UP_FILE" LIMIT_KPS 2>/dev/null || true)
-        if [ -n "$ks_up_iface" ] && scgkeg_iface_exists "$ks_up_iface"; then
-            if [ "$(scgkeg_ingress_police_count "$ks_up_iface" "$SCGKEG_INGRESS_GLOBAL_PRIO" ip 2>/dev/null || echo 0)" != "0" ]; then
-                ks_found=1
-                if [ -z "$ks_up_rate" ] || ! ingress_global_single "$ks_up_iface" "$ks_up_rate"; then
-                    ks_ok=0
-                fi
-            fi
-        fi
-    fi
+    # Every owned ingress police node the kernel shows must carry a rate tc
+    # can honour. The kernel's rate is the fact; the recorded rate is not,
+    # so a policy row naming a rate the kernel does not hold is a reporting
+    # fact and nothing more.
+    for ks_ui in "$(scgkeg_get_config "$POLICY_UP_FILE" IFACE 2>/dev/null || true)" \
+                 "$(scgkeg_get_config "$OWNER_UP_FILE" iface 2>/dev/null || true)" "$ks_iface"; do
+        [ -n "$ks_ui" ] || continue
+        scgkeg_iface_exists "$ks_ui" || continue
+        for ks_proto in ip ipv6; do
+            [ "$(scgkeg_ingress_police_count "$ks_ui" "$SCGKEG_INGRESS_GLOBAL_PRIO" "$ks_proto" 2>/dev/null || echo 0)" != "0" ] || continue
+            ks_found=1
+            ks_ur=$(scgkeg_ingress_first_rate_kbit "$ks_ui" "$SCGKEG_INGRESS_GLOBAL_PRIO" "$ks_proto" 2>/dev/null || true)
+            scgkeg_valid_uint "$ks_ur" || ks_ok=0
+            [ "${ks_ur:-0}" -gt 0 ] 2>/dev/null || ks_ok=0
+        done
+    done
+    # Device download classes: a row that names a class and an interface is
+    # looked up in the kernel, and the kernel's rate on that class decides.
+    # A class the kernel does not hold is not a broken rule: it is simply
+    # not in place, and the next tick re-applies it.
     if [ -f "$DEVICE_FILE" ]; then
         while IFS='|' read -r ks_ip ks_kbps ks_class ks_dev_if _ks_ts; do
             [ -n "$ks_ip" ] || continue
-            [ -n "$ks_class" ] || { ks_ok=0; continue; }
-            scgkeg_valid_uint "$ks_kbps" && [ "${ks_kbps:-0}" -gt 0 ] 2>/dev/null || ks_ok=0
-            if [ -n "$ks_dev_if" ] && scgkeg_iface_exists "$ks_dev_if"; then
-                if scgkeg_filter_has_ip "$ks_dev_if" "$SCGKEG_ROOT_HANDLE" "$ks_ip" "$ks_class" 2>/dev/null; then
-                    ks_found=1
-                fi
-                device_state_ok "$ks_dev_if" "$ks_ip" "$ks_class" "$ks_kbps" 2>/dev/null || ks_ok=0
-            fi
+            [ -n "$ks_class" ] || continue
+            [ -n "$ks_dev_if" ] || continue
+            scgkeg_iface_exists "$ks_dev_if" || continue
+            ks_cr=$(scgkeg_class_rate_kbit "$ks_dev_if" "$ks_class" 2>/dev/null || true)
+            [ -n "$ks_cr" ] || continue
+            ks_found=1
+            scgkeg_valid_uint "$ks_cr" || ks_ok=0
+            [ "${ks_cr:-0}" -gt 0 ] 2>/dev/null || ks_ok=0
         done < "$DEVICE_FILE"
     fi
+    # Device upload nodes: same rule, read from the kernel's police node.
     if [ -f "$DEVICE_UP_FILE" ]; then
         while IFS='|' read -r ks_ip ks_kbps ks_prio ks_dev_if _ks_ts; do
             [ -n "$ks_ip" ] || continue
-            [ -n "$ks_prio" ] || { ks_ok=0; continue; }
-            scgkeg_valid_uint "$ks_kbps" && [ "${ks_kbps:-0}" -gt 0 ] 2>/dev/null || ks_ok=0
-            if [ -n "$ks_dev_if" ] && scgkeg_iface_exists "$ks_dev_if"; then
-                if ingress_device_single "$ks_dev_if" "$ks_prio" "$ks_ip" "$ks_kbps" 2>/dev/null; then
-                    ks_found=1
-                else
-                    ks_ok=0
-                fi
-            fi
+            [ -n "$ks_prio" ] || continue
+            [ -n "$ks_dev_if" ] || continue
+            scgkeg_iface_exists "$ks_dev_if" || continue
+            [ "$(scgkeg_ingress_police_count "$ks_dev_if" "$ks_prio" ip 2>/dev/null || echo 0)" != "0" ] || continue
+            ks_found=1
+            ks_ur=$(scgkeg_ingress_first_rate_kbit "$ks_dev_if" "$ks_prio" ip 2>/dev/null || true)
+            scgkeg_valid_uint "$ks_ur" || ks_ok=0
+            [ "${ks_ur:-0}" -gt 0 ] 2>/dev/null || ks_ok=0
         done < "$DEVICE_UP_FILE"
     fi
     if [ "$ks_found" != "1" ]; then
@@ -758,6 +772,46 @@ qos_kernel_rules_state() (
     else
         printf 'broken\n'
     fi
+)
+
+# Policy rows that cannot be turned into a kernel query at all: a rate that
+# is not a positive integer, an empty class or prio, or no interface. They
+# are named for the partial list, qos.error and doctor. They never decide
+# anything about the kernel, and they are never a reason to delete a rule
+# that is in place. Prints one token per row, e.g. `qos.devices.up:192.168.43.9`.
+# Read-only.
+qos_policy_unverifiable_rows() (
+    if [ -f "$POLICY_UP_FILE" ]; then
+        uv_if=$(scgkeg_get_config "$POLICY_UP_FILE" IFACE 2>/dev/null || true)
+        uv_rate=$(scgkeg_get_config "$POLICY_UP_FILE" LIMIT_KPS 2>/dev/null || true)
+        if [ -z "$uv_if" ] || ! scgkeg_valid_uint "$uv_rate" || [ "${uv_rate:-0}" -le 0 ] 2>/dev/null; then
+            printf 'global.up.conf\n'
+        fi
+    fi
+    if [ -f "$POLICY_FILE" ]; then
+        uv_if=$(scgkeg_get_config "$POLICY_FILE" IFACE 2>/dev/null || true)
+        uv_rate=$(scgkeg_get_config "$POLICY_FILE" LIMIT_KPS 2>/dev/null || true)
+        if [ -z "$uv_if" ] || ! scgkeg_valid_uint "$uv_rate" || [ "${uv_rate:-0}" -le 0 ] 2>/dev/null; then
+            printf 'global.conf\n'
+        fi
+    fi
+    if [ -f "$DEVICE_FILE" ]; then
+        while IFS='|' read -r uv_ip uv_kbps uv_class uv_if _uv_ts; do
+            [ -n "$uv_ip" ] || continue
+            if [ -z "$uv_class" ] || [ -z "$uv_if" ] || ! scgkeg_valid_uint "$uv_kbps" || [ "${uv_kbps:-0}" -le 0 ] 2>/dev/null; then
+                printf 'qos.devices:%s\n' "$uv_ip"
+            fi
+        done < "$DEVICE_FILE"
+    fi
+    if [ -f "$DEVICE_UP_FILE" ]; then
+        while IFS='|' read -r uv_ip uv_kbps uv_prio uv_if _uv_ts; do
+            [ -n "$uv_ip" ] || continue
+            if [ -z "$uv_prio" ] || [ -z "$uv_if" ] || ! scgkeg_valid_uint "$uv_kbps" || [ "${uv_kbps:-0}" -le 0 ] 2>/dev/null; then
+                printf 'qos.devices.up:%s\n' "$uv_ip"
+            fi
+        done < "$DEVICE_UP_FILE"
+    fi
+    return 0
 )
 
 qos_fail_open() (
@@ -842,10 +896,20 @@ qos_rollback() (
     "$SCGKEG_RM" -f "$rb_gaps" 2>/dev/null || true
     rb_partial_token=""
     [ -n "$rb_partial_list" ] && rb_partial_token=" partial=$rb_partial_list"
+    # A policy row nobody can verify against the kernel is a reporting fact,
+    # never a deletion reason. It is named in qos.error, in the rollback log
+    # and in doctor, and it changes no kernel decision (M28).
+    rb_unverified_list=$(qos_policy_unverifiable_rows 2>/dev/null | "$SCGKEG_AWK" '!seen[$0]++ { if (n++) printf ", "; printf "%s", $0 } END { if (n) print "" }' 2>/dev/null || true)
+    rb_unverified_note=""
+    rb_unverified_token=""
+    if [ -n "$rb_unverified_list" ]; then
+        rb_unverified_note=" (policy rows that could not be verified: $rb_unverified_list)"
+        rb_unverified_token=" unverified=$rb_unverified_list"
+    fi
     case "$rb_state" in
         full)
             rb_restore_ok=1
-            rb_error="rolled back to the previous policy: $rb_reason"
+            rb_error="rolled back to the previous policy${rb_unverified_note}: $rb_reason"
             ;;
         partial)
             # Every IPv4 rule is restored and verified; a recorded IPv6 node
@@ -854,7 +918,7 @@ qos_rollback() (
             # fully restored: keep the IPv4 rules exactly as they are, name
             # the device, and let the next tick retry the v6 node (M24).
             rb_restore_ok=partial
-            rb_error="rolled back to the previous policy, IPv6 coverage is partial ($rb_partial_list): $rb_reason"
+            rb_error="rolled back to the previous policy, IPv6 coverage is partial ($rb_partial_list)${rb_unverified_note}: $rb_reason"
             scgkeg_log "rollback: partial restore — the IPv4 rules are in place, IPv6 not reinstalled for $rb_partial_list"
             ;;
         *)
@@ -869,27 +933,28 @@ qos_rollback() (
             case "$(qos_kernel_rules_state "$rb_iface" 2>/dev/null || printf 'broken\n')" in
                 kept)
                     rb_restore_ok=kept
-                    rb_error="rollback could not restore the previous policy; the kernel still holds the limits that are in place and they were left as they are: $rb_reason"
+                    rb_error="rollback could not restore the previous policy; the kernel still holds the limits that are in place and they were left as they are${rb_unverified_note}: $rb_reason"
                     scgkeg_log "rollback: could not restore the previous policy; the kernel confirms the rules in place were kept (no limit was removed)"
                     ;;
                 none)
                     rb_restore_ok=none-in-place
-                    rb_error="the limit is not in place: nothing was restored and nothing was removed; the next supervisor tick re-applies the previous policy ($rb_reason)"
+                    rb_error="the limit is not in place: nothing was restored and nothing was removed; the next supervisor tick re-applies the previous policy${rb_unverified_note} ($rb_reason)"
                     scgkeg_log "rollback: no owned rule is in the kernel; nothing was restored, nothing was removed, the next tick re-applies the previous policy"
                     ;;
                 *)
                     rb_restore_ok=removed
                     qos_fail_open "$rb_iface" "$rb_reason" || true
-                    rb_error="limit removed to keep the connection working: $rb_reason"
+                    rb_error="limit removed to keep the connection working${rb_unverified_note}: $rb_reason"
                     ;;
             esac
             ;;
     esac
     offload_guard || true
     write_error "$rb_error"
-    scgkeg_log "rollback: trigger=$rb_trigger iface=$rb_iface requested=${rb_requested}kbit previous=${rb_previous}kbit baseline=$rb_baseline after=$rb_after restore_ok=$rb_restore_ok$rb_partial_token reason=$rb_reason"
+    scgkeg_log "rollback: trigger=$rb_trigger iface=$rb_iface requested=${rb_requested}kbit previous=${rb_previous}kbit baseline=$rb_baseline after=$rb_after restore_ok=$rb_restore_ok$rb_partial_token$rb_unverified_token reason=$rb_reason"
     rb_log_reason="$rb_reason"
     [ -n "$rb_partial_list" ] && rb_log_reason="$rb_reason; partial: $rb_partial_list"
+    [ -n "$rb_unverified_list" ] && rb_log_reason="$rb_log_reason; unverified: $rb_unverified_list"
     qos_rollback_log "$rb_trigger" "$rb_iface" "$rb_requested" "$rb_previous" "$rb_log_reason" "$rb_baseline" "$rb_after" "$rb_restore_ok" || true
     return 1
 )
@@ -2355,11 +2420,15 @@ apply_device_v6() (
 )
 
 # Install the IPv6 upload siblings for one device upload limit. Prints the
-# coverage word.
+# coverage word: full | partial-ipv6 | unsupported | unknown | none |
+# unidentified. `none` means the device is known and has no IPv6 address,
+# so there is nothing to shape. `unidentified` means the module could not
+# tell which device this is: its IPv6 coverage is unconfirmed, not absent,
+# and the two must never share a sentence.
 apply_device_up_v6() (
     iface="$1"; address="$2"; prio="$3"; kbps="$4"
     mac=$(bind_mac_for_ip "$address" 2>/dev/null || true)
-    [ -n "$mac" ] || { printf 'none\n'; return 0; }
+    [ -n "$mac" ] || { printf 'unidentified\n'; return 0; }
     addrs=$(scgkeg_ipv6_addrs_for_mac "$mac" 2>/dev/null || true)
     [ -n "$addrs" ] || { printf 'none\n'; return 0; }
     if scgkeg_tc_ipv6 "$iface"; then
@@ -2476,6 +2545,7 @@ apply_device_up() (
         unsupported) printf 'Applied upload limit: %skbit/s for %s on %s (police prio %s; IPv6 unsupported by this tc/kernel — IPv4 only)\n' "$kbps" "$address" "$iface" "$prio" ;;
         unknown) printf 'Applied upload limit: %skbit/s for %s on %s (police prio %s; IPv6 capability unknown — IPv4 only)\n' "$kbps" "$address" "$iface" "$prio" ;;
         none) printf 'Applied upload limit: %skbit/s for %s on %s (police prio %s; IPv4 only — no IPv6 address is recorded for this device, so its IPv6 upload is not limited)\n' "$kbps" "$address" "$iface" "$prio" ;;
+        unidentified) printf 'Applied upload limit: %skbit/s for %s on %s (police prio %s; IPv4 only — this device could not be identified, so its IPv6 upload is not confirmed)\n' "$kbps" "$address" "$iface" "$prio" ;;
         *) printf 'Applied upload limit: %skbit/s for %s on %s (police prio %s; IPv6 upload not confirmed — see status)\n' "$kbps" "$address" "$iface" "$prio" ;;
     esac
     return 0

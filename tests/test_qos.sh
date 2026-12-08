@@ -589,15 +589,29 @@ assert_contains "$(cat "$STATE/data/qos.events" 2>/dev/null)" "device-policy-los
 
 # --- reconcile restores a per-device upload filter that disappeared ----
 # (V2-B: reconcile used to repair only download policies.)
+# 192.168.43.9 is known by MAC and has no IPv6 address: that is the `none`
+# case, and the line must say so rather than guess at another cause.
+printf '192.168.43.9|aa:bb:cc:dd:ee:09|REACHABLE||\n' >> "$STATE/data/clients.snapshot"
 out=$(run_script qos_engine.sh apply-device-up 192.168.43.9 128 wlan1 2>&1)
 assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "192.168.43.9" "device upload filter installed"
-assert_contains "$out" "IPv4 only — no IPv6 address is recorded for this device, so its IPv6 upload is not limited" "a device with no IPv6 address says its IPv6 upload is not limited"
+assert_contains "$out" "IPv4 only — no IPv6 address is recorded for this device, so its IPv6 upload is not limited" "a known device with no IPv6 address says its IPv6 upload is not limited"
+assert_not_contains "$out" "could not be identified" "a known device is not reported as unidentified"
 grep -v "192.168.43.9" "$TC_STATE/ingressfilters.wlan1" > "$TC_STATE/f.new" 2>/dev/null; mv "$TC_STATE/f.new" "$TC_STATE/ingressfilters.wlan1"
 rm -f "$SCGKEG_LOG_FILE"
 run_script qos_engine.sh reconcile >/dev/null 2>&1
 assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "192.168.43.9" "lost device upload filter is restored"
 assert_contains "$(cat "$TC_STATE/ingressfilters.wlan1")" "128Kbit" "the restored upload filter carries the recorded rate"
 assert_contains "$(cat "$SCGKEG_LOG_FILE")" "device upload policy restored" "the upload repair is logged"
+
+# --- a device the module cannot identify says so, not "no address" -----
+# The `none` coverage word covers two different facts: a known device with
+# no IPv6 address (nothing to shape) and a device the module could not
+# identify at all. Telling the user "no IPv6 address is recorded" in the
+# second case sends them looking in the wrong place.
+out=$(run_script qos_engine.sh apply-device-up 192.168.43.77 128 wlan1 2>&1)
+assert_contains "$out" "this device could not be identified" "an unidentified device says its IPv6 upload is not confirmed"
+assert_not_contains "$out" "no IPv6 address is recorded for this device" "an unidentified device is not told an address is missing"
+run_script qos_engine.sh remove-device-up 192.168.43.77 >/dev/null 2>&1 || true
 
 # --- a lost v6 sibling is repaired without emptying the device pref ----
 # The repair used a pref-scoped `filter del` and then re-installed IPv4 only.
