@@ -251,6 +251,12 @@ section.active { display: block; }
 .field { display: flex; flex-direction: column; gap: 4px; }
 .field > span { color: var(--muted); font-size: 12px; }
 .field > input, .field > select { width: 100%; margin: 0; }
+/* Maintenance: one entry per row, the command on its own line to copy. */
+.maint-list { display: grid; gap: 12px; margin-top: 10px; }
+.maint { border-top: 1px solid var(--line); padding-top: 10px; }
+.maint-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.maint-head > strong { font-size: 14px; }
+.maint-cmd { margin: 6px 0 0; padding: 8px; overflow-x: auto; font-size: 12px; direction: ltr; text-align: start; }
 .row > label { min-width: 130px; color: var(--muted); }
 input[type=number], #rate, #interval { width: 140px; }
 

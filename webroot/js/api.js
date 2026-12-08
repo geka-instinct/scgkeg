@@ -719,6 +719,11 @@ export const api = {
   async deviceManagerStatus() {
     return runStatus("device_manager.sh", ["status"]);
   },
+  // The maintenance card needs the real path so the command it hands over is
+  // the one that runs on this device, not a path from a doc.
+  async moduleDir() {
+    return resolveModuleDir();
+  },
   async datapathProbeReport() {
     return runStatus("datapath_probe.sh", ["show"]);
   },

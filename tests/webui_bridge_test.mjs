@@ -409,6 +409,17 @@ resetBridgeState();
     check(!/runJob\([^)]*datapath_probe/.test(uiSource),
       "the probe report is a read, never dispatched as a job");
 
+    // --- maintenance is printed, never dispatched -------------------------
+    contains(pageHtml, 'id="maintenanceList"', "index.html has the maintenance list");
+    for (const verb of ["cleanup", "emergency-cleanup", "rollback-sweep", "prune", "init", "repair", "migrate"]) {
+      contains(uiSource, `"${verb}"`, `the maintenance list carries ${verb}`);
+    }
+    contains(uiSource, "navigator.clipboard.writeText", "the maintenance command can be copied");
+    check(!/runJob\([^)]*"(cleanup|emergency-cleanup|rollback-sweep|prune|init|repair|migrate)"/.test(uiSource),
+      "no maintenance verb is ever dispatched from the page");
+    check(!/api\.(runStatus|job)\([^)]*"(cleanup|emergency-cleanup|rollback-sweep|prune|repair|migrate)"/.test(uiSource),
+      "no maintenance verb is run as a read either");
+
     // --- quota actions ship with their allowlist line ---------------------
     contains(jobSource, "quotas.sh", "the job allowlist carries quotas.sh");
     contains(apiSource, '"quotas.sh"', "the client read allowlist carries quotas.sh");

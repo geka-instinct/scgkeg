@@ -1338,8 +1338,70 @@ function fillTableIn(body, rows, emptyText, columns, mapRow) {
   });
 }
 
+// Maintenance verbs are destructive by nature, so the page never runs one:
+// it prints the exact command for this device and copies it. A command whose
+// arguments are not known here keeps them as placeholders and says so, rather
+// than offering a line that would run with the wrong values.
+const MAINTENANCE = [
+  { key: "cleanup", script: "qos_engine.sh", args: ["cleanup"] },
+  { key: "emergency", script: "qos_engine.sh", args: ["emergency-cleanup"] },
+  { key: "sweep", script: "qos_engine.sh", args: ["rollback-sweep", "<trigger>", "<iface>"], placeholders: true },
+  { key: "prune", script: "analytics.sh", args: ["prune"] },
+  { key: "init", script: "database.sh", args: ["init"] },
+  { key: "repair", script: "database.sh", args: ["repair"] },
+  { key: "migrate", script: "database.sh", args: ["migrate"] },
+  { key: "delete", script: "database.sh", args: ["delete", "<file>", "<key>"], placeholders: true }
+];
+
+async function renderMaintenance() {
+  const list = $("maintenanceList");
+  if (!list) return;
+  let dir = "";
+  try {
+    dir = String(await api.moduleDir() || "").trim();
+  } catch (error) {
+    dir = "";
+  }
+  list.textContent = "";
+  for (const entry of MAINTENANCE) {
+    const item = document.createElement("div");
+    item.className = "maint";
+    const head = document.createElement("div");
+    head.className = "maint-head";
+    const title = document.createElement("strong");
+    title.textContent = t(`maint.${entry.key}.title`);
+    const copy = document.createElement("button");
+    copy.type = "button";
+    copy.textContent = t("maint.copy");
+    head.append(title, copy);
+    const note = document.createElement("p");
+    note.className = "hint";
+    note.textContent = t(`maint.${entry.key}.note`);
+    const code = document.createElement("pre");
+    code.className = "maint-cmd";
+    // Without a resolved path there is no honest command to copy, so the card
+    // says that instead of printing a guessed module directory.
+    code.textContent = dir
+      ? `/system/bin/sh ${dir}/scripts/${entry.script} ${entry.args.join(" ")}`
+      : t("maint.noDir");
+    if (!dir) copy.disabled = true;
+    copy.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(code.textContent);
+        copy.textContent = t("maint.copied");
+      } catch (error) {
+        copy.textContent = t("maint.copyFailed");
+      }
+      setTimeout(() => { copy.textContent = t("maint.copy"); }, 2000);
+    });
+    item.append(head, note, code);
+    list.append(item);
+  }
+}
+
 function bind() {
   bindDisplaySettings();
+  renderMaintenance();
 
   // Reads that only print. Each one is a single runStatus call, so a read
   // never queues behind a job and never changes anything on the device.
