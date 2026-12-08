@@ -716,7 +716,8 @@ assert_contains "$doc" "qos.devices:192.168.43.8" "M31 the second unverified row
 printf '1|apply-global-up|wlan1|512|256|connectivity failed after apply|pass|fail|kept\n' > "$rb_log"
 doc=$(run_script doctor.sh 2>&1 || true)
 assert_contains "$doc" "rollback-kept" "M31 the kept outcome gets its own line"
-assert_contains "$doc" "the limit is in place" "M31 kept says a limit is in place"
+assert_contains "$doc" "nothing was removed" "M31 kept says nothing was removed"
+assert_contains "$doc" "which directions are in place" "M31 kept points at the live reading for directions"
 assert_contains "$doc" "wlan1" "M31 kept names the interface"
 printf '1|apply-global-up|wlan1|512|256|connectivity failed after apply|pass|fail|none-in-place\n' > "$rb_log"
 doc=$(run_script doctor.sh 2>&1 || true)
@@ -727,5 +728,44 @@ doc=$(run_script doctor.sh 2>&1 || true)
 assert_contains "$doc" "rollback-removed" "M31 the removed outcome gets its own line"
 assert_contains "$doc" "removed the limit" "M31 removed says the limit was removed"
 pass "M31: doctor names every rollback outcome and keeps both lists"
+
+# --- M32: the kept path over a download root, and an unreadable rate ------
+# The kernel reading is its own CLI now (kernel-state), so the four readings
+# can be asserted directly. In the normal restore paths an unreadable rate
+# does not survive to the read — the restore rewrites the class — so the
+# reachable route is an outside hand on tc, a race or a partially applied
+# state. It still matters because the other outcome for it is deletion.
+reset_env
+# The reviewer's own experiment: only the upload police survived and the
+# download root is gone. kept must not read as "everything is fine".
+printf 'qdisc clsact ffff: parent ffff:fff1\n' > "$TC_STATE/ingress.wlan1"
+run_script qos_engine.sh apply-global-up 256 wlan1 >/dev/null 2>&1 || fail "M32 setup apply-global-up failed"
+m32_out=$(run_script qos_engine.sh kernel-state wlan1 2>&1 | tail -1)
+assert_eq "${m32_out%% *}" "kept" "M32 a valid upload rule alone reads kept"
+assert_contains "$m32_out" "upload=in-place" "M32 the upload direction is reported in place"
+assert_contains "$m32_out" "download=not-in-place" "M32 the download direction is reported not in place"
+doc=$(run_script doctor.sh 2>&1 || true)
+assert_contains "$doc" "download limit is not in place" "M32 doctor says the download limit is not in place"
+
+reset_env
+printf 'qdisc htb 1: root\n' > "$TC_STATE/qdisc.wlan1"
+printf 'class htb 1:1 root prio 0 rate 512Kbit ceil 512Kbit\n' > "$TC_STATE/classes.wlan1"
+printf 'iface=wlan1\nroot=1:\nkind=htb\n' > "$STATE/data/qos.owner"
+st=$(run_script qos_engine.sh kernel-state wlan1 2>&1 | tail -1 | cut -d" " -f1)
+assert_eq "$st" "kept" "M32 a download root at a rate tc can honour reads kept"
+printf 'class htb 1:1 root prio 0 rate garbage ceil garbage\n' > "$TC_STATE/classes.wlan1"
+st=$(run_script qos_engine.sh kernel-state wlan1 2>&1 | tail -1 | cut -d" " -f1)
+assert_eq "$st" "unknown" "M32 an unreadable root rate reads unknown, not broken"
+assert_contains "$(cat "$TC_STATE/qdisc.wlan1")" "htb" "M32 the reading is read-only"
+assert_contains "$(cat "$TC_STATE/classes.wlan1")" "rate garbage" "M32 the reading changes nothing in the kernel"
+printf 'class htb 1:1 root prio 0 rate 0Kbit ceil 0Kbit\n' > "$TC_STATE/classes.wlan1"
+st=$(run_script qos_engine.sh kernel-state wlan1 2>&1 | tail -1 | cut -d" " -f1)
+assert_eq "$st" "broken" "M32 a rate of zero is broken, not unknown"
+rm -f "$TC_STATE/qdisc.wlan1" "$TC_STATE/classes.wlan1" "$STATE/data/qos.owner"
+st=$(run_script qos_engine.sh kernel-state wlan1 2>&1 | tail -1 | cut -d" " -f1)
+assert_eq "$st" "none" "M32 no rules at all reads none"
+doc=$(run_script doctor.sh 2>&1 || true)
+assert_contains "$doc" "kernel-rules" "M32 doctor reports the live reading from the same function"
+pass "M32: the kernel reading has four values and never changes the kernel"
 
 finish

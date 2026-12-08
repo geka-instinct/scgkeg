@@ -700,13 +700,27 @@ qos_rollback_sweep() (
 #   none    the kernel holds no owned rule at all; nothing was restored and
 #           nothing is in place
 #   broken  owned rules are present and at least one of them is not valid
-#           (a class or police node at rate 0 or garbage) — leaving them
-#           would break the connection
+#           (a class or police node at a rate tc cannot honour) — leaving
+#           them would break the connection
+#   unknown owned rules are present and at least one rate could not be read
+#           at all. Unreadable is not wrong: nothing is removed, the limit
+#           is reported as unconfirmed. In the normal restore paths an
+#           unreadable rate does not survive to this read — the restore
+#           rewrites the class — so this is reachable through an outside
+#           hand on tc, a race, or a partially applied state, and it matters
+#           because the alternative outcome here is deletion.
 # Read-only.
 qos_kernel_rules_state() (
     ks_iface="${1:-}"
     ks_found=0
     ks_ok=1
+    ks_unknown=0
+    ks_up_found=0
+    ks_up_ok=1
+    ks_up_unknown=0
+    ks_down_found=0
+    ks_down_ok=1
+    ks_down_unknown=0
     # Download root: ownership comes from the owner record, the rate from
     # the kernel's class.
     for ks_cand in "$(scgkeg_get_config "$OWNER_FILE" iface 2>/dev/null || true)" "$ks_iface"; do
@@ -714,9 +728,20 @@ qos_kernel_rules_state() (
         scgkeg_iface_exists "$ks_cand" || continue
         is_owned_root "$ks_cand" 2>/dev/null || continue
         ks_found=1
+        ks_down_found=1
         ks_rate=$(scgkeg_class_rate_kbit "$ks_cand" "1:$SCGKEG_TOTAL_CLASS" 2>/dev/null || true)
-        scgkeg_valid_uint "$ks_rate" || ks_ok=0
-        [ "${ks_rate:-0}" -gt 0 ] 2>/dev/null || ks_ok=0
+        if [ -z "$ks_rate" ]; then
+            # The class is there and its rate cannot be read. Not being able
+            # to read something is not evidence that it is wrong.
+            ks_unknown=1
+            ks_down_unknown=1
+        elif ! scgkeg_valid_uint "$ks_rate"; then
+            ks_ok=0
+            ks_down_ok=0
+        elif [ "${ks_rate:-0}" -le 0 ] 2>/dev/null; then
+            ks_ok=0
+            ks_down_ok=0
+        fi
     done
     # Every owned ingress police node the kernel shows must carry a rate tc
     # can honour. The kernel's rate is the fact; the recorded rate is not,
@@ -729,9 +754,18 @@ qos_kernel_rules_state() (
         for ks_proto in ip ipv6; do
             [ "$(scgkeg_ingress_police_count "$ks_ui" "$SCGKEG_INGRESS_GLOBAL_PRIO" "$ks_proto" 2>/dev/null || echo 0)" != "0" ] || continue
             ks_found=1
+            ks_up_found=1
             ks_ur=$(scgkeg_ingress_first_rate_kbit "$ks_ui" "$SCGKEG_INGRESS_GLOBAL_PRIO" "$ks_proto" 2>/dev/null || true)
-            scgkeg_valid_uint "$ks_ur" || ks_ok=0
-            [ "${ks_ur:-0}" -gt 0 ] 2>/dev/null || ks_ok=0
+            if [ -z "$ks_ur" ]; then
+                ks_unknown=1
+                ks_up_unknown=1
+            elif ! scgkeg_valid_uint "$ks_ur"; then
+                ks_ok=0
+                ks_up_ok=0
+            elif [ "${ks_ur:-0}" -le 0 ] 2>/dev/null; then
+                ks_ok=0
+                ks_up_ok=0
+            fi
         done
     done
     # Device download classes: a row that names a class and an interface is
@@ -744,11 +778,20 @@ qos_kernel_rules_state() (
             [ -n "$ks_class" ] || continue
             [ -n "$ks_dev_if" ] || continue
             scgkeg_iface_exists "$ks_dev_if" || continue
-            ks_cr=$(scgkeg_class_rate_kbit "$ks_dev_if" "$ks_class" 2>/dev/null || true)
-            [ -n "$ks_cr" ] || continue
+            [ -n "$(scgkeg_class_line "$ks_dev_if" "$ks_class" 2>/dev/null)" ] || continue
             ks_found=1
-            scgkeg_valid_uint "$ks_cr" || ks_ok=0
-            [ "${ks_cr:-0}" -gt 0 ] 2>/dev/null || ks_ok=0
+            ks_down_found=1
+            ks_cr=$(scgkeg_class_rate_kbit "$ks_dev_if" "$ks_class" 2>/dev/null || true)
+            if [ -z "$ks_cr" ]; then
+                ks_unknown=1
+                ks_down_unknown=1
+            elif ! scgkeg_valid_uint "$ks_cr"; then
+                ks_ok=0
+                ks_down_ok=0
+            elif [ "${ks_cr:-0}" -le 0 ] 2>/dev/null; then
+                ks_ok=0
+                ks_down_ok=0
+            fi
         done < "$DEVICE_FILE"
     fi
     # Device upload nodes: same rule, read from the kernel's police node.
@@ -760,17 +803,39 @@ qos_kernel_rules_state() (
             scgkeg_iface_exists "$ks_dev_if" || continue
             [ "$(scgkeg_ingress_police_count "$ks_dev_if" "$ks_prio" ip 2>/dev/null || echo 0)" != "0" ] || continue
             ks_found=1
+            ks_up_found=1
             ks_ur=$(scgkeg_ingress_first_rate_kbit "$ks_dev_if" "$ks_prio" ip 2>/dev/null || true)
-            scgkeg_valid_uint "$ks_ur" || ks_ok=0
-            [ "${ks_ur:-0}" -gt 0 ] 2>/dev/null || ks_ok=0
+            if [ -z "$ks_ur" ]; then
+                ks_unknown=1
+                ks_up_unknown=1
+            elif ! scgkeg_valid_uint "$ks_ur"; then
+                ks_ok=0
+                ks_up_ok=0
+            elif [ "${ks_ur:-0}" -le 0 ] 2>/dev/null; then
+                ks_ok=0
+                ks_up_ok=0
+            fi
         done < "$DEVICE_UP_FILE"
     fi
+    # Per-direction coverage, so a verdict can never be read as "everything
+    # is fine": kept only means the rules that are there are valid, and it
+    # says nothing about which direction they cover.
+    ks_word() (
+        [ "$1" = "1" ] || { printf 'not-in-place\n'; return 0; }
+        [ "$2" = "1" ] || { printf 'broken\n'; return 0; }
+        [ "$3" = "1" ] && { printf 'unknown\n'; return 0; }
+        printf 'in-place\n'
+    )
+    ks_up=$(ks_word "$ks_up_found" "$ks_up_ok" "$ks_up_unknown")
+    ks_down=$(ks_word "$ks_down_found" "$ks_down_ok" "$ks_down_unknown")
     if [ "$ks_found" != "1" ]; then
-        printf 'none\n'
-    elif [ "$ks_ok" = "1" ]; then
-        printf 'kept\n'
+        printf 'none upload=%s download=%s\n' "$ks_up" "$ks_down"
+    elif [ "$ks_ok" != "1" ]; then
+        printf 'broken upload=%s download=%s\n' "$ks_up" "$ks_down"
+    elif [ "$ks_unknown" = "1" ]; then
+        printf 'unknown upload=%s download=%s\n' "$ks_up" "$ks_down"
     else
-        printf 'broken\n'
+        printf 'kept upload=%s download=%s\n' "$ks_up" "$ks_down"
     fi
 )
 
@@ -930,11 +995,29 @@ qos_rollback() (
             # restore. Rules are removed only when leaving them would break
             # the connection, and then the log and qos.error say the limit
             # was removed and why.
-            case "$(qos_kernel_rules_state "$rb_iface" 2>/dev/null || printf 'broken\n')" in
+            rb_kstate=$(qos_kernel_rules_state "$rb_iface" 2>/dev/null || printf 'broken\n')
+            rb_kstate=${rb_kstate%% *}
+            rb_kup=$(printf '%s' "$(qos_kernel_rules_state "$rb_iface" 2>/dev/null || true)" | "$SCGKEG_SED" -n 's/.*upload=\([a-z-]*\).*/\1/p')
+            rb_kdown=$(printf '%s' "$(qos_kernel_rules_state "$rb_iface" 2>/dev/null || true)" | "$SCGKEG_SED" -n 's/.*download=\([a-z-]*\).*/\1/p')
+            case "$rb_kstate" in
                 kept)
                     rb_restore_ok=kept
-                    rb_error="rollback could not restore the previous policy; the kernel still holds the limits that are in place and they were left as they are${rb_unverified_note}: $rb_reason"
+                    rb_dir=""
+                    [ "$rb_kup" = "in-place" ] && rb_dir="the upload limit is in place"
+                    if [ "$rb_kdown" = "in-place" ]; then
+                        rb_dir="${rb_dir:+$rb_dir; }the download limit is in place"
+                    fi
+                    rb_error="rollback could not restore the previous policy; the kernel still holds the limits that are in place${rb_dir:+ ($rb_dir)} and they were left as they are${rb_unverified_note}: $rb_reason"
                     scgkeg_log "rollback: could not restore the previous policy; the kernel confirms the rules in place were kept (no limit was removed)"
+                    ;;
+                unknown)
+                    # The rules are there and cannot be read. They stay
+                    # exactly as they are: an unreadable value is never a
+                    # reason to delete a limit, and the outcome is
+                    # unconfirmed, not removed.
+                    rb_restore_ok=unconfirmed
+                    rb_error="the previous policy could not be restored and the kernel's own rules could not be read, so they were left exactly as they are and the limit is unconfirmed${rb_unverified_note}: $rb_reason"
+                    scgkeg_log "rollback: the kernel's rules could not be read; nothing was removed and nothing was changed, the limit is unconfirmed"
                     ;;
                 none)
                     rb_restore_ok=none-in-place
@@ -3787,10 +3870,11 @@ case "${1:-status}" in
     emergency-cleanup) emergency_cleanup ;;
     rollback-sweep) qos_rollback_sweep "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" "${10}" "${11}" "${12}" "${13}" ;;
     fail-open) qos_fail_open "$2" "$3" ;;
+    kernel-state) qos_kernel_rules_state "${2:-}" ;;
     status) status ;;
     device-counters) device_counters "${2:-}" ;;
     *)
-        printf 'Usage: %s {capabilities|apply-global RATE [IFACE]|clear-global|apply-global-up RATE [IFACE]|clear-global-up|apply-device IP RATE [IFACE]|remove-device IP|apply-device-up IP RATE [IFACE]|remove-device-up IP|reconcile|cleanup|emergency-cleanup|rollback-sweep|fail-open|status|device-counters [IFACE]}\n' "$0" >&2
+        printf 'Usage: %s {capabilities|apply-global RATE [IFACE]|clear-global|apply-global-up RATE [IFACE]|clear-global-up|apply-device IP RATE [IFACE]|remove-device IP|apply-device-up IP RATE [IFACE]|remove-device-up IP|reconcile|cleanup|emergency-cleanup|rollback-sweep|fail-open|status|device-counters [IFACE]|kernel-state [IFACE]}\n' "$0" >&2
         exit 2
         ;;
 esac

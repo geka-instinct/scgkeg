@@ -868,21 +868,55 @@ check_rollback() {
         elif [ "$last_state" = "kept" ]; then
             # The kernel kept the rules it holds, so a limit is in place even
             # though the previous policy could not be restored.
-            warn rollback-kept "the last rollback could not restore the previous policy on ${last_iface:-the interface}; the kernel kept the limits it holds, so the limit is in place and nothing was removed"
+            warn rollback-kept "the last rollback could not restore the previous policy on ${last_iface:-the interface}; the kernel kept the rules it holds and nothing was removed (the kernel-rules line above says which directions are in place)"
         elif [ "$last_state" = "none-in-place" ]; then
             warn rollback-none-in-place "the last rollback left no limit in place on ${last_iface:-the interface}: nothing was restored and nothing was removed, and the next tick re-applies the previous policy"
+        elif [ "$last_state" = "unconfirmed" ]; then
+            warn rollback-unconfirmed "the last rollback could not restore the previous policy on ${last_iface:-the interface} and could not read the kernel's own rules either; nothing was removed and the limit is unconfirmed"
         elif [ "$last_state" = "removed" ]; then
             warn rollback-removed "the last rollback removed the limit on ${last_iface:-the interface} to keep the connection working; the previous policy is still recorded and the next tick retries the restore"
         fi
         # A policy row the rollback could not verify is named whatever the
         # outcome: the kernel's own rules decided what stayed.
         if [ -n "$unverified_list" ]; then
-            warn rollback-unverified "the last rollback could not verify these policy rows: $(printf '%s' "$unverified_list" | "$SCGKEG_SED" 's/,/, /g') — the kernel's rules decided what stayed, and nothing was removed because of a file"
+            if [ "$last_state" = "removed" ]; then
+                warn rollback-unverified "the last rollback removed the limit on ${last_iface:-the interface} because the connection was failing; these policy rows could not be verified: $(printf '%s' "$unverified_list" | "$SCGKEG_SED" 's/,/, /g')"
+            else
+                warn rollback-unverified "the last rollback could not verify these policy rows: $(printf '%s' "$unverified_list" | "$SCGKEG_SED" 's/,/, /g'); the kernel's own rules decided what stayed and no file caused a removal"
+            fi
         fi
         warn rollback-log "last rollback: ${last:-unreadable}"
     else
         ok rollback-log "no rollback recorded"
     fi
+}
+
+# What the kernel holds right now, in one word, from the same reader the
+# rollback uses (qos_engine.sh kernel-state). There is exactly one
+# implementation of that verdict in the repo: if this and the rollback
+# could disagree, the line would be worse than no line.
+check_kernel_rules() {
+    kr_iface=$(scgkeg_get_config "$SCGKEG_DATA_DIR/qos.owner" iface 2>/dev/null || true)
+    kr_out=$("$SCGKEG_SH" "$ROOTDIR/scripts/qos_engine.sh" kernel-state "$kr_iface" 2>/dev/null || true)
+    kr_state=${kr_out%% *}
+    kr_up=$(printf '%s' "$kr_out" | "$SCGKEG_SED" -n 's/.*upload=\([a-z-]*\).*/\1/p')
+    kr_down=$(printf '%s' "$kr_out" | "$SCGKEG_SED" -n 's/.*download=\([a-z-]*\).*/\1/p')
+    kr_phrase() {
+        case "$1" in
+            in-place) printf 'in place' ;;
+            not-in-place) printf 'not in place' ;;
+            unknown) printf 'unconfirmed (the kernel could not be read)' ;;
+            broken) printf 'present at a rate the kernel cannot honour' ;;
+            *) printf 'unknown' ;;
+        esac
+    }
+    case "$kr_state" in
+        kept) ok kernel-rules "the kernel holds this module's rules: upload limit is $(kr_phrase "$kr_up"), download limit is $(kr_phrase "$kr_down")" ;;
+        none) warn kernel-rules "the kernel holds no rule of this module: upload limit is not in place, download limit is not in place" ;;
+        broken) bad kernel-rules "the kernel holds rules this module owns that it cannot honour: upload limit is $(kr_phrase "$kr_up"), download limit is $(kr_phrase "$kr_down"); leaving them would break the connection" ;;
+        unknown) warn kernel-rules "at least one rate could not be read: upload limit is $(kr_phrase "$kr_up"), download limit is $(kr_phrase "$kr_down"); nothing will be removed over an unreadable value" ;;
+        *) warn kernel-rules "the kernel's rules could not be read: ${kr_out:-no answer}" ;;
+    esac
 }
 
 # A snapshot older than the newest policy file means an apply happened
@@ -937,6 +971,7 @@ check_ipv6
 check_service
 check_state
 check_connectivity
+check_kernel_rules
 check_rollback
 check_snapshot
 check_env
