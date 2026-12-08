@@ -205,7 +205,7 @@ export default {
   "quotas.period.monthly": "monthly",
   "quotas.action.throttle": "throttle",
   "quotas.action.soft-block": "soft-block",
-  "quotas.hint": "A quota is a byte allowance per period, not a rate. When a device passes its allowance the module applies the configured action (throttle to a rate, or soft-block). Per-device usage is printed verbatim by the backend in the Raw tab; it is not sliced into columns here, so no field is guessed.",
+  "quotas.hint": "A quota is a byte allowance per period, not a rate. When a device passes its allowance the module applies the configured action (throttle to a rate, or soft-block). Per-device usage is printed verbatim by the backend in the raw output fold inside Diagnostics; it is not sliced into columns here, so no field is guessed.",
 
   // --- diagnostics ----------------------------------------------------
   "diag.title": "Diagnostic",
