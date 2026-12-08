@@ -1158,6 +1158,112 @@ async function refreshDeviceDetail() {
     );
   }
 
+  // Setting a quota writes a policy file and re-evaluates it, so it goes out
+  // as a job like the device limits above, not as a read. The script owns the
+  // vocabulary: daily/weekly/monthly and throttle/soft-block, and it refuses
+  // "block" outright because this engine has no drop path.
+  const quota = detailBlock("device.quotaTitle");
+  const quotaRow = document.createElement("div");
+  quotaRow.className = "row";
+  const period = document.createElement("select");
+  period.id = "quotaPeriod";
+  period.setAttribute("aria-label", t("device.quotaPeriod"));
+  for (const value of ["daily", "weekly", "monthly"]) {
+    const option = document.createElement("option");
+    option.value = value;
+    option.textContent = enumLabel("quotas.period", value);
+    period.append(option);
+  }
+  const downMb = document.createElement("input");
+  downMb.type = "number";
+  downMb.min = "0";
+  downMb.placeholder = t("device.quotaDown");
+  downMb.setAttribute("aria-label", t("device.quotaDown"));
+  const upMb = document.createElement("input");
+  upMb.type = "number";
+  upMb.min = "0";
+  upMb.placeholder = t("device.quotaUp");
+  upMb.setAttribute("aria-label", t("device.quotaUp"));
+  const quotaAction = document.createElement("select");
+  quotaAction.id = "quotaAction";
+  quotaAction.setAttribute("aria-label", t("device.quotaAction"));
+  for (const value of ["throttle", "soft-block"]) {
+    const option = document.createElement("option");
+    option.value = value;
+    option.textContent = enumLabel("quotas.action", value);
+    quotaAction.append(option);
+  }
+  const throttle = document.createElement("input");
+  throttle.type = "number";
+  throttle.min = "0";
+  throttle.placeholder = t("device.quotaRate");
+  throttle.setAttribute("aria-label", t("device.quotaRate"));
+  const setQuota = document.createElement("button");
+  setQuota.type = "button";
+  setQuota.textContent = t("device.quotaApply");
+  const grantQuota = document.createElement("button");
+  grantQuota.type = "button";
+  grantQuota.textContent = t("device.quotaGrant");
+  const clearQuota = document.createElement("button");
+  clearQuota.type = "button";
+  clearQuota.className = "danger";
+  clearQuota.textContent = t("device.quotaClear");
+  quotaRow.append(period, downMb, upMb, quotaAction, throttle, setQuota, grantQuota, clearQuota);
+  quota.append(quotaRow);
+  const quotaNote = document.createElement("p");
+  quotaNote.className = "hint";
+  quotaNote.textContent = t("device.quotaNote");
+  quota.append(quotaNote);
+  live.appendChild(quota);
+
+  const megabytes = value => {
+    const n = Number(String(value ?? "").trim());
+    if (!Number.isFinite(n) || n <= 0) throw new Error(t("device.quotaNeedMb"));
+    return String(Math.round(n * 1048576));
+  };
+
+  setQuota.addEventListener("click", async () => {
+    try {
+      const args = ["set", record.mac, period.value, megabytes(downMb.value), megabytes(upMb.value), quotaAction.value];
+      if (quotaAction.value === "throttle") {
+        const rate = String(throttle.value ?? "").trim();
+        if (!rate) throw new Error(t("device.quotaNeedRate"));
+        args.push(rate);
+      }
+      busy(setQuota, true);
+      notice(await runJob(t("job.settingQuota"), "quotas.sh", args), "ok");
+      await refreshDeviceDetail();
+    } catch (error) {
+      noticeError(error);
+    } finally {
+      busy(setQuota, false);
+    }
+  });
+
+  grantQuota.addEventListener("click", async () => {
+    try {
+      busy(grantQuota, true);
+      notice(await runJob(t("job.grantingQuota"), "quotas.sh", ["grant", record.mac, megabytes(downMb.value), megabytes(upMb.value)]), "ok");
+      await refreshDeviceDetail();
+    } catch (error) {
+      noticeError(error);
+    } finally {
+      busy(grantQuota, false);
+    }
+  });
+
+  clearQuota.addEventListener("click", async () => {
+    try {
+      busy(clearQuota, true);
+      notice(await runJob(t("job.clearingQuota"), "quotas.sh", ["clear", record.mac]), "ok");
+      await refreshDeviceDetail();
+    } catch (error) {
+      noticeError(error);
+    } finally {
+      busy(clearQuota, false);
+    }
+  });
+
   try {
     const result = await api.analyticsDevices();
     const rows = String(result.stdout || "").trim().split(/\r?\n/).filter(Boolean).map(line => line.split("|"))

@@ -242,6 +242,10 @@ section.active { display: block; }
 .dot.bad { background: var(--bad); }
 
 .row { display: flex; flex-wrap: wrap; align-items: center; gap: 9px; margin: 10px 0; }
+/* Reads are peers, so they sit on one grid instead of wrapping ragged: two
+   even columns, every button the same width, all flush to the same edge. */
+.read-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; margin: 10px 0; }
+.read-grid > button { width: 100%; margin: 0; }
 .row > label { min-width: 130px; color: var(--muted); }
 input[type=number], #rate, #interval { width: 140px; }
 

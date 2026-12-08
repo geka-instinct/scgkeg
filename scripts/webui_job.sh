@@ -49,7 +49,7 @@ fi
 scgkeg_init_state || exit 1
 
 JOBS_DIR="$SCGKEG_RUN_DIR/webui-jobs"
-ALLOWED_SCRIPTS="hotspot.sh qos_engine.sh device_manager.sh timers.sh proof.sh offload.sh analytics.sh database.sh doctor.sh diag_export.sh"
+ALLOWED_SCRIPTS="hotspot.sh qos_engine.sh device_manager.sh timers.sh proof.sh offload.sh analytics.sh database.sh doctor.sh diag_export.sh quotas.sh"
 
 valid_id() {
     case "${1:-}" in

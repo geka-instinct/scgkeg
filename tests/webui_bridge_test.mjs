@@ -322,6 +322,7 @@ resetBridgeState();
     writeFileSync(join(uiWork, "package.json"), JSON.stringify({ type: "module" }));
     const uiSource = readFileSync(join(projectRoot, "webroot/js/ui.js"), "utf8");
     const apiSource = readFileSync(join(projectRoot, "webroot/js/api.js"), "utf8");
+    const jobSource = readFileSync(join(projectRoot, "scripts/webui_job.sh"), "utf8");
     globalThis.document = { getElementById: () => null, querySelectorAll: () => [], querySelector: () => null };
     const uiModule = await import(pathToFileURL(join(uiWork, "js/ui.js")).href);
     // Let init()'s async bridge calls settle against the stub.
@@ -408,6 +409,13 @@ resetBridgeState();
     check(!/runJob\([^)]*datapath_probe/.test(uiSource),
       "the probe report is a read, never dispatched as a job");
 
+    // --- quota actions ship with their allowlist line ---------------------
+    contains(jobSource, "quotas.sh", "the job allowlist carries quotas.sh");
+    contains(apiSource, '"quotas.sh"', "the client read allowlist carries quotas.sh");
+    contains(uiSource, 'runJob(t("job.settingQuota"), "quotas.sh"', "quota set goes out as a job, not a read");
+    contains(uiSource, 'runJob(t("job.grantingQuota"), "quotas.sh"', "quota grant goes out as a job");
+    contains(uiSource, 'runJob(t("job.clearingQuota"), "quotas.sh"', "quota clear goes out as a job");
+    contains(pageHtml, 'class="read-grid"', "the reads card lays its buttons on one grid");
     contains(uiSource, 't("device.uploadNotReported")',
       "the device page says a per-device upload limit is not reported instead of borrowing one");
     check(!/device\.fields\.uploadLimit", record\.policy/.test(uiSource),
