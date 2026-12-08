@@ -166,9 +166,7 @@
         </table>
       </div>
       <div id="quotaReadAt" class="age">not read yet</div>
-      <h2 class="sub">Usage as the backend prints it</h2>
-      <pre id="quotaUsageOut">Loading…</pre>
-      <p class="hint">A quota is a byte allowance per period, not a rate. When a device passes its allowance the module applies the configured action (throttle to a rate, or soft-block). Usage is read per device; a device with no quota is not listed.</p>
+      <p class="hint">A quota is a byte allowance per period, not a rate. When a device passes its allowance the module applies the configured action (throttle to a rate, or soft-block). Per-device usage is printed verbatim by the backend in the Raw tab; it is not sliced into columns here, so no field is guessed.</p>
     </div>
   </section>
 
@@ -232,6 +230,7 @@
     <div class="grid spaced">
       <div class="card"><h2>Latest analytics sample</h2><pre id="analyticsStatus">Loading…</pre></div>
       <div class="card"><h2>Service log</h2><pre id="serviceLog">Loading…</pre></div>
+      <div class="card"><h2>Quota usage (verbatim)</h2><pre id="quotaUsageOut">Loading…</pre></div>
     </div>
   </section>
 </main>

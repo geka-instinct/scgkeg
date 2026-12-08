@@ -245,7 +245,7 @@ function deviceRow(row) {
   // is labelled as such and never guessed, and the model is only the DHCP
   // name (a guess), never the codename.
   const deviceCell = document.createElement("td");
-  deviceCell.textContent = id || "—";
+  deviceCell.textContent = orUnknown(id);
   const identityParts = [];
   if (vendor && vendor !== "Unknown") identityParts.push(vendor);
   if (name) identityParts.push(name);
@@ -260,19 +260,21 @@ function deviceRow(row) {
   const cells = [deviceCell];
   [[ip], [mac], [stateText], [iface], [shownPolicy]].forEach(([value]) => {
     const td = document.createElement("td");
-    td.textContent = value || "—";
+    td.textContent = orUnknown(value);
     cells.push(td);
   });
   // The quota column: device_manager.sh list has always sent this field and
   // the page used to drop it on the floor. Empty means no quota is set, which
   // is a fact, not a missing reading.
   const quotaCell = document.createElement("td");
-  quotaCell.textContent = quota && String(quota).trim() ? String(quota) : "no quota";
+  const quotaText = String(quota ?? "").trim();
+  quotaCell.textContent = !quotaText || quotaText === "-" || quotaText === "none" ? "no quota" : quotaText;
   cells.push(quotaCell);
   // The timer cell is filled by the backend once; the countdown ticker takes
   // it over below (refreshDevices registers it from timers.sh list).
   const timerCell = document.createElement("td");
-  timerCell.textContent = timer || "—";
+  const timerText = String(timer ?? "").trim();
+  timerCell.textContent = !timerText || timerText === "-" ? "no timer" : timerText;
   cells.push(timerCell);
   cells.forEach(td => tr.appendChild(td));
   tr._timerCell = timerCell;
@@ -285,7 +287,7 @@ function deviceRow(row) {
   input.inputMode = "numeric";
   input.className = "rate-inline";
   const forInput = document.createElement("input");
-  forInput.placeholder = "for 30m (optional)";
+  forInput.placeholder = "30m (opt.)";
   forInput.className = "rate-inline";
   const block = document.createElement("button");
   block.type = "button";
@@ -472,7 +474,7 @@ function activateTab(name) {
   if (name === "analytics") { refreshAnalytics(); refreshTrafficDevices(); }
   if (name === "quotas") refreshQuotas();
   if (name === "admin") { refreshAdmin(); refreshEnvironment(); }
-  if (name === "raw") refreshAdmin();
+  if (name === "raw") { refreshAdmin(); refreshQuotas(); }
 }
 
 /* ---------- shared formatting for measured values ---------- */
@@ -480,6 +482,14 @@ function activateTab(name) {
 const UNKNOWN = "unknown";
 
 // A value that was not measured is "unknown", never blank and never zero.
+// A byte count that was not printed is unknown, never "0 B": a missing
+// field must not read as "this device used nothing".
+export function bytesCell(value) {
+  const text = String(value ?? "").trim();
+  if (!text || text === "-" || !/^\d+$/.test(text)) return UNKNOWN;
+  return formatBytes(Number(text));
+}
+
 export function orUnknown(value) {
   const text = String(value ?? "").trim();
   return text ? text : UNKNOWN;
@@ -605,10 +615,10 @@ async function refreshQuotas() {
     const list = await api.quotaList();
     const rows = String(list.stdout || "").trim().split(/\r?\n/).filter(Boolean).map(line => line.split("|"));
     fillTable("quotaRows", rows, list.ok ? "no quotas set" : `not available (${orUnknown(list.stderr || list.code)})`, 7, row => [
-      row[0], row[1], formatBytes(Number(row[2] || 0)), formatBytes(Number(row[3] || 0)), row[4], row[5], row[6]
+      row[0], row[1], bytesCell(row[2]), bytesCell(row[3]), row[4], row[5], row[6]
     ]);
     const usageLines = [];
-    for (const row of rows.slice(0, 10)) {
+    for (const row of rows) {
       try {
         const usage = await api.quotaUsageRaw(row[0]);
         const text = String(usage.stdout || "").trim();
@@ -632,7 +642,7 @@ async function refreshTrafficDevices() {
     const result = await api.analyticsDevices();
     const rows = String(result.stdout || "").trim().split(/\r?\n/).filter(Boolean).map(line => line.split("|"));
     fillTable("trafficDeviceRows", rows.slice(-30).reverse(), result.ok ? "no device usage recorded yet" : `not available (${orUnknown(result.stderr || result.code)})`, 5, row => [
-      row[0], row[1], formatBytes(Number(row[2] || 0)), formatBytes(Number(row[3] || 0)), row[4]
+      row[0], row[1], bytesCell(row[2]), bytesCell(row[3]), row[4]
     ]);
     setAge("trafficDeviceReadAt", Date.now());
   } catch (error) {
