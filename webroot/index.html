@@ -29,7 +29,6 @@
     <button class="tab" type="button" data-tab="analytics" data-i18n="tab.analytics">Traffic</button>
     <button class="tab" type="button" data-tab="quotas" data-i18n="tab.quotas">Quotas</button>
     <button class="tab" type="button" data-tab="admin" data-i18n="tab.admin">Diagnostics</button>
-    <button class="tab" type="button" data-tab="raw" data-i18n="tab.raw">Raw</button>
     <button class="tab" type="button" data-tab="display" data-i18n="tab.display">Display</button>
   </nav>
 
@@ -253,6 +252,24 @@
       </div>
     </div>
 
+    <details id="rawFold" class="card spaced">
+      <summary data-i18n="diag.rawSummary">Raw backend output</summary>
+          <p class="hint" data-i18n-html="raw.hint">The exact text the backend printed, kept for diagnosis.</p>
+          <div class="row"><button id="refreshLog" type="button" data-i18n="raw.refresh">Refresh raw output</button></div>
+        <div class="grid spaced">
+          <div class="card"><h2 data-i18n="raw.caps">Capabilities</h2><pre id="capsOut" data-i18n="common.loading">Loading…</pre></div>
+          <div class="card"><h2 data-i18n="raw.qos">QoS state</h2><pre id="qosStatus" data-i18n="common.loading">Loading…</pre></div>
+        </div>
+        <div class="grid spaced">
+          <div class="card"><h2 data-i18n="raw.analytics">Latest analytics sample</h2><pre id="analyticsStatus" data-i18n="common.loading">Loading…</pre></div>
+          <div class="card"><h2 data-i18n="raw.log">Service log</h2><pre id="serviceLog" data-i18n="common.loading">Loading…</pre></div>
+          <div class="card"><h2 data-i18n="raw.quotaUsage">Quota usage (verbatim)</h2><pre id="quotaUsageOut" data-i18n="common.loading">Loading…</pre>
+            <div id="quotaUsageSubset" class="age" data-i18n="quotas.usageAll">usage for every quota</div>
+            <div class="row"><button id="quotaUsageMore" type="button" hidden>Show usage for all</button></div>
+          </div>
+        </div>
+    </details>
+
     <div class="card spaced">
       <h2 data-i18n="diag.settingsTitle">Service settings</h2>
       <div class="row">
@@ -271,25 +288,6 @@
     </div>
   </section>
 
-  <section id="raw">
-    <div class="card">
-      <h2 data-i18n="raw.title">Raw backend output</h2>
-      <p class="hint" data-i18n-html="raw.hint">The exact text the backend printed, kept for diagnosis.</p>
-      <div class="row"><button id="refreshLog" type="button" data-i18n="raw.refresh">Refresh raw output</button></div>
-    </div>
-    <div class="grid spaced">
-      <div class="card"><h2 data-i18n="raw.caps">Capabilities</h2><pre id="capsOut" data-i18n="common.loading">Loading…</pre></div>
-      <div class="card"><h2 data-i18n="raw.qos">QoS state</h2><pre id="qosStatus" data-i18n="common.loading">Loading…</pre></div>
-    </div>
-    <div class="grid spaced">
-      <div class="card"><h2 data-i18n="raw.analytics">Latest analytics sample</h2><pre id="analyticsStatus" data-i18n="common.loading">Loading…</pre></div>
-      <div class="card"><h2 data-i18n="raw.log">Service log</h2><pre id="serviceLog" data-i18n="common.loading">Loading…</pre></div>
-      <div class="card"><h2 data-i18n="raw.quotaUsage">Quota usage (verbatim)</h2><pre id="quotaUsageOut" data-i18n="common.loading">Loading…</pre>
-        <div id="quotaUsageSubset" class="age" data-i18n="quotas.usageAll">usage for every quota</div>
-        <div class="row"><button id="quotaUsageMore" type="button" hidden>Show usage for all</button></div>
-      </div>
-    </div>
-  </section>
 
   <section id="display">
     <div class="card">

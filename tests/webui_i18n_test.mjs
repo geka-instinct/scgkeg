@@ -183,8 +183,8 @@ check(/unicode-bidi:\s*plaintext/.test(css),
 // A bold or wider selected pill moves the wrap point, so the bar jumps when
 // it is tapped. Two assertions: the phone bar is a fixed-column grid, and the
 // active state changes colour only.
-check(/\.tabs\s*\{[^}]*grid-template-columns:\s*repeat\(4,\s*minmax\(0,\s*1fr\)\)/.test(css),
-  "the phone tab bar uses a fixed four-column grid");
+check(/\.tabs\s*\{[^}]*grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\)/.test(css),
+  "the phone tab bar uses a fixed three-column grid");
 
 const activeTab = /(\.tab\.active\s*\{)([^}]*)\}/.exec(css);
 check(activeTab !== null, "the stylesheet styles the active tab");

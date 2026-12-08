@@ -513,8 +513,8 @@ function activateTab(name) {
   if (name === "devices") { refreshDevices({ fresh: true }); refreshClients(); }
   if (name === "analytics") { refreshAnalytics(); refreshTrafficDevices(); }
   if (name === "quotas") refreshQuotas();
-  if (name === "admin") { refreshAdmin(); refreshEnvironment(); }
-  if (name === "raw") { refreshAdmin(); refreshQuotas(); }
+  // Diagnostics now owns the raw output too, so opening it fills both halves.
+  if (name === "admin") { refreshAdmin(); refreshEnvironment(); refreshQuotas(); }
   if (name === "display") paintPrefControls();
 }
 
@@ -798,8 +798,7 @@ async function relanguage() {
   if (active === "devices") { await refreshDevices({ fresh: false }); await refreshClients(); }
   else if (active === "analytics") { await refreshAnalytics(); await refreshTrafficDevices(); }
   else if (active === "quotas") await refreshQuotas();
-  else if (active === "admin") { await refreshAdmin(); await refreshEnvironment(); }
-  else if (active === "raw") { await refreshAdmin(); await refreshQuotas(); }
+  else if (active === "admin") { await refreshAdmin(); await refreshEnvironment(); await refreshQuotas(); }
   else if (active !== "display") await refreshDashboard();
   if (active !== "display") {
     refreshKernel();
@@ -1421,7 +1420,9 @@ function bind() {
   $("failOpenButton")?.addEventListener("click", () => {
     if (!failOpenDialog) return;
     failOpenDialog.hidden = false;
-    $("failOpenConfirm")?.focus();
+    // Cancel takes focus: the reflex Enter or a stray tap lands on the safe
+    // side of the one dialog that removes all filtering.
+    $("failOpenCancel")?.focus();
   });
   $("failOpenCancel")?.addEventListener("click", closeFailOpen);
   failOpenDialog?.addEventListener("click", event => {

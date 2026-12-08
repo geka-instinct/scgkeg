@@ -358,12 +358,12 @@ resetBridgeState();
     check(!/dataset\.label = "/.test(uiSource), "ui.js: column labels come from the table header, not a second hard-coded list");
     contains(cssSource, "@media (max-width: 640px)", "style.css: the phone layout has its own breakpoint");
     contains(cssSource, "attr(data-label)", "style.css: the stacked layout names each value from the cell label");
-    contains(cssSource, "grid-template-columns: repeat(4, minmax(0, 1fr))", "style.css: the phone tab bar is a fixed four-column grid, so it wraps in the same place on every tab");
+    contains(cssSource, "grid-template-columns: repeat(3, minmax(0, 1fr))", "style.css: the phone tab bar is a fixed three-column grid, so it wraps in the same place on every tab");
     contains(uiSource, "quotaCell", "ui.js: the quota field is rendered, not dropped");
     check(!uiSource.includes("Bridge error"), "ui.js: a failed status read is not reported as a bridge error");
     contains(uiSource, 'service.unavailable', "ui.js: a failed status read says the status is unavailable");
     check(!pageHtml.includes("Usage as the backend prints it"), "index.html: raw quota usage is not dumped inside the Quotas tab");
-    check(pageHtml.indexOf('id="raw"') < pageHtml.indexOf('id="quotaUsageOut"'), "index.html: raw quota usage lives in the Raw tab");
+    check(pageHtml.indexOf('id="rawFold"') < pageHtml.indexOf('id="quotaUsageOut"'), "index.html: raw quota usage lives in the raw fold inside Diagnostics");
     contains(pageHtml, 'id="quotaUsageSubset"', "index.html: the page can say how many quotas of how many are shown");
     contains(pageHtml, 'id="quotaUsageMore"', "index.html: the rest of the usage is one button away");
     contains(uiSource, "QUOTA_USAGE_PAGE", "ui.js: quota usage is read a page at a time, not one call per row silently");
@@ -408,6 +408,13 @@ resetBridgeState();
     contains(uiSource, "api.quotaActiveRate(record.mac)", "the device page reads the quota rate in force");
     check(!/runJob\([^)]*datapath_probe/.test(uiSource),
       "the probe report is a read, never dispatched as a job");
+
+    // --- the raw output lives in Diagnostics now --------------------------
+    check(!/data-tab="raw"/.test(pageHtml), "the Raw tab is gone from the bar");
+    contains(pageHtml, 'id="rawFold"', "the raw output survives as a fold in Diagnostics");
+    contains(pageHtml, 'id="capsOut"', "the raw capabilities block is still there");
+    contains(pageHtml, 'id="quotaUsageOut"', "the raw quota usage line is still there");
+    contains(uiSource, '$("failOpenCancel")?.focus()', "cancel takes focus in the fail-open dialog");
 
     // --- fail open asks before it runs ------------------------------------
     contains(pageHtml, 'id="failOpenDialog"', "index.html carries the fail-open dialog");

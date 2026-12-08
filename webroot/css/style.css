@@ -262,6 +262,12 @@ section.active { display: block; }
 .modal[hidden] { display: none; }
 .modal-card { width: 100%; max-width: 360px; padding: 16px; border: 1px solid var(--line); border-radius: 14px; background: var(--panel-raised); }
 .modal-card > h2 { margin-top: 0; }
+/* The raw output keeps its escape-hatch job inside Diagnostics, folded so it
+   does not compete with the cards above it. */
+#rawFold { padding: 12px 14px; }
+#rawFold > summary { cursor: pointer; font-weight: 600; }
+#rawFold[open] > summary { margin-bottom: 8px; }
+#rawFold .grid { margin-top: 8px; }
 .maint-cmd { margin: 6px 0 0; padding: 8px; overflow-x: auto; font-size: 12px; direction: ltr; text-align: start; }
 .row > label { min-width: 130px; color: var(--muted); }
 input[type=number], #rate, #interval { width: 140px; }
@@ -339,7 +345,7 @@ h2.sub { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; colo
 @media (max-width: 640px) {
   /* Four fixed columns: the wrap point depends on the screen, never on
    * which pill is selected, so the bar is identical on every tab. */
-  .tabs { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; overflow: visible; }
+  .tabs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; overflow: visible; }
   .tab { min-width: 0; padding: 10px 6px; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .scroll { overflow: visible; }
   table { min-width: 0; }
