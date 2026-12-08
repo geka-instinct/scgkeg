@@ -74,7 +74,16 @@ grep -q 'tc_available === "1"' "$PROJECT_ROOT/webroot/js/ui.js" \
         pass "node bridge harness passes (all return shapes, probe, timeout, setsid, state root)"
     fi
 else
-    pass "node is not available, JS bridge tests skipped"
+    # A skip is only acceptable on a developer machine. In CI a missing node
+    # must fail the build: a green run that tested nothing is the same failure
+    # as having no CI at all, only quieter.
+    case "${CI:-}" in
+        true|1)
+            fail "node is missing on a CI runner, so the WebUI harnesses did not run" ;;
+        *)
+            printf 'WARNING: node is missing; the WebUI harnesses did NOT run (local run only)\n' >&2
+            pass "node is not available, JS tests skipped (local run only)" ;;
+    esac
 fi
 
 finish

@@ -356,7 +356,7 @@ resetBridgeState();
     check(!/dataset\.label = "/.test(uiSource), "ui.js: column labels come from the table header, not a second hard-coded list");
     contains(cssSource, "@media (max-width: 640px)", "style.css: the phone layout has its own breakpoint");
     contains(cssSource, "attr(data-label)", "style.css: the stacked layout names each value from the cell label");
-    contains(cssSource, ".tabs { flex-wrap: wrap", "style.css: the tab bar wraps on a phone instead of hiding tabs");
+    contains(cssSource, "grid-template-columns: repeat(4, minmax(0, 1fr))", "style.css: the phone tab bar is a fixed four-column grid, so it wraps in the same place on every tab");
     contains(uiSource, "quotaCell", "ui.js: the quota field is rendered, not dropped");
     check(!uiSource.includes("Bridge error"), "ui.js: a failed status read is not reported as a bridge error");
     contains(uiSource, 'service.unavailable', "ui.js: a failed status read says the status is unavailable");

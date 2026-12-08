@@ -62,7 +62,16 @@ if command -v node >/dev/null 2>&1; then
         pass "node i18n harness passes (key parity, markup and code keys, three themes, RTL)"
     fi
 else
-    pass "node is not available, i18n harness skipped"
+    # A skip is only acceptable on a developer machine. In CI a missing node
+    # must fail the build: a green run that tested nothing is the same failure
+    # as having no CI at all, only quieter.
+    case "${CI:-}" in
+        true|1)
+            fail "node is missing on a CI runner, so the WebUI harnesses did not run" ;;
+        *)
+            printf 'WARNING: node is missing; the WebUI harnesses did NOT run (local run only)\n' >&2
+            pass "node is not available, JS tests skipped (local run only)" ;;
+    esac
 fi
 
 finish

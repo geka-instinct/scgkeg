@@ -206,7 +206,10 @@ button:hover:not(:disabled) { border-color: var(--accent); }
 button:disabled { opacity: .55; cursor: default; }
 button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 700; }
 button.danger { border-color: var(--danger-border); color: var(--danger-text); }
-.tab.active { background: var(--accent); color: var(--on-accent); border-color: var(--accent); font-weight: 700; }
+/* The selected tab changes colour only. A bolder or wider pill reflows the
+ * row, so the bar would wrap in a different place on every tab and appear to
+ * jump when tapped. */
+.tab.active { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
 
 section { display: none; }
 section.active { display: block; }
@@ -313,7 +316,10 @@ h2.sub { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; colo
  * front of every value, so the action buttons sit under the row instead of
  * off the inline end edge. The desktop layout is untouched above 640px. */
 @media (max-width: 640px) {
-  .tabs { flex-wrap: wrap; overflow: visible; }
+  /* Four fixed columns: the wrap point depends on the screen, never on
+   * which pill is selected, so the bar is identical on every tab. */
+  .tabs { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; overflow: visible; }
+  .tab { min-width: 0; padding: 10px 6px; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .scroll { overflow: visible; }
   table { min-width: 0; }
   table thead { display: none; }

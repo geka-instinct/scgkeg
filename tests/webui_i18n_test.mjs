@@ -179,6 +179,24 @@ check(physical.length === 0, "the stylesheet uses logical properties, so Arabic 
 check(/unicode-bidi:\s*plaintext/.test(css),
   "values that read left to right stay that way inside an Arabic sentence");
 
+// --- 5b. the tab bar cannot reflow when the selection changes ------------
+// A bold or wider selected pill moves the wrap point, so the bar jumps when
+// it is tapped. Two assertions: the phone bar is a fixed-column grid, and the
+// active state changes colour only.
+check(/\.tabs\s*\{[^}]*grid-template-columns:\s*repeat\(4,\s*minmax\(0,\s*1fr\)\)/.test(css),
+  "the phone tab bar uses a fixed four-column grid");
+
+const activeTab = /(\.tab\.active\s*\{)([^}]*)\}/.exec(css);
+check(activeTab !== null, "the stylesheet styles the active tab");
+if (activeTab) {
+  const body = activeTab[2];
+  const metricProps = ["font-weight", "font-size", "font-family", "letter-spacing", "padding", "margin", "width", "min-width", "border-width", "border"];
+  const found = metricProps.filter(prop => new RegExp(`(^|[;\\s])${prop}\\s*:`).test(body));
+  check(found.length === 0,
+    "the active tab changes colour only, never its metrics",
+    found.join(", "));
+}
+
 // --- 6. the theme is on <html> before the first paint ---------------------
 const prefsIndex = html.indexOf("js/prefs.js");
 const styleIndex = html.indexOf("css/style.css");
