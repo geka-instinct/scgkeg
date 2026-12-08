@@ -436,6 +436,28 @@ resetBridgeState();
     check(!/api\.(runStatus|job)\([^)]*"(cleanup|emergency-cleanup|rollback-sweep|prune|repair|migrate)"/.test(uiSource),
       "no maintenance verb is run as a read either");
 
+    // --- the weekly per-device read: MAC in the MAC slot -------------------
+    contains(apiSource, '["history", "devices-weekly", assertMAC(mac)]',
+      "the per-device weekly read passes the MAC where the script reads one");
+    contains(apiSource, '["history", "devices-weekly"]',
+      "the all-devices weekly read passes no filter at all");
+    check(!/devices-weekly", String\(n\)/.test(apiSource),
+      "the weekly read never passes a day count where the MAC belongs");
+    check(!/devices-weekly", String\(n\), assertMAC/.test(apiSource),
+      "the weekly read never puts a day count before the MAC");
+    // --- the allowlist and the exports stay tidy --------------------------
+    const allowLine = /const ALLOWED_SCRIPTS = new Set\(\[([^\]]*)\]\)/.exec(apiSource);
+    check(allowLine !== null, "api.js declares the read allowlist");
+    if (allowLine) {
+      const scripts = allowLine[1].split(",").map(part => part.trim()).filter(Boolean);
+      eq(scripts.length, new Set(scripts).size, "the read allowlist has no duplicate entry");
+      check(scripts.includes('"quotas.sh"'), "quotas.sh is on the read allowlist once");
+    }
+    check(!apiSource.includes("export //"),
+      "no export keyword is separated from its function by a comment");
+    contains(apiSource, "export function assertDirection(", "assertDirection is exported deliberately");
+    contains(apiSource, "export function assertInterface(", "assertInterface keeps its export");
+
     // --- quota actions ship with their allowlist line ---------------------
     contains(jobSource, "quotas.sh", "the job allowlist carries quotas.sh");
     contains(apiSource, '"quotas.sh"', "the client read allowlist carries quotas.sh");
@@ -496,6 +518,36 @@ try { await run("quotas.sh", ["usage", "aa:bb:cc:dd:ee:01"]); } catch (_) { runT
 check(runThrew, "run() throws on the same call runStatus tolerates");
 const envRead = await runStatus("discovery.sh", ["show"]);
 eq(envRead.ok, true, "runStatus: discovery.sh is allowlisted and runs");
+
+// --- 12b. the weekly read sends the MAC, and only the MAC --------------
+// The bug this covers: the day count went in the MAC slot, so the filter
+// became "7" and the table came back empty with no error.
+resetBridgeState();
+const weeklyShell = makeShell({ files: KSU_FILES, dirs: KSU_DIRS });
+const weeklyBridge = kernelSUBridge(weeklyShell);
+const weeklyCommands = [];
+globalThis.ksu = {
+  exec(command, opts, name) {
+    weeklyCommands.push(String(command));
+    return weeklyBridge.exec(command, opts, name);
+  }
+};
+await probeBridge();
+weeklyCommands.length = 0;
+await api.analyticsDeviceWeekly("aa:bb:cc:dd:ee:01");
+const perDeviceCommand = weeklyCommands.filter(line => line.includes("devices-weekly")).pop() || "";
+check(perDeviceCommand.includes("aa:bb:cc:dd:ee:01"),
+  "the per-device weekly read sends the MAC to analytics.sh");
+check(!/\b7\b/.test(perDeviceCommand.split("devices-weekly")[1] || ""),
+  "the per-device weekly read sends no day count");
+weeklyCommands.length = 0;
+await api.analyticsDevicesWeekly();
+const allDevicesCommand = weeklyCommands.filter(line => line.includes("devices-weekly")).pop() || "";
+check(allDevicesCommand !== "", "the all-devices weekly read reaches analytics.sh");
+check(!/[0-9a-f]{2}:[0-9a-f]{2}/.test(allDevicesCommand.split("devices-weekly")[1] || ""),
+  "the all-devices weekly read sends no MAC filter");
+check(!/\b7\b/.test(allDevicesCommand.split("devices-weekly")[1] || ""),
+  "the all-devices weekly read sends no day count either");
 check(statusShell.seen.some(cmd => cmd.includes("discovery.sh") && cmd.includes("show")), "runStatus: the environment command reached the shell");
 const connRead = await runStatus("connectivity.sh", ["test"]);
 eq(connRead.ok, true, "runStatus: connectivity.sh is allowlisted and runs");

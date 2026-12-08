@@ -350,7 +350,7 @@ async function resolveModuleDir() {
 // not the same set: webui_job.sh does not carry discovery.sh, connectivity.sh
 // or quotas.sh, so the state reads that need those go through the bridge
 // directly (runStatus) and never through a job.
-const ALLOWED_SCRIPTS = new Set(["hotspot.sh", "qos_engine.sh", "device_manager.sh", "timers.sh", "proof.sh", "offload.sh", "analytics.sh", "database.sh", "doctor.sh", "diag_export.sh", "webui_job.sh", "quotas.sh", "discovery.sh", "connectivity.sh", "datapath_probe.sh", "quotas.sh"]);
+const ALLOWED_SCRIPTS = new Set(["hotspot.sh", "qos_engine.sh", "device_manager.sh", "timers.sh", "proof.sh", "offload.sh", "analytics.sh", "database.sh", "doctor.sh", "diag_export.sh", "webui_job.sh", "quotas.sh", "discovery.sh", "connectivity.sh", "datapath_probe.sh"]);
 
 export async function run(scriptName, args = [], timeoutMs = TIMEOUT_STATUS_MS) {
   const dir = await resolveModuleDir();
@@ -449,14 +449,14 @@ export function assertIPv4(ip) {
   return value;
 }
 
-export // The quota helpers take a direction word, not a rate: only these two exist.
-function assertDirection(value) {
+// The quota helpers take a direction word, not a rate: only these two exist.
+export function assertDirection(value) {
   const text = String(value ?? "").trim().toLowerCase();
   if (text !== "down" && text !== "up") throw new Error("Direction must be down or up.");
   return text;
 }
 
-function assertInterface(iface) {
+export function assertInterface(iface) {
   const value = String(iface ?? "").trim();
   if (value && !/^[A-Za-z0-9_.:-]+$/.test(value)) throw new Error("Invalid interface name.");
   return value;
@@ -682,10 +682,10 @@ export const api = {
   async analyticsDevices() {
     return runStatus("analytics.sh", ["history", "devices"]);
   },
-  async analyticsDevicesWeekly(days = 7) {
-    const n = Number(days);
-    if (!Number.isInteger(n) || n < 1 || n > 31) throw new Error("Days must be 1-31.");
-    return runStatus("analytics.sh", ["history", "devices-weekly", String(n)]);
+  // analytics.sh history devices-weekly takes an optional MAC and no day
+  // count: the window is the retained per-device daily rows, already weekly.
+  async analyticsDevicesWeekly() {
+    return runStatus("analytics.sh", ["history", "devices-weekly"]);
   },
   async quotaList() {
     return runStatus("quotas.sh", ["list"]);
@@ -736,9 +736,8 @@ export const api = {
   async quotaBaseRate(mac, direction = "down") {
     return runStatus("quotas.sh", ["base-rate", assertMAC(mac), assertDirection(direction)]);
   },
-  async analyticsDeviceWeekly(mac, days = 7) {
-    const n = Math.min(365, Math.max(1, Number(days) || 7));
-    return runStatus("analytics.sh", ["history", "devices-weekly", String(n), assertMAC(mac)]);
+  async analyticsDeviceWeekly(mac) {
+    return runStatus("analytics.sh", ["history", "devices-weekly", assertMAC(mac)]);
   },
   async backup() {
     return run("database.sh", ["backup"]);
