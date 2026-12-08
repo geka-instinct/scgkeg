@@ -844,6 +844,11 @@ assert_not_contains "$(cat "$LOG")" "restore_ok=1" "M33 a restore that lost the 
 assert_contains "$(cat "$LOG")" "restore_ok=partial" "M33 the restore is reported partial"
 assert_contains "$(cat "$LOG")" "192.168.43.5(download,v6)" "M33 the partial list names the device and the direction"
 assert_contains "$(cat "$TC_STATE/classes.wlan1")" "1:1" "M33 the IPv4 tree stays in place"
+# The entry exists on this branch, so doctor has to word it: the download
+# direction had no branch and fell through to "could not restore everything".
+doc=$(run_script doctor.sh 2>&1 || true)
+assert_contains "$doc" "WARN rollback-partial: the last rollback kept the IPv4 limits but could not reinstall the IPv6 download filter for 192.168.43.5 (this kernel rejected an IPv6 filter). The IPv4 limit is active; IPv6 download from that device is not limited" "M33 doctor says in words what a lost v6 download filter means"
+assert_not_contains "$doc" "could not restore everything" "M33 the download gap gets its own wording, not the generic line"
 pass "M33: a lost v6 download filter makes the restore partial, never full"
 
 # --- M34: a missing v6 record is unknown coverage, not full --------------
