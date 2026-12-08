@@ -1067,6 +1067,18 @@ async function openDevice(record) {
 // backend does not report per device stays unknown rather than borrowed from
 // an interface-wide reading.
 async function refreshDeviceDetail() {
+  if (!currentDevice) return;
+  // Re-read the row before drawing: the IP can change under a MAC while the
+  // page is open, and the identity half must not be older than the live half.
+  try {
+    const rows = await api.devices({ refresh: false });
+    const fresh = rows.slice(1).map(normalizeDevice)
+      .find(candidate => candidate.mac && candidate.mac === currentDevice.mac);
+    if (fresh && JSON.stringify(fresh) !== JSON.stringify(currentDevice)) {
+      currentDevice = fresh;
+      devicePage(fresh);
+    }
+  } catch (_) { /* the row we opened with is still the best we have */ }
   const live = $("deviceLive");
   const record = currentDevice;
   if (!live || !record) return;
@@ -1076,7 +1088,28 @@ async function refreshDeviceDetail() {
   const timerKv = document.createElement("div");
   timerKv.className = "kv";
   timers.appendChild(timerKv);
+  const timerRow = document.createElement("div");
+  timerRow.className = "row";
+  const cancelTimer = document.createElement("button");
+  cancelTimer.type = "button";
+  cancelTimer.textContent = t("device.cancelTimer");
+  cancelTimer.disabled = true;
+  timerRow.appendChild(cancelTimer);
+  timers.appendChild(timerRow);
   live.appendChild(timers);
+
+  cancelTimer.addEventListener("click", async () => {
+    try {
+      busy(cancelTimer, true);
+      notice(await runJob(t("job.cancellingTimer"), "timers.sh", ["cancel", record.ip]), "ok");
+      await refreshDevices({ fresh: false });
+      await refreshDeviceDetail();
+    } catch (error) {
+      noticeError(error);
+    } finally {
+      busy(cancelTimer, false);
+    }
+  });
 
   const kernel = detailBlock("device.kernel");
   const kernelKv = document.createElement("div");
@@ -1118,6 +1151,7 @@ async function refreshDeviceDetail() {
   try {
     const rows = await api.timers();
     const mine = rows.find(row => row[0] === "device" && row[1] === record.ip);
+    cancelTimer.disabled = !mine;
     timerKv.appendChild(detailField("device.fields.timer", mine ? t("time.endsIn", { time: formatRemaining(Number(mine[2])) }) : deviceTimerText(record)));
   } catch (error) {
     timerKv.appendChild(detailField("device.fields.timer", error.message || t("common.unknown")));
@@ -1476,6 +1510,19 @@ function bind() {
 
   document.querySelectorAll("[data-rate]").forEach(button =>
     button.addEventListener("click", () => { const input = $("rate"); if (input) input.value = button.dataset.rate; }));
+
+  $("cancelGlobalTimer")?.addEventListener("click", async event => {
+    const button = event.currentTarget;
+    try {
+      busy(button, true);
+      notice(await runJob(t("job.cancellingGlobalTimer"), "timers.sh", ["cancel", "global"]), "ok");
+      await refreshDashboard();
+    } catch (error) {
+      noticeError(error);
+    } finally {
+      busy(button, false);
+    }
+  });
 
   $("apply")?.addEventListener("click", async event => {
     const button = event.currentTarget;

@@ -425,6 +425,17 @@ resetBridgeState();
       "fail-open is dispatched from the confirm handler");
     contains(uiSource, 'failOpenDialog.hidden = false', "the button opens the dialog");
 
+    // --- timer cancel, and one age on the device page ---------------------
+    contains(uiSource, 'runJob(t("job.cancellingTimer"), "timers.sh", ["cancel", record.ip])',
+      "the device page can cancel that device's timer");
+    contains(uiSource, 'runJob(t("job.cancellingGlobalTimer"), "timers.sh", ["cancel", "global"])',
+      "the dashboard can cancel the global timer");
+    contains(pageHtml, 'id="cancelGlobalTimer"', "the global timer cancel is in the page");
+    contains(uiSource, 'await api.devices({ refresh: false })',
+      "the device page re-reads its row instead of trusting the one that opened it");
+    contains(uiSource, 'candidate.mac === currentDevice.mac',
+      "the re-read matches the device by MAC");
+
     // --- maintenance is printed, never dispatched -------------------------
     contains(pageHtml, 'id="maintenanceList"', "index.html has the maintenance list");
     for (const verb of ["cleanup", "emergency-cleanup", "rollback-sweep", "prune", "init", "repair", "migrate"]) {
