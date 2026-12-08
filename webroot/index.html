@@ -21,8 +21,10 @@
   <nav class="tabs" aria-label="Sections">
     <button class="tab active" type="button" data-tab="dashboard">Dashboard</button>
     <button class="tab" type="button" data-tab="devices">Devices</button>
-    <button class="tab" type="button" data-tab="analytics">Analytics</button>
-    <button class="tab" type="button" data-tab="admin">Administration</button>
+    <button class="tab" type="button" data-tab="analytics">Traffic</button>
+    <button class="tab" type="button" data-tab="quotas">Quotas</button>
+    <button class="tab" type="button" data-tab="admin">Diagnostics</button>
+    <button class="tab" type="button" data-tab="raw">Raw</button>
   </nav>
 
   <div id="notice" class="notice" hidden></div>
@@ -37,6 +39,28 @@
       <div class="card"><div class="label">Root qdisc</div><div id="rootQdisc" class="metric small">—</div></div>
       <div class="card"><div class="label">Service</div><div id="serviceState" class="metric status"><span class="dot"></span>Loading</div></div>
       <div class="card"><div class="label">Root manager</div><div id="bridgeInfo" class="metric small">—</div></div>
+    </div>
+
+    <div class="grid spaced">
+      <div class="card">
+        <h2>Kernel state</h2>
+        <div class="kv">
+          <span class="k">Upload</span><span id="kernelUp" class="v">unknown</span>
+          <span class="k">Download</span><span id="kernelDown" class="v">unknown</span>
+          <span class="k">Verdict</span><span id="kernelStateVerdict" class="v">unknown</span>
+        </div>
+        <div id="kernelReadAt" class="age">not read yet</div>
+        <p class="hint">Read from the kernel, not from the saved policy: <em>in place</em> means the kernel holds this module's filter for that direction, <em>broken</em> means it holds a rate it cannot honour, <em>unknown</em> means the rate could not be read.</p>
+      </div>
+      <div class="card">
+        <h2>Tethering offload</h2>
+        <div class="kv">
+          <span class="k">Hotspot restart needed</span><span id="offloadRestart" class="v">unknown</span>
+          <span class="k">Connectivity</span><span id="connectivityOut" class="v">unknown</span>
+        </div>
+        <div id="offloadReadAt" class="age">not read yet</div>
+        <p class="hint">The module turns tethering hardware offload off while a limit exists, because offloaded traffic never reaches the limit. A restart is needed when the setting changed after the hotspot started. Software cannot confirm the offload state; the traffic proof is the confirmation.</p>
+      </div>
     </div>
 
     <div class="card spaced">
@@ -77,13 +101,26 @@
       <div class="scroll">
         <table>
           <thead>
-            <tr><th>Device</th><th>IP</th><th>MAC</th><th>State</th><th>Interface</th><th>Limit</th><th>Timer</th><th>Action</th></tr>
+            <tr><th>Device</th><th>IP</th><th>MAC</th><th>State</th><th>Interface</th><th>Limit</th><th>Quota</th><th>Timer</th><th>Action</th></tr>
           </thead>
-          <tbody id="deviceRows"><tr><td colspan="8">Loading…</td></tr></tbody>
+          <tbody id="deviceRows"><tr><td colspan="9">Loading…</td></tr></tbody>
         </table>
       </div>
       <p class="hint">A device limit follows the device: it is tied to the MAC address and moves by itself when the phone gets a new IP. It cannot follow a phone that changes its MAC (Android's "rotating" private address). With a duration the limit ends by itself and the previous limit comes back. Soft-block throttles a device to about 1 kbit/s without disconnecting it.</p>
       <p class="hint">Per-device limits need iproute2 <code>tc</code> with htb support. A global limit is not required: the first device limit builds the htb tree by itself and every other device keeps full speed. BusyBox tc cannot do this, and the page says so instead of showing a fake success. Limits are dual-stack: each device also gets an IPv6 filter per global IPv6 address — download shares one cap with IPv4, upload is policed per protocol (so upload can reach up to twice the rate across both protocols). If this phone's tc rejects IPv6 filters, IPv4 limits still work and the page reports IPv6 as unsupported instead of shaped.</p>
+    </div>
+
+    <div class="card spaced">
+      <h2>Clients seen by the hotspot</h2>
+      <div class="row"><button id="refreshClients" type="button">Refresh</button></div>
+      <div class="scroll">
+        <table>
+          <thead><tr><th>Address</th><th>MAC</th><th>State</th><th>Interface</th><th>Family</th></tr></thead>
+          <tbody id="clientRows"><tr><td colspan="5">Loading…</td></tr></tbody>
+        </table>
+      </div>
+      <div id="clientReadAt" class="age">not read yet</div>
+      <p class="hint">The neighbour table as the kernel reports it. A STALE entry is a device that was seen and has not expired; FAILED means the address did not answer.</p>
     </div>
   </section>
 
@@ -97,7 +134,6 @@
       </div>
     </div>
     <div class="grid spaced">
-      <div class="card"><h2>Latest sample</h2><pre id="analyticsStatus">Loading…</pre></div>
       <div class="card">
         <h2>Recent days</h2>
         <table>
@@ -105,6 +141,32 @@
           <tbody id="dailyRows"><tr><td colspan="4">Loading…</td></tr></tbody>
         </table>
       </div>
+      <div class="card">
+        <h2>Per device, recent days</h2>
+        <table>
+          <thead><tr><th>Day</th><th>Device</th><th>Down</th><th>Up (estimate)</th><th>Dropped</th></tr></thead>
+          <tbody id="trafficDeviceRows"><tr><td colspan="5">Loading…</td></tr></tbody>
+        </table>
+        <div id="trafficDeviceReadAt" class="age">not read yet</div>
+        <p class="hint">Upload is an estimate of the bytes that reached the device (the police counts what it saw, minus what it dropped), so it is labelled an estimate rather than a measurement.</p>
+      </div>
+    </div>
+  </section>
+
+  <section id="quotas">
+    <div class="card">
+      <h2>Quotas</h2>
+      <div class="row"><button id="refreshQuotas" class="primary" type="button">Refresh</button></div>
+      <div class="scroll">
+        <table>
+          <thead>
+            <tr><th>Device</th><th>Period</th><th>Down allowance</th><th>Up allowance</th><th>Action</th><th>Throttle (kbit/s)</th><th>Cycle start day</th></tr>
+          </thead>
+          <tbody id="quotaRows"><tr><td colspan="7">Loading…</td></tr></tbody>
+        </table>
+      </div>
+      <div id="quotaReadAt" class="age">not read yet</div>
+      <p class="hint">A quota is a byte allowance per period, not a rate. When a device passes its allowance the module applies the configured action (throttle to a rate, or soft-block). Per-device usage is printed verbatim by the backend in the Raw tab; it is not sliced into columns here, so no field is guessed.</p>
     </div>
   </section>
 
@@ -125,14 +187,17 @@
       <pre id="proofOut">Start a download on the limited device, then press "Measure". It reports the bytes counted in each limit class and says whether the limit holds, or whether the traffic bypasses the kernel (hardware offload).</pre>
       <p class="hint">SCGKEG switches tethering hardware offload off by itself while a limit exists, because offloaded traffic never reaches the limit. Software cannot confirm that offload is actually off — the Measure verdict above is the only confirmation. If a limit still does not hold, switch the hotspot off and on once.</p>
     </div>
-    <div class="grid spaced">
-      <div class="card"><h2>Capabilities</h2><pre id="capsOut">Loading…</pre></div>
-      <div class="card"><h2>QoS state</h2><pre id="qosStatus">Loading…</pre></div>
-    </div>
     <div class="card spaced">
-      <h2>Service log</h2>
-      <pre id="serviceLog">Loading…</pre>
-      <div class="row"><button id="refreshLog" type="button">Refresh log</button></div>
+      <h2>Environment</h2>
+      <div class="row"><button id="refreshEnvironment" type="button">Refresh</button></div>
+      <div class="scroll">
+        <table>
+          <thead><tr><th>Fact</th><th>Value</th></tr></thead>
+          <tbody id="envRows"><tr><td colspan="2">Loading…</td></tr></tbody>
+        </table>
+      </div>
+      <div id="envReadAt" class="age">not read yet</div>
+      <p class="hint">Recorded by the module on the device: kernel, Android, SoC, tc and page size. Detection only — these facts never change QoS behaviour.</p>
     </div>
     <div class="card spaced">
       <h2>Settings</h2>
@@ -149,6 +214,26 @@
       <p class="hint">Replacing a foreign qdisc can break rules another tool installed. Leave it off unless you know the interface is clean.</p>
       <div class="row"><button id="backup" type="button">Back up state</button></div>
       <pre id="backupResult"></pre>
+    </div>
+  </section>
+
+  <section id="raw">
+    <div class="card">
+      <h2>Raw backend output</h2>
+      <p class="hint">The exact text the backend printed, kept for diagnosis. Every fact above is read from these commands; where a card says <em>unknown</em>, the raw output is where to look for why.</p>
+      <div class="row"><button id="refreshLog" type="button">Refresh raw output</button></div>
+    </div>
+    <div class="grid spaced">
+      <div class="card"><h2>Capabilities</h2><pre id="capsOut">Loading…</pre></div>
+      <div class="card"><h2>QoS state</h2><pre id="qosStatus">Loading…</pre></div>
+    </div>
+    <div class="grid spaced">
+      <div class="card"><h2>Latest analytics sample</h2><pre id="analyticsStatus">Loading…</pre></div>
+      <div class="card"><h2>Service log</h2><pre id="serviceLog">Loading…</pre></div>
+      <div class="card"><h2>Quota usage (verbatim)</h2><pre id="quotaUsageOut">Loading…</pre>
+        <div id="quotaUsageSubset" class="age">usage for every quota</div>
+        <div class="row"><button id="quotaUsageMore" type="button" hidden>Show usage for all</button></div>
+      </div>
     </div>
   </section>
 </main>

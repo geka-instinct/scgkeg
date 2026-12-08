@@ -24,7 +24,7 @@ copyFileSync(join(projectRoot, "webroot/js/api.js"), apiPath);
 const apiModule = await import(pathToFileURL(apiPath).href);
 const api = apiModule.default;
 const { normalizeExecResult, probeBridge, resetBridgeState, resolveStateRoot,
-  startDetached, execRaw, run, syncExec } = apiModule;
+  startDetached, execRaw, run, runStatus, syncExec } = apiModule;
 
 let passed = 0;
 let failed = 0;
@@ -71,6 +71,11 @@ function makeShell({ files = new Set(), dirs = new Set(), caps = "tc_available=1
     m = cmd.match(/^\/system\/bin\/sh (\S+)\/scripts\/(\S+?)(?: |$)(.*)$/);
     if (m) {
       if (m[2] === "qos_engine.sh" && /capabilities/.test(cmd)) return { stdout: caps, code: 0 };
+      // Two commands whose answer is the exit code, with nothing printed:
+      // offload restart-needed (0 = restart needed) and quotas usage for a
+      // MAC with no quota (1 = no quota).
+      if (m[2] === "offload.sh" && /restart-needed/.test(cmd)) return { stdout: "", code: 0 };
+      if (m[2] === "quotas.sh" && /usage/.test(cmd)) return { stdout: "", code: 1 };
       if (m[2] === "doctor.sh") return { stdout: "doctor: ok\n", code: 0 };
       return { stdout: "ok\n", code: 0 };
     }
@@ -320,6 +325,53 @@ resetBridgeState();
     // Let init()'s async bridge calls settle against the stub.
     await new Promise((resolve) => setTimeout(resolve, 50));
     const { serviceHealthState } = uiModule;
+    // The v2 helpers the new cards depend on. A value that was not measured
+    // is "unknown"; a reading carries its age; the kernel-state line is
+    // parsed into two directions rather than shown as prose.
+    eq(uiModule.orUnknown(""), "unknown", "orUnknown: empty becomes unknown");
+    eq(uiModule.orUnknown("  "), "unknown", "orUnknown: blank becomes unknown");
+    eq(uiModule.orUnknown("in-place"), "in-place", "orUnknown: a measured value passes through");
+    eq(uiModule.orUnknown(0), "0", "orUnknown: a printed zero stays a measurement");
+    eq(uiModule.orUnknown(null), "unknown", "orUnknown: null becomes unknown");
+    eq(uiModule.orUnknown(undefined), "unknown", "orUnknown: undefined becomes unknown");
+    eq(uiModule.ageText(0), "not read yet", "ageText: no reading says so");
+    eq(uiModule.ageText(Date.now()), "read just now", "ageText: a fresh reading says so");
+    contains(uiModule.ageText(Date.now() - 10 * 60 * 1000), "m ago", "ageText: an old reading carries its age");
+    const kernelParsed = uiModule.parseKernelState("kept upload=in-place download=not-in-place");
+    eq(kernelParsed.verdict, "kept", "parseKernelState: verdict parsed");
+    eq(kernelParsed.upload, "in-place", "parseKernelState: upload direction parsed");
+    eq(kernelParsed.download, "not-in-place", "parseKernelState: download direction parsed");
+    eq(uiModule.parseKernelState("").upload, "unknown", "parseKernelState: empty is unknown, not blank");
+    const pageHtml = readFileSync(join(projectRoot, "webroot/index.html"), "utf8");
+    const cssSource = readFileSync(join(projectRoot, "webroot/css/style.css"), "utf8");
+    contains(pageHtml, "<th>Quota</th>", "index.html: the devices table has the quota column the backend sends");
+    contains(pageHtml, 'id="quotaRows"', "index.html: the quotas table exists");
+    contains(pageHtml, "<th>Down allowance</th>", "index.html: the quota table headers name the allowance columns, not usage");
+    check(!pageHtml.includes("<th>Down used</th>"), "index.html: the quota table does not label the allowance as usage");
+    contains(pageHtml, 'id="kernelUp"', "index.html: the kernel-state card exists");
+    contains(pageHtml, 'id="trafficDeviceRows"', "index.html: the per-device traffic table exists");
+    contains(pageHtml, 'id="envRows"', "index.html: the environment table exists");
+    contains(uiSource, "dataset.label", "ui.js: every table cell carries its column name for the stacked phone layout");
+    check(!/dataset\.label = "/.test(uiSource), "ui.js: column labels come from the table header, not a second hard-coded list");
+    contains(cssSource, "@media (max-width: 640px)", "style.css: the phone layout has its own breakpoint");
+    contains(cssSource, "attr(data-label)", "style.css: the stacked layout names each value from the cell label");
+    contains(cssSource, ".tabs { flex-wrap: wrap", "style.css: the tab bar wraps on a phone instead of hiding tabs");
+    contains(uiSource, "quotaCell", "ui.js: the quota field is rendered, not dropped");
+    check(!uiSource.includes("Bridge error"), "ui.js: a failed status read is not reported as a bridge error");
+    contains(uiSource, "Status unavailable", "ui.js: a failed status read says the status is unavailable");
+    check(!pageHtml.includes("Usage as the backend prints it"), "index.html: raw quota usage is not dumped inside the Quotas tab");
+    check(pageHtml.indexOf('id="raw"') < pageHtml.indexOf('id="quotaUsageOut"'), "index.html: raw quota usage lives in the Raw tab");
+    contains(pageHtml, 'id="quotaUsageSubset"', "index.html: the page can say how many quotas of how many are shown");
+    contains(pageHtml, 'id="quotaUsageMore"', "index.html: the rest of the usage is one button away");
+    contains(uiSource, "QUOTA_USAGE_PAGE", "ui.js: quota usage is read a page at a time, not one call per row silently");
+    eq(uiModule.bytesCell(""), "unknown", "bytesCell: a missing byte count is unknown, not 0 B");
+    eq(uiModule.bytesCell("-"), "unknown", "bytesCell: a dash is not a byte count");
+    eq(uiModule.bytesCell(undefined), "unknown", "bytesCell: an absent field is unknown");
+    contains(uiModule.bytesCell("1048576"), "MiB", "bytesCell: a printed byte count is formatted");
+    eq(uiModule.usageSubsetNote(10, 30), "showing usage for the first 10 of 30 quotas", "usageSubsetNote: a subset says so");
+    eq(uiModule.usageSubsetNote(3, 3), "", "usageSubsetNote: a complete read says nothing extra");
+    eq(uiModule.usageSubsetNote(30, 30), "", "usageSubsetNote: exactly one page is not a subset");
+    eq(uiModule.bytesCell("0"), "0 B", "bytesCell: a real zero is still shown as a zero");
     check(typeof serviceHealthState === "function", "ui.js exports serviceHealthState");
     const running = "Interface: wlan0\nMode: devices-only\nSupervisor: running (heartbeat 3s ago)\n";
     const unknown = "Interface: wlan0\nMode: devices-only\nSupervisor: running (heartbeat unknown)\n";
@@ -349,6 +401,26 @@ resetBridgeState();
     rmSync(uiWork, { recursive: true, force: true });
   }
 }
+
+// --- 12. runStatus: the exit code is data, not a failure --------------
+resetBridgeState();
+const statusShell = makeShell({ files: KSU_FILES, dirs: KSU_DIRS });
+globalThis.ksu = kernelSUBridge(statusShell);
+await probeBridge();
+const restartNeeded = await runStatus("offload.sh", ["restart-needed"]);
+eq(restartNeeded.ok, true, "runStatus: restart-needed exit 0 reports ok");
+eq(restartNeeded.stdout.trim(), "", "runStatus: restart-needed prints nothing on the yes branch");
+const noQuota = await runStatus("quotas.sh", ["usage", "aa:bb:cc:dd:ee:01"]);
+eq(noQuota.ok, false, "runStatus: a non-zero exit is reported, not thrown");
+eq(noQuota.code, 1, "runStatus: the exit code is carried through");
+let runThrew = false;
+try { await run("quotas.sh", ["usage", "aa:bb:cc:dd:ee:01"]); } catch (_) { runThrew = true; }
+check(runThrew, "run() throws on the same call runStatus tolerates");
+const envRead = await runStatus("discovery.sh", ["show"]);
+eq(envRead.ok, true, "runStatus: discovery.sh is allowlisted and runs");
+check(statusShell.seen.some(cmd => cmd.includes("discovery.sh") && cmd.includes("show")), "runStatus: the environment command reached the shell");
+const connRead = await runStatus("connectivity.sh", ["test"]);
+eq(connRead.ok, true, "runStatus: connectivity.sh is allowlisted and runs");
 
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exitCode = failed === 0 ? 0 : 1;

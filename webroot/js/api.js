@@ -345,9 +345,12 @@ async function resolveModuleDir() {
   throw new Error("SCGKEG module files were not found on this device.");
 }
 
-// The allowlist is checked here and again by webui_job.sh on the device;
-// the server-side check is the authoritative one.
-const ALLOWED_SCRIPTS = new Set(["hotspot.sh", "qos_engine.sh", "device_manager.sh", "timers.sh", "proof.sh", "offload.sh", "analytics.sh", "database.sh", "doctor.sh", "diag_export.sh", "webui_job.sh", "quotas.sh"]);
+// Two allowlists guard a script: this one, and the one inside webui_job.sh,
+// which is the authoritative check for a detached job. They are deliberately
+// not the same set: webui_job.sh does not carry discovery.sh, connectivity.sh
+// or quotas.sh, so the state reads that need those go through the bridge
+// directly (runStatus) and never through a job.
+const ALLOWED_SCRIPTS = new Set(["hotspot.sh", "qos_engine.sh", "device_manager.sh", "timers.sh", "proof.sh", "offload.sh", "analytics.sh", "database.sh", "doctor.sh", "diag_export.sh", "webui_job.sh", "quotas.sh", "discovery.sh", "connectivity.sh"]);
 
 export async function run(scriptName, args = [], timeoutMs = TIMEOUT_STATUS_MS) {
   const dir = await resolveModuleDir();
@@ -363,6 +366,32 @@ export async function run(scriptName, args = [], timeoutMs = TIMEOUT_STATUS_MS) 
     throw new Error((result.stderr || result.stdout || `Backend command failed (${result.errno}).`).trim());
   }
   return result.stdout;
+}
+
+/* Same call path as run(), but the exit code is data rather than a failure.
+ * Five backend commands answer with the exit code and print nothing on the
+ * other branch (offload restart-needed, quotas active-rate and base-rate,
+ * hotspot gateway, and quotas usage for a MAC with no quota). Wrapping them
+ * in run() would either throw on a normal state or hand the page an empty
+ * string it would render as blank. This returns both, so the page can say
+ * "unknown" or "no" instead of showing nothing.
+ */
+export async function runStatus(scriptName, args = [], timeoutMs = TIMEOUT_STATUS_MS) {
+  const dir = await resolveModuleDir();
+  if (!ALLOWED_SCRIPTS.has(scriptName)) throw new Error("Unsupported backend script.");
+  const command = ["/system/bin/sh", shellQuote(`${dir}/scripts/${scriptName}`), ...args.map(shellQuote)].join(" ");
+  const result = await execRaw(command, timeoutMs);
+  if (result.timedOut) {
+    const error = new Error(`The command is still running on the device (no answer within ${Math.round(timeoutMs / 1000)}s).`);
+    error.timedOut = true;
+    throw error;
+  }
+  return {
+    ok: result.errno === 0,
+    code: result.errno,
+    stdout: result.stdout,
+    stderr: result.stderr
+  };
 }
 
 export function parseJobStatus(text) {
@@ -633,6 +662,44 @@ export const api = {
   },
   async startDetached(scriptName, args = []) {
     return startDetached(scriptName, args);
+  },
+  // --- Structured reads the page shows as fields, not as raw dumps. ---
+  // kernelState: what the kernel holds, per direction, and whether it can
+  // honour the recorded rate. One line: "kept upload=in-place download=in-place".
+  async kernelState(iface) {
+    return runStatus("qos_engine.sh", ["kernel-state", assertInterface(iface)]);
+  },
+  async deviceCounters(iface) {
+    return runStatus("qos_engine.sh", ["device-counters", assertInterface(iface)]);
+  },
+  async analyticsDevices() {
+    return runStatus("analytics.sh", ["history", "devices"]);
+  },
+  async analyticsDevicesWeekly(days = 7) {
+    const n = Number(days);
+    if (!Number.isInteger(n) || n < 1 || n > 31) throw new Error("Days must be 1-31.");
+    return runStatus("analytics.sh", ["history", "devices-weekly", String(n)]);
+  },
+  async quotaList() {
+    return runStatus("quotas.sh", ["list"]);
+  },
+  async quotaUsageRaw(mac) {
+    return runStatus("quotas.sh", ["usage", assertMAC(mac)]);
+  },
+  async offloadRestartNeeded() {
+    return runStatus("offload.sh", ["restart-needed"]);
+  },
+  async hotspotClients() {
+    return runStatus("hotspot.sh", ["list"]);
+  },
+  async hotspotGateway() {
+    return runStatus("hotspot.sh", ["gateway"]);
+  },
+  async environment() {
+    return runStatus("discovery.sh", ["show"]);
+  },
+  async connectivity() {
+    return runStatus("connectivity.sh", ["test"]);
   },
   async backup() {
     return run("database.sh", ["backup"]);
