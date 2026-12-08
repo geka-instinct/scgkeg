@@ -1162,12 +1162,26 @@ async function refreshDeviceDetail() {
   // as a job like the device limits above, not as a read. The script owns the
   // vocabulary: daily/weekly/monthly and throttle/soft-block, and it refuses
   // "block" outright because this engine has no drop path.
+  // Setting a quota writes a policy file and re-evaluates it, so it goes out
+  // as a job like the device limits above, not as a read. The script owns the
+  // vocabulary: daily/weekly/monthly and throttle/soft-block, and it refuses
+  // "block" outright because this engine has no drop path.
+  //
+  // Every control carries a visible label: this form writes policy, and a
+  // placeholder stops naming the field the moment someone types in it.
   const quota = detailBlock("device.quotaTitle");
-  const quotaRow = document.createElement("div");
-  quotaRow.className = "row";
+  const quotaFields = document.createElement("div");
+  quotaFields.className = "quota-fields";
+  const labelled = (labelKey, control) => {
+    const wrap = document.createElement("label");
+    wrap.className = "field";
+    const text = document.createElement("span");
+    text.textContent = t(labelKey);
+    wrap.append(text, control);
+    return wrap;
+  };
   const period = document.createElement("select");
   period.id = "quotaPeriod";
-  period.setAttribute("aria-label", t("device.quotaPeriod"));
   for (const value of ["daily", "weekly", "monthly"]) {
     const option = document.createElement("option");
     option.value = value;
@@ -1177,16 +1191,15 @@ async function refreshDeviceDetail() {
   const downMb = document.createElement("input");
   downMb.type = "number";
   downMb.min = "0";
-  downMb.placeholder = t("device.quotaDown");
-  downMb.setAttribute("aria-label", t("device.quotaDown"));
+  downMb.inputMode = "numeric";
+  downMb.placeholder = "10";
   const upMb = document.createElement("input");
   upMb.type = "number";
   upMb.min = "0";
-  upMb.placeholder = t("device.quotaUp");
-  upMb.setAttribute("aria-label", t("device.quotaUp"));
+  upMb.inputMode = "numeric";
+  upMb.placeholder = "5";
   const quotaAction = document.createElement("select");
   quotaAction.id = "quotaAction";
-  quotaAction.setAttribute("aria-label", t("device.quotaAction"));
   for (const value of ["throttle", "soft-block"]) {
     const option = document.createElement("option");
     option.value = value;
@@ -1196,8 +1209,17 @@ async function refreshDeviceDetail() {
   const throttle = document.createElement("input");
   throttle.type = "number";
   throttle.min = "0";
-  throttle.placeholder = t("device.quotaRate");
-  throttle.setAttribute("aria-label", t("device.quotaRate"));
+  throttle.inputMode = "numeric";
+  throttle.placeholder = "512";
+  quotaFields.append(
+    labelled("device.quotaPeriod", period),
+    labelled("device.quotaDown", downMb),
+    labelled("device.quotaUp", upMb),
+    labelled("device.quotaAction", quotaAction),
+    labelled("device.quotaRate", throttle)
+  );
+  quota.append(quotaFields);
+
   const setQuota = document.createElement("button");
   setQuota.type = "button";
   setQuota.textContent = t("device.quotaApply");
@@ -1208,17 +1230,23 @@ async function refreshDeviceDetail() {
   clearQuota.type = "button";
   clearQuota.className = "danger";
   clearQuota.textContent = t("device.quotaClear");
-  quotaRow.append(period, downMb, upMb, quotaAction, throttle, setQuota, grantQuota, clearQuota);
-  quota.append(quotaRow);
+  const quotaButtons = document.createElement("div");
+  quotaButtons.className = "row";
+  quotaButtons.append(setQuota, grantQuota, clearQuota);
+  quota.append(quotaButtons);
+
   const quotaNote = document.createElement("p");
   quotaNote.className = "hint";
   quotaNote.textContent = t("device.quotaNote");
   quota.append(quotaNote);
   live.appendChild(quota);
 
+  // quotas.sh takes byte counts and reads 0 as unlimited, so the page does
+  // the same rather than inventing a floor the script does not have.
   const megabytes = value => {
-    const n = Number(String(value ?? "").trim());
-    if (!Number.isFinite(n) || n <= 0) throw new Error(t("device.quotaNeedMb"));
+    const text = String(value ?? "").trim();
+    const n = Number(text);
+    if (!text || !Number.isFinite(n) || n < 0) throw new Error(t("device.quotaNeedMb"));
     return String(Math.round(n * 1048576));
   };
 

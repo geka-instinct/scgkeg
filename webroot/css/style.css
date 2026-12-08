@@ -246,6 +246,11 @@ section.active { display: block; }
    even columns, every button the same width, all flush to the same edge. */
 .read-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; margin: 10px 0; }
 .read-grid > button { width: 100%; margin: 0; }
+/* A form that writes policy names every field, so the meaning survives typing. */
+.quota-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px 10px; margin: 10px 0; }
+.field { display: flex; flex-direction: column; gap: 4px; }
+.field > span { color: var(--muted); font-size: 12px; }
+.field > input, .field > select { width: 100%; margin: 0; }
 .row > label { min-width: 130px; color: var(--muted); }
 input[type=number], #rate, #interval { width: 140px; }
 
