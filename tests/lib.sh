@@ -77,8 +77,15 @@ assert_not_contains() {
     esac
 }
 
+# A signal has to end the run, not just delete its scratch space. Trapping
+# TERM with a handler that returns left the script running against a removed
+# work directory, so an interrupted suite went on to print a summary with a
+# couple of failures that were only the missing files (M34's log, the ping
+# sequence). An interrupted run now stops, and no summary is printed, so a
+# timeout can never look like a test result.
 cleanup() { rm -rf "$TMP" 2>/dev/null || true; }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT TERM
 
 finish() {
     printf '\n%s passed, %s failed\n' "$PASSED" "$FAILED"
