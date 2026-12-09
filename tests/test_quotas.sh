@@ -351,7 +351,10 @@ printf '%s|%s|400000|0|0\n%s|%s|150000|0|0\n' "$LAST_OF_LAST_MONTH" "$MAC1" "$FI
 assert_contains "$(run_script quotas.sh usage "$MAC1")" "$MAC1|monthly|150000|1000000|15|0|0|0|0|throttle" "monthly usage counts from the 1st of this month only"
 
 reset_state
-DOM=$(date +%d | sed 's/^0//')
+# The day of the month the fixtures seed must come from the same date they
+# seed, not from the local clock: east of UTC the two differ after midnight
+# and the cycle start then lands a month early on the 1st and the 15th.
+DOM=$(printf '%s' "${TODAY##*-}" | sed 's/^0//')
 if [ "$DOM" -ge 15 ]; then
     CYCLE_START="${TODAY%-*}-15"
 else
