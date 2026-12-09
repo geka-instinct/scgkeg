@@ -23,8 +23,8 @@ const apiPath = join(work, "api-under-test.mjs");
 copyFileSync(join(projectRoot, "webroot/js/api.js"), apiPath);
 const apiModule = await import(pathToFileURL(apiPath).href);
 const api = apiModule.default;
-const { normalizeExecResult, probeBridge, resetBridgeState, resolveStateRoot,
-  startDetached, execRaw, run, runStatus, syncExec } = apiModule;
+const { assertRate, normalizeExecResult, probeBridge, resetBridgeState, resolveStateRoot,
+  startDetached, execRaw, run, runStatus, syncExec, setTranslator } = apiModule;
 
 let passed = 0;
 let failed = 0;
@@ -583,6 +583,7 @@ const ok = stdout => ({ ok: true, stdout, code: 0 });
 export function assertRate(value) { return String(value); }
 export function assertDuration(value) { return String(value); }
 export function parseJobStatus(value) { return value; }
+export function setTranslator() {}
 const stubbed = async () => ({ ok: false, stdout: "", code: 1 });
 const base = {
   bridgeInfo: async () => ({ ok: true, manager: "KernelSU", callForm: "callback", returnShape: "object" }),
@@ -677,6 +678,36 @@ check(!/\b7\b/.test(allDevicesCommand.split("devices-weekly")[1] || ""),
 check(statusShell.seen.some(cmd => cmd.includes("discovery.sh") && cmd.includes("show")), "runStatus: the environment command reached the shell");
 const connRead = await runStatus("connectivity.sh", ["test"]);
 eq(connRead.ok, true, "runStatus: connectivity.sh is allowlisted and runs");
+
+// --- 14. the client's own messages follow the page language -------------
+// These strings are what a user reads when something is broken, so the
+// English has to survive every way the dictionary can fail: not installed,
+// missing the key, or throwing while it looks the key up.
+{
+  const thrown = fn => { try { fn(); return ""; } catch (error) { return error.message; } };
+  const english = "Rate must look like 512, 512k or 1.5M.";
+  setTranslator(null);
+  eq(thrown(() => assertRate("nope")), english, "no translator: the English text is thrown");
+  setTranslator(key => key);
+  eq(thrown(() => assertRate("nope")), english, "a key the dictionary does not have falls back to English");
+  setTranslator(() => { throw new Error("dictionary failed"); });
+  eq(thrown(() => assertRate("nope")), english, "a translator that throws still throws the English text");
+  setTranslator(key => (key === "api.rate" ? "السرعة لازم تكون زي 512 أو 512k أو 1.5M." : key));
+  eq(thrown(() => assertRate("nope")), "السرعة لازم تكون زي 512 أو 512k أو 1.5M.", "a translated key reaches the thrown message");
+
+  // The notice a user sees when the bridge is missing is the one that used to
+  // stay English on an Arabic page.
+  resetBridgeState();
+  delete globalThis.ksu;
+  setTranslator(key => (key === "bridge.missing" ? "مالقيناش WebUI bridge (window.ksu مش موجود)." : key));
+  const missingBridge = await probeBridge();
+  eq(missingBridge.ok, false, "no bridge: the probe still reports not-ok");
+  contains(missingBridge.detail, "مالقيناش", "the missing-bridge notice follows the page language");
+  setTranslator(null);
+  resetBridgeState();
+  const englishBridge = await probeBridge();
+  contains(englishBridge.detail, "No WebUI bridge found", "with no translator the same notice is the English text");
+}
 
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exitCode = failed === 0 ? 0 : 1;

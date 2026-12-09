@@ -7,9 +7,13 @@
  * script duplicated the whole controller in api.js/ui.js and drifted).
  */
 
-import api, { assertRate, assertDuration, parseJobStatus } from "./api.js";
+import api, { assertRate, assertDuration, parseJobStatus, setTranslator } from "./api.js";
 import { parseDaily, formatBytes, bindResponsive, redrawLast } from "./charts.js";
 import { t, setLang, applyToDom, enumLabel } from "./i18n.js";
+
+// api.js throws its own messages (a broken bridge is exactly when they matter),
+// so it gets the dictionary once, here, and falls back to English without it.
+setTranslator(t);
 
 const $ = id => document.getElementById(id);
 

@@ -114,11 +114,11 @@ export function renderDailyChart(canvas, rows) {
   ctx.fillStyle = colors.rx;
   ctx.fillRect(width - 118, 8, 9, 9);
   ctx.fillStyle = colors.text;
-  ctx.fillText("RX", width - 104, 16);
+  ctx.fillText(t("charts.rx"), width - 104, 16);
   ctx.fillStyle = colors.tx;
   ctx.fillRect(width - 70, 8, 9, 9);
   ctx.fillStyle = colors.text;
-  ctx.fillText("TX", width - 56, 16);
+  ctx.fillText(t("charts.tx"), width - 56, 16);
 }
 
 // The last drawn rows are kept so a theme or language change can repaint the

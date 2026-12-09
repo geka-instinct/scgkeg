@@ -74,6 +74,32 @@ function bridge() {
  * Anything else (null, a number, an object with neither stdout nor out)
  * is an error, never a silent success: errno 1 with the reason in stderr.
  */
+/* ---- the words this client throws ---------------------------------------
+ * api.js reports its own failures, so it cannot assume the dictionary has
+ * loaded: these messages exist for the case where something is broken. Each
+ * one carries the English text it will use when no translator is installed
+ * or the key is missing, so the notice always renders something true. ui.js
+ * installs the translator once at load; anything else using this client
+ * (the node harness, a bare page) keeps the English.
+ */
+let translator = null;
+
+export function setTranslator(fn) {
+  translator = typeof fn === "function" ? fn : null;
+}
+
+function say(key, english, params) {
+  if (translator) {
+    try {
+      const text = translator(key, params);
+      if (text && text !== key) return text;
+    } catch (_) { /* the dictionary itself is what failed: use the English */ }
+  }
+  if (!params) return english;
+  return english.replace(/\{(\w+)\}/g, (whole, name) =>
+    Object.prototype.hasOwnProperty.call(params, name) ? String(params[name]) : whole);
+}
+
 export function normalizeExecResult(result) {
   if (result === null || result === undefined) {
     return { stdout: "", stderr: "The WebUI bridge returned no result.", errno: 1 };
@@ -217,7 +243,7 @@ export async function probeBridge() {
   if (!ksu) {
     bridgeInfo = {
       ok: false, manager: "none", callForm: "none", returnShape: "none",
-      detail: "No WebUI bridge found (window.ksu is missing). Open this page from the manager's WebUI button; the shell/CLI still works."
+      detail: say("bridge.missing", "No WebUI bridge found (window.ksu is missing). Open this page from the manager's WebUI button; the shell/CLI still works.")
     };
     return bridgeInfo;
   }
@@ -249,7 +275,7 @@ export async function probeBridge() {
   } else {
     bridgeInfo = {
       ok: false, manager: "unknown", callForm, returnShape,
-      detail: `Unknown WebUI bridge (call form: ${callForm}, return shape: ${returnShape}). The bridge answered but its exit-code convention could not be verified, so the WebUI refuses to run commands rather than risk misreporting failures. The shell/CLI still works.`
+      detail: say("bridge.unknown", "Unknown WebUI bridge (call form: {callForm}, return shape: {returnShape}). The bridge answered but its exit-code convention could not be verified, so the WebUI refuses to run commands rather than risk misreporting failures. The shell/CLI still works.", { callForm, returnShape })
     };
   }
   return bridgeInfo;
@@ -333,7 +359,7 @@ async function resolveModuleDir() {
   for (const candidate of MODULE_CANDIDATES) {
     const result = await execRaw(`test -f ${shellQuote(`${candidate}/module.prop`)} && echo ok`);
     if (result.timedOut) {
-      const error = new Error("The WebUI bridge did not answer in time.");
+      const error = new Error(say("api.noAnswer", "The WebUI bridge did not answer in time."));
       error.timedOut = true;
       throw error;
     }
@@ -342,7 +368,7 @@ async function resolveModuleDir() {
       return moduleDir;
     }
   }
-  throw new Error("SCGKEG module files were not found on this device.");
+  throw new Error(say("api.filesMissing", "SCGKEG module files were not found on this device."));
 }
 
 // Two allowlists guard a script: this one, and the one inside webui_job.sh,
@@ -354,16 +380,16 @@ const ALLOWED_SCRIPTS = new Set(["hotspot.sh", "qos_engine.sh", "device_manager.
 
 export async function run(scriptName, args = [], timeoutMs = TIMEOUT_STATUS_MS) {
   const dir = await resolveModuleDir();
-  if (!ALLOWED_SCRIPTS.has(scriptName)) throw new Error("Unsupported backend script.");
+  if (!ALLOWED_SCRIPTS.has(scriptName)) throw new Error(say("api.scriptNotAllowed", "Unsupported backend script."));
   const command = ["/system/bin/sh", shellQuote(`${dir}/scripts/${scriptName}`), ...args.map(shellQuote)].join(" ");
   const result = await execRaw(command, timeoutMs);
   if (result.timedOut) {
-    const error = new Error(`The command is still running on the device (no answer within ${Math.round(timeoutMs / 1000)}s). It may still complete — check the status again instead of re-applying.`);
+    const error = new Error(say("api.stillRunning", "The command is still running on the device (no answer within {seconds}s). It may still complete — check the status again instead of re-applying.", { seconds: Math.round(timeoutMs / 1000) }));
     error.timedOut = true;
     throw error;
   }
   if (result.errno !== 0) {
-    throw new Error((result.stderr || result.stdout || `Backend command failed (${result.errno}).`).trim());
+    throw new Error((result.stderr || result.stdout || say("api.commandFailed", "Backend command failed ({errno}).", { errno: result.errno })).trim());
   }
   return result.stdout;
 }
@@ -378,11 +404,11 @@ export async function run(scriptName, args = [], timeoutMs = TIMEOUT_STATUS_MS) 
  */
 export async function runStatus(scriptName, args = [], timeoutMs = TIMEOUT_STATUS_MS) {
   const dir = await resolveModuleDir();
-  if (!ALLOWED_SCRIPTS.has(scriptName)) throw new Error("Unsupported backend script.");
+  if (!ALLOWED_SCRIPTS.has(scriptName)) throw new Error(say("api.scriptNotAllowed", "Unsupported backend script."));
   const command = ["/system/bin/sh", shellQuote(`${dir}/scripts/${scriptName}`), ...args.map(shellQuote)].join(" ");
   const result = await execRaw(command, timeoutMs);
   if (result.timedOut) {
-    const error = new Error(`The command is still running on the device (no answer within ${Math.round(timeoutMs / 1000)}s).`);
+    const error = new Error(say("api.stillRunningShort", "The command is still running on the device (no answer within {seconds}s).", { seconds: Math.round(timeoutMs / 1000) }));
     error.timedOut = true;
     throw error;
   }
@@ -412,7 +438,7 @@ export function parseJobStatus(text) {
  * it yet.
  */
 export async function startDetached(scriptName, args = []) {
-  if (!ALLOWED_SCRIPTS.has(scriptName)) throw new Error("Unsupported backend script.");
+  if (!ALLOWED_SCRIPTS.has(scriptName)) throw new Error(say("api.scriptNotAllowed", "Unsupported backend script."));
   const dir = await resolveModuleDir();
   const root = await resolveStateRoot();
   const id = `w${Date.now().toString(36)}${Math.floor(Math.random() * 0xffffff).toString(36)}`;
@@ -420,63 +446,63 @@ export async function startDetached(scriptName, args = []) {
   const command = `setsid /system/bin/sh ${shellQuote(`${dir}/scripts/${scriptName}`)} ${args.map(shellQuote).join(" ")} >${shellQuote(log)} 2>&1 < /dev/null & echo ${id}`;
   const result = await execRaw(command);
   if (result.timedOut) {
-    const error = new Error("The detached start did not answer in time.");
+    const error = new Error(say("api.detachedTimeout", "The detached start did not answer in time."));
     error.timedOut = true;
     throw error;
   }
   if (result.errno !== 0) {
-    throw new Error((result.stderr || result.stdout || `Detached start failed (${result.errno}).`).trim());
+    throw new Error((result.stderr || result.stdout || say("api.detachedFailed", "Detached start failed ({errno}).", { errno: result.errno })).trim());
   }
   return { id, log };
 }
 
 export function assertRate(rate) {
   const value = String(rate ?? "").trim();
-  if (!/^[0-9]+(\.[0-9]+)?[kKmM]?$/.test(value)) throw new Error("Rate must look like 512, 512k or 1.5M.");
+  if (!/^[0-9]+(\.[0-9]+)?[kKmM]?$/.test(value)) throw new Error(say("api.rate", "Rate must look like 512, 512k or 1.5M."));
   return value;
 }
 
 export function assertDuration(text) {
   const value = String(text ?? "").trim();
-  if (!/^[0-9]+[smhdSMHD]?$/.test(value)) throw new Error("Duration must look like 30m, 2h or 1d.");
+  if (!/^[0-9]+[smhdSMHD]?$/.test(value)) throw new Error(say("api.duration", "Duration must look like 30m, 2h or 1d."));
   return value;
 }
 
 export function assertIPv4(ip) {
   const value = String(ip ?? "").trim();
-  if (!/^[0-9]{1,3}(\.[0-9]{1,3}){3}$/.test(value)) throw new Error("A valid IPv4 address is required.");
-  if (value.split(".").some(octet => Number(octet) > 255)) throw new Error("IPv4 address has an invalid octet.");
+  if (!/^[0-9]{1,3}(\.[0-9]{1,3}){3}$/.test(value)) throw new Error(say("api.ipv4", "A valid IPv4 address is required."));
+  if (value.split(".").some(octet => Number(octet) > 255)) throw new Error(say("api.ipv4Octet", "IPv4 address has an invalid octet."));
   return value;
 }
 
 // The quota helpers take a direction word, not a rate: only these two exist.
 export function assertDirection(value) {
   const text = String(value ?? "").trim().toLowerCase();
-  if (text !== "down" && text !== "up") throw new Error("Direction must be down or up.");
+  if (text !== "down" && text !== "up") throw new Error(say("api.direction", "Direction must be down or up."));
   return text;
 }
 
 export function assertInterface(iface) {
   const value = String(iface ?? "").trim();
-  if (value && !/^[A-Za-z0-9_.:-]+$/.test(value)) throw new Error("Invalid interface name.");
+  if (value && !/^[A-Za-z0-9_.:-]+$/.test(value)) throw new Error(say("api.interface", "Invalid interface name."));
   return value;
 }
 
 export function assertMAC(mac) {
   const value = String(mac ?? "").trim().toLowerCase();
-  if (!/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/.test(value)) throw new Error("A MAC address like aa:bb:cc:dd:ee:01 is required.");
+  if (!/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/.test(value)) throw new Error(say("api.mac", "A MAC address like aa:bb:cc:dd:ee:01 is required."));
   return value;
 }
 
 export function assertBytes(bytes) {
   const value = String(bytes ?? "").trim();
-  if (!/^[0-9]+$/.test(value)) throw new Error("Bytes must be a whole number (0 = unlimited).");
+  if (!/^[0-9]+$/.test(value)) throw new Error(say("api.bytes", "Bytes must be a whole number (0 = unlimited)."));
   return value;
 }
 
 export function assertPeriod(period) {
   const value = String(period ?? "").trim();
-  if (!["daily", "weekly", "monthly"].includes(value)) throw new Error("Period must be daily, weekly or monthly.");
+  if (!["daily", "weekly", "monthly"].includes(value)) throw new Error(say("api.period", "Period must be daily, weekly or monthly."));
   return value;
 }
 
@@ -516,7 +542,7 @@ export const api = {
   // webui_job.sh on the device.
   async startJob(scriptName, args = []) {
     if (!ALLOWED_SCRIPTS.has(scriptName) || scriptName === "webui_job.sh") {
-      throw new Error("Unsupported backend script.");
+      throw new Error(say("api.scriptNotAllowed", "Unsupported backend script."));
     }
     const id = `j${Date.now().toString(36)}${Math.floor(Math.random() * 0xffffff).toString(36)}`;
     return (await run("webui_job.sh", ["start", id, scriptName, ...args])).trim();
@@ -543,7 +569,7 @@ export const api = {
     return run("timers.sh", ["global", assertRate(rate), assertDuration(duration)]);
   },
   async applyDeviceFor(ip, rate, duration, action = "restore") {
-    if (!["restore", "remove"].includes(action)) throw new Error("Unsupported timer action.");
+    if (!["restore", "remove"].includes(action)) throw new Error(say("api.timerAction", "Unsupported timer action."));
     return run("timers.sh", ["device", assertIPv4(ip), assertRate(rate), assertDuration(duration), action]);
   },
   async softBlock(ip, duration = "") {
@@ -556,7 +582,7 @@ export const api = {
   },
   async proof(seconds = 10) {
     const n = Number(seconds);
-    if (!Number.isInteger(n) || n < 3 || n > 50) throw new Error("Seconds must be between 3 and 50.");
+    if (!Number.isInteger(n) || n < 3 || n > 50) throw new Error(say("api.seconds", "Seconds must be between 3 and 50."));
     // The measurement itself takes `n` seconds, so the bridge timeout is
     // the measurement plus a margin — a fixed 60 s would cut a 50 s proof
     // short on a slow bridge.
@@ -604,7 +630,7 @@ export const api = {
     return run("analytics.sh", ["status"]);
   },
   async analyticsHistory(format = "daily") {
-    if (!["daily", "raw"].includes(format)) throw new Error("Unsupported history format.");
+    if (!["daily", "raw"].includes(format)) throw new Error(say("api.historyFormat", "Unsupported history format."));
     return run("analytics.sh", ["history", format]);
   },
   async quotas() {
@@ -617,12 +643,12 @@ export const api = {
     return parseRecords(await run("quotas.sh", ["usage", assertMAC(mac)]));
   },
   async setQuota(mac, period, downBytes, upBytes, action, throttleKbps = "", cycleStartDay = "") {
-    if (!["throttle", "soft-block"].includes(action)) throw new Error("Quota action must be throttle or soft-block.");
-    if (action === "throttle" && !String(throttleKbps).trim()) throw new Error("Throttle rate is required for the throttle action.");
+    if (!["throttle", "soft-block"].includes(action)) throw new Error(say("api.quotaAction", "Quota action must be throttle or soft-block."));
+    if (action === "throttle" && !String(throttleKbps).trim()) throw new Error(say("api.throttleRequired", "Throttle rate is required for the throttle action."));
     let day = 1;
     if (String(cycleStartDay).trim()) {
       day = Number(cycleStartDay);
-      if (!Number.isInteger(day) || day < 1 || day > 31) throw new Error("Cycle start day must be 1-31.");
+      if (!Number.isInteger(day) || day < 1 || day > 31) throw new Error(say("api.cycleDay", "Cycle start day must be 1-31."));
     }
     const args = ["set", assertMAC(mac), assertPeriod(period), assertBytes(downBytes), assertBytes(upBytes), action,
       String(throttleKbps).trim() ? assertRate(throttleKbps) : "0", String(day)];
@@ -639,7 +665,7 @@ export const api = {
   },
   async logs(lines = 200) {
     const count = Number(lines);
-    if (!Number.isInteger(count) || count < 1 || count > 1000) throw new Error("Invalid log line count.");
+    if (!Number.isInteger(count) || count < 1 || count > 1000) throw new Error(say("api.logCount", "Invalid log line count."));
     // The log lives under the resolved state root, not a hardcoded
     // KernelSU path: on APatch/Magisk the old path silently showed
     // nothing.
@@ -653,7 +679,7 @@ export const api = {
   async doctor() {
     const result = await execRaw(`/system/bin/sh ${shellQuote(`${await resolveModuleDir()}/scripts/doctor.sh`)} 2>&1 || true`, TIMEOUT_DOCTOR_MS);
     if (result.timedOut) {
-      const error = new Error("Doctor is still running on the device (no answer within 120s). It may still complete — check again instead of re-running.");
+      const error = new Error(say("api.doctorRunning", "Doctor is still running on the device (no answer within 120s). It may still complete — check again instead of re-running."));
       error.timedOut = true;
       throw error;
     }
