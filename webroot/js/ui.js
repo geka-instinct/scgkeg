@@ -1733,6 +1733,10 @@ async function init() {
   applyToDom();
   paintPrefControls();
   bind();
+  // One root call answers every startup read. If it fails for any reason the
+  // reads below issue their own commands, which is exactly what the page did
+  // before the bundle existed.
+  try { await api.startup(); } catch (_) { /* fall back to the per-read path */ }
   // Report which root manager / bridge shape was found, not just "WebUI
   // unavailable": on APatch/MMRL the page used to fail without saying why.
   try {

@@ -1,0 +1,192 @@
+#!/system/bin/sh
+# SCGKEG — WebUI startup bundle (read-only)
+# Author: GEKA (@GEKA_EP)
+# Channel: https://t.me/SCGKEG
+#
+# The WebUI's first paint used to cost one root exec per read, sixteen on a
+# cold load. Each exec is a fresh su, and the bridge's exec() blocks the page's
+# JavaScript while it runs, which is the long hang when the page opens. This
+# script answers every startup read in ONE root call. It is read-only: no
+# section applies, removes or writes anything.
+#
+# Framing contract (parsed by webroot/js/api.js, pinned by
+# tests/test_webui_status.sh):
+#
+#   @@S <name> <status> <bytes>\n<payload bytes>\n
+#
+# The byte count is authoritative, so a payload may itself contain the marker
+# text and the parse still holds. <status> is that section's own exit code; 3
+# means skipped (the bundle budget ran out, or a read it depends on failed) and
+# 124 means it overran its own budget. Nothing here aborts on a failing
+# section: one broken read must cost one panel, never the page.
+#
+# Sections: meta, iface, capabilities, qos, devices, timers, kernel, offload,
+# connectivity, settings.
+#
+# Budgets: SCGKEG_WEBUI_SECTION_TIMEOUT (default 6s per read) and
+# SCGKEG_WEBUI_BUNDLE_TIMEOUT (default 20s for the whole bundle). The per-read
+# budget is what keeps a hung read from taking the first paint with it; the
+# bundle budget is what keeps the whole call from outlasting what the page
+# could afford before.
+
+set -u
+
+case "$0" in
+    */*) MODDIR=${0%/*} ;;
+    *) MODDIR=. ;;
+esac
+case "$MODDIR" in
+    */*) ROOTDIR=${MODDIR%/*} ;;
+    *) ROOTDIR=. ;;
+esac
+[ -n "${ROOTDIR:-}" ] || ROOTDIR=.
+SCRIPTS="$ROOTDIR/scripts"
+# The shell the reads run under: the device's own by default, overridable so
+# the suite can exercise this script on a host that has no /system/bin/sh.
+SH=${SCGKEG_SH:-/system/bin/sh}
+
+SECTION_TIMEOUT=${SCGKEG_WEBUI_SECTION_TIMEOUT:-6}
+BUNDLE_TIMEOUT=${SCGKEG_WEBUI_BUNDLE_TIMEOUT:-20}
+# The watchdog tick: a tenth of a second where the platform allows it, so a
+# fast read costs nothing and a hung one is caught promptly. Counting is done
+# in ticks so the budgets stay in whole seconds.
+if sleep 0.2 2>/dev/null; then
+    TICK=0.2
+    PER_SEC=5
+else
+    TICK=1
+    PER_SEC=1
+fi
+ELAPSED_TICKS=0
+
+WORK=$(mktemp -d 2>/dev/null || true)
+if [ -z "${WORK:-}" ]; then
+    WORK="/data/local/tmp/scgkeg-webui-$$"
+    mkdir -p "$WORK" 2>/dev/null || WORK=/data/local/tmp
+fi
+cleanup() { rm -rf "$WORK" 2>/dev/null; }
+trap cleanup EXIT INT TERM
+
+# The state root, resolved the same way the page and the shell side resolve it:
+# the first manager root that has a service log, else the KernelSU default.
+STATE_ROOT=""
+for _root in /data/adb/ksu/scgkeg /data/adb/ap/scgkeg /data/adb/magisk/scgkeg; do
+    if [ -f "$_root/log/service.log" ]; then
+        STATE_ROOT="$_root"
+        break
+    fi
+done
+[ -n "$STATE_ROOT" ] || STATE_ROOT=/data/adb/ksu/scgkeg
+
+case "$STATE_ROOT" in
+    /data/adb/ap/*) MANAGER=APatch ;;
+    /data/adb/magisk/*) MANAGER=Magisk ;;
+    *) MANAGER=KernelSU ;;
+esac
+
+# emit <name> <status> <file>: one framed section.
+emit() {
+    _name=$1
+    _status=$2
+    _file=$3
+    # wc pads its count with spaces; word splitting strips them without
+    # needing a bare `tr` in a pipe (the portability suite forbids one).
+    _bytes=$(wc -c < "$_file" 2>/dev/null)
+    set -- $_bytes
+    _bytes=${1:-0}
+    printf '@@S %s %s %s\n' "$_name" "$_status" "$_bytes"
+    cat "$_file" 2>/dev/null
+    printf '\n'
+}
+
+# capture <name> <command...>: run one read into $WORK/<name>.out with its own
+# budget, leaving its exit code in CAP_STATUS. A read that overruns is killed
+# and reports 124; a read the bundle no longer has time for reports 3.
+capture() {
+    _name=$1
+    shift
+    _out="$WORK/$_name.out"
+    : > "$_out"
+    if [ "$ELAPSED_TICKS" -ge "$((BUNDLE_TIMEOUT * PER_SEC))" ]; then
+        CAP_STATUS=3
+        return 3
+    fi
+    "$@" > "$_out" 2>&1 &
+    _pid=$!
+    _waited=0
+    while kill -0 "$_pid" 2>/dev/null; do
+        if [ "$_waited" -ge "$((SECTION_TIMEOUT * PER_SEC))" ] || [ "$ELAPSED_TICKS" -ge "$((BUNDLE_TIMEOUT * PER_SEC))" ]; then
+            kill "$_pid" 2>/dev/null
+            wait "$_pid" 2>/dev/null
+            ELAPSED_TICKS=$((ELAPSED_TICKS + _waited))
+            CAP_STATUS=124
+            return 124
+        fi
+        sleep "$TICK"
+        _waited=$((_waited + 1))
+    done
+    wait "$_pid" 2>/dev/null
+    CAP_STATUS=$?
+    ELAPSED_TICKS=$((ELAPSED_TICKS + _waited))
+    return "$CAP_STATUS"
+}
+
+# --- meta: what the page needs so it never probes for these again ----------
+: > "$WORK/meta.out"
+printf 'state_root=%s\n' "$STATE_ROOT" >> "$WORK/meta.out"
+printf 'module_dir=%s\n' "$ROOTDIR" >> "$WORK/meta.out"
+printf 'manager=%s\n' "$MANAGER" >> "$WORK/meta.out"
+emit meta 0 "$WORK/meta.out"
+
+# --- iface: the supervisor's cached interface, detect only as the fallback --
+capture iface "$SH" "$SCRIPTS/hotspot.sh" active
+if [ "$CAP_STATUS" -eq 0 ] && [ ! -s "$WORK/iface.out" ]; then
+    capture iface "$SH" "$SCRIPTS/hotspot.sh" detect
+fi
+IFACE=$(sed -n '1{s/[[:space:]]//g;p;}' "$WORK/iface.out" 2>/dev/null)
+emit iface "$CAP_STATUS" "$WORK/iface.out"
+
+# --- the rest, in the order the page asks for them ------------------------
+capture capabilities "$SH" "$SCRIPTS/qos_engine.sh" capabilities
+emit capabilities "$CAP_STATUS" "$WORK/capabilities.out"
+
+capture qos "$SH" "$SCRIPTS/qos_engine.sh" status
+emit qos "$CAP_STATUS" "$WORK/qos.out"
+
+capture devices "$SH" "$SCRIPTS/device_manager.sh" list
+emit devices "$CAP_STATUS" "$WORK/devices.out"
+
+capture timers "$SH" "$SCRIPTS/timers.sh" list
+emit timers "$CAP_STATUS" "$WORK/timers.out"
+
+# kernel state is per interface: with no interface there is nothing to read,
+# and saying so is not the same as failing.
+if [ -n "$IFACE" ]; then
+    capture kernel "$SH" "$SCRIPTS/qos_engine.sh" kernel-state "$IFACE"
+    emit kernel "$CAP_STATUS" "$WORK/kernel.out"
+else
+    : > "$WORK/kernel.out"
+    emit kernel 3 "$WORK/kernel.out"
+fi
+
+# offload answers with its exit code alone (0 = a restart is needed, 1 = not),
+# so the status is the answer here, not an error.
+capture offload "$SH" "$SCRIPTS/offload.sh" restart-needed
+emit offload "$CAP_STATUS" "$WORK/offload.out"
+
+capture connectivity "$SH" "$SCRIPTS/connectivity.sh" test
+emit connectivity "$CAP_STATUS" "$WORK/connectivity.out"
+
+# settings: both values the page reads at startup, one section. A missing key
+# is empty, which is what getSetting() returns today when the read fails.
+: > "$WORK/settings.out"
+SETTINGS_STATUS=0
+for _key in interval allow_replace_foreign; do
+    capture "settings-$_key" "$SH" "$SCRIPTS/database.sh" get settings "$_key"
+    [ "$CAP_STATUS" -eq 0 ] || SETTINGS_STATUS=$CAP_STATUS
+    _value=$(sed -n '1{s/\r//;p;}' "$WORK/settings-$_key.out" 2>/dev/null)
+    printf '%s=%s\n' "$_key" "$_value" >> "$WORK/settings.out"
+done
+emit settings "$SETTINGS_STATUS" "$WORK/settings.out"
+
+exit 0

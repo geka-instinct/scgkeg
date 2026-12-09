@@ -50,6 +50,10 @@ const MANAGER_DIRS = [
 const TIMEOUT_STATUS_MS = 60000;
 const TIMEOUT_DOCTOR_MS = 120000;
 const TIMEOUT_DIAG_MS = 180000;
+// One root call answers every startup read. Its own budget is far below the
+// sum of the per-call timeouts it replaces (each read used to get 60s), and
+// the aggregator inside it caps each read separately.
+const BOOTSTRAP_TIMEOUT_MS = 25000;
 
 let moduleDir = null;
 let bridgeInfo = null;
@@ -520,15 +524,150 @@ function parseKeyValues(text) {
   return out;
 }
 
+/* ---- startup bundle ------------------------------------------------------
+ * A cold load used to issue one root exec per read, sixteen of them on the
+ * reference device, and every exec is a fresh su that blocks the page's
+ * JavaScript while it runs: that is the long hang when the WebUI opens.
+ * startup() asks the bridge once and webui_status.sh answers every startup
+ * read inside that one call. Each read below takes its section from the
+ * bundle exactly once and falls back to its own exec on every later refresh,
+ * so the steady state is unchanged.
+ *
+ * The framing is length-prefixed: "@@S <name> <status> <bytes>\n" followed by
+ * exactly that many bytes of payload. The count is what makes a payload that
+ * happens to contain the marker text harmless, and it is why the parse slices
+ * bytes rather than characters: the payloads are UTF-8 and the dictionary is
+ * Arabic.
+ *
+ * Failure isolation is the design constraint. A section carries its own exit
+ * status, so a read that failed in the bundle throws here exactly as the
+ * per-call path would and only that panel degrades. If the bundle never
+ * arrives, no section is stored and every read does what it did before.
+ */
+const SECTION_PREFIX = "@@S ";
+const NO_MODULE_MARKER = "@@SCGKEG_NO_MODULE";
+
+let startupSections = null;
+let startupSettings = null;
+
+/* Parse the bundle. Returns {ok:true, sections} or {ok:false, reason}; never
+ * throws, because a malformed bundle must cost the page its shortcut, not its
+ * first paint. */
+export function parseBundle(text) {
+  const bytes = new TextEncoder().encode(String(text || ""));
+  const decoder = new TextDecoder();
+  const sections = new Map();
+  let pos = 0;
+  while (pos < bytes.length) {
+    if (bytes[pos] === 0x0a) { pos += 1; continue; }
+    const end = bytes.indexOf(0x0a, pos);
+    if (end < 0) return { ok: false, reason: "truncated section header" };
+    const header = decoder.decode(bytes.slice(pos, end));
+    pos = end + 1;
+    if (!header.startsWith(SECTION_PREFIX)) return { ok: false, reason: `unexpected line: ${header.slice(0, 40)}` };
+    const parts = header.slice(SECTION_PREFIX.length).split(" ");
+    if (parts.length !== 3) return { ok: false, reason: "malformed section header" };
+    const [name, statusText, lengthText] = parts;
+    const status = Number(statusText);
+    const length = Number(lengthText);
+    if (!Number.isInteger(status) || !Number.isInteger(length) || length < 0) {
+      return { ok: false, reason: "malformed section header" };
+    }
+    if (pos + length > bytes.length) return { ok: false, reason: `truncated payload for ${name}` };
+    const payload = decoder.decode(bytes.slice(pos, pos + length));
+    pos += length;
+    if (bytes[pos] === 0x0a) pos += 1;
+    sections.set(name, { status, text: payload });
+  }
+  if (!sections.has("meta")) return { ok: false, reason: "no meta section" };
+  return { ok: true, sections };
+}
+
+function takeSection(name) {
+  if (!startupSections) return null;
+  const section = startupSections.get(name);
+  if (!section) return null;
+  startupSections.delete(name);
+  return section;
+}
+
+// Mirrors run(): a non-zero section status is a failure, thrown with the same
+// message the per-call path would have produced.
+function takeRun(name) {
+  const section = takeSection(name);
+  if (!section) return null;
+  if (section.status !== 0) {
+    const message = String(section.text || "").trim()
+      || say("api.commandFailed", "Backend command failed ({errno}).", { errno: section.status });
+    const error = new Error(message);
+    error.errno = section.status;
+    throw error;
+  }
+  return section.text;
+}
+
+// Mirrors runStatus(): the exit code is data, not a failure.
+function takeRunStatus(name) {
+  const section = takeSection(name);
+  if (!section) return null;
+  return {
+    ok: section.status === 0,
+    code: section.status,
+    stdout: section.text,
+    stderr: section.status === 0 ? "" : section.text
+  };
+}
+
+/* Fetch the whole startup set in one root exec. Best effort by design: on any
+ * failure it returns {ok:false, reason} and every read falls back to its own
+ * exec, which is the page's behavior before this existed. Never throws. */
+export async function startup() {
+  startupSections = null;
+  startupSettings = null;
+  if (!bridge()) return { ok: false, reason: "no bridge" };
+  const candidates = MODULE_CANDIDATES.map(shellQuote).join(" ");
+  const command = `for d in ${candidates}; do if [ -f "$d/module.prop" ]; then /system/bin/sh "$d/scripts/webui_status.sh"; exit $?; fi; done; echo "${NO_MODULE_MARKER}"; exit 3`;
+  let result;
+  try {
+    result = await execRaw(command, BOOTSTRAP_TIMEOUT_MS);
+  } catch (error) {
+    return { ok: false, reason: error.message };
+  }
+  if (String(result.stdout || "").includes(NO_MODULE_MARKER)) {
+    return { ok: false, reason: say("api.filesMissing", "SCGKEG module files were not found on this device.") };
+  }
+  const parsed = parseBundle(result.stdout);
+  if (!parsed.ok) return { ok: false, reason: parsed.reason };
+  const meta = parseKeyValues(parsed.sections.get("meta").text);
+  if (meta.module_dir) moduleDir = meta.module_dir;
+  if (meta.state_root) stateRoot = meta.state_root;
+  if (meta.manager) managerLabel = meta.manager;
+  const settings = parsed.sections.get("settings");
+  if (settings) {
+    startupSettings = parseKeyValues(settings.text);
+    parsed.sections.delete("settings");
+  }
+  startupSections = parsed.sections;
+  return { ok: true, manager: meta.manager || "unknown", sections: [...parsed.sections.keys()] };
+}
+
 export const api = {
+  // Fill the section cache with one root exec; every read below consumes its
+  // own section once and then goes back to issuing its own command.
+  async startup() {
+    return startup();
+  },
   async capabilities() {
-    return parseKeyValues(await run("qos_engine.sh", ["capabilities"]));
+    const bundled = takeRun("capabilities");
+    return parseKeyValues(bundled !== null ? bundled : await run("qos_engine.sh", ["capabilities"]));
   },
   // The supervisor reconciles the interface every cycle and caches it in
   // run/active_iface. Reading that file is one `cat`; a full detect re-runs
   // the whole evidence scan (several `iw` and `ip route table all` calls)
   // and does not belong on every refresh. Detect is the cold-start fallback.
   async interfaceName() {
+    const bundled = takeSection("iface");
+    if (bundled) return bundled.status === 0 ? bundled.text.trim() : "";
     try {
       const cached = (await run("hotspot.sh", ["active"])).trim();
       if (cached) return cached;
@@ -557,7 +696,8 @@ export const api = {
     return run("hotspot.sh", ["status"]);
   },
   async qosStatus() {
-    return run("qos_engine.sh", ["status"]);
+    const bundled = takeRun("qos");
+    return bundled !== null ? bundled : run("qos_engine.sh", ["status"]);
   },
   async applyGlobal(rate, iface = "") {
     const args = ["apply-global", assertRate(rate)];
@@ -578,7 +718,8 @@ export const api = {
     return run("timers.sh", args);
   },
   async timers() {
-    return parseRecords(await run("timers.sh", ["list"]));
+    const bundled = takeRun("timers");
+    return parseRecords(bundled !== null ? bundled : await run("timers.sh", ["list"]));
   },
   async proof(seconds = 10) {
     const n = Number(seconds);
@@ -612,7 +753,8 @@ export const api = {
   },
   async devices({ refresh = false } = {}) {
     if (refresh) await run("device_manager.sh", ["refresh"]);
-    return parseRecords(await run("device_manager.sh", ["list"]));
+    const bundled = refresh ? null : takeRun("devices");
+    return parseRecords(bundled !== null ? bundled : await run("device_manager.sh", ["list"]));
   },
   async applyDevice(ip, rate, iface = "") {
     const args = ["apply", assertIPv4(ip), assertRate(rate)];
@@ -700,6 +842,8 @@ export const api = {
   // kernelState: what the kernel holds, per direction, and whether it can
   // honour the recorded rate. One line: "kept upload=in-place download=in-place".
   async kernelState(iface) {
+    const bundled = takeRunStatus("kernel");
+    if (bundled) return bundled;
     return runStatus("qos_engine.sh", ["kernel-state", assertInterface(iface)]);
   },
   async deviceCounters(iface) {
@@ -720,6 +864,8 @@ export const api = {
     return runStatus("quotas.sh", ["usage", assertMAC(mac)]);
   },
   async offloadRestartNeeded() {
+    const bundled = takeRunStatus("offload");
+    if (bundled) return bundled;
     return runStatus("offload.sh", ["restart-needed"]);
   },
   async hotspotClients() {
@@ -732,6 +878,8 @@ export const api = {
     return runStatus("discovery.sh", ["show"]);
   },
   async connectivity() {
+    const bundled = takeRunStatus("connectivity");
+    if (bundled) return bundled;
     return runStatus("connectivity.sh", ["test"]);
   },
   // Reads the scripts have always offered and the page never asked for. Each
@@ -772,6 +920,11 @@ export const api = {
     return run("database.sh", ["set", "settings", key, value]);
   },
   async getSetting(key) {
+    if (startupSettings && Object.prototype.hasOwnProperty.call(startupSettings, key)) {
+      const value = startupSettings[key];
+      delete startupSettings[key];
+      return String(value).trim();
+    }
     try {
       return (await run("database.sh", ["get", "settings", key])).trim();
     } catch (_) {
