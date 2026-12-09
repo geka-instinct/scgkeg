@@ -74,4 +74,20 @@ else
     esac
 fi
 
+# A section read that fails inside the startup bundle shows the page's own
+# lead-in in the reader's language, with the script's message kept underneath.
+# The Arabic lead-in must carry no Latin words: an English sentence on the
+# Arabic page at the moment something has gone wrong is the defect this key
+# exists to prevent.
+en_line=$(grep -c '"notice.sectionUnread"' "$PROJECT_ROOT/webroot/js/lang/en.js")
+ar_line=$(grep -c '"notice.sectionUnread"' "$PROJECT_ROOT/webroot/js/lang/ar.js")
+assert_eq "$en_line" "1" "the startup-read failure lead-in is in the English dictionary"
+assert_eq "$ar_line" "1" "the startup-read failure lead-in is in the Arabic dictionary"
+ar_text=$(sed -n 's/.*"notice\.sectionUnread": "\(.*\)",$/\1/p' "$PROJECT_ROOT/webroot/js/lang/ar.js")
+if printf '%s' "$ar_text" | grep -q '[A-Za-z]'; then
+    fail "the Arabic startup-read lead-in carries Latin words: $ar_text"
+else
+    pass "the Arabic startup-read lead-in carries no Latin words"
+fi
+
 finish

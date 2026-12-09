@@ -571,10 +571,16 @@ function takeRun(name) {
   const section = takeSection(name);
   if (!section) return null;
   if (section.status !== 0) {
-    const message = String(section.text || "").trim()
-      || say("api.commandFailed", "Backend command failed ({errno}).", { errno: section.status });
-    const error = new Error(message);
+    // The script's own message is data, not the page's words: it travels
+    // verbatim as the technical detail. The sentence the page puts around it
+    // is the page's and lives in the dictionary, because api.js has no
+    // translator (and must not grow one).
+    const detail = String(section.text || "").trim();
+    const error = new Error(detail || `exit ${section.status}`);
     error.errno = section.status;
+    error.section = name;
+    error.sectionReadFailed = true;
+    error.detail = detail;
     throw error;
   }
   return section.text;
@@ -608,7 +614,7 @@ export async function startup() {
     return { ok: false, reason: error.message };
   }
   if (String(result.stdout || "").includes(NO_MODULE_MARKER)) {
-    return { ok: false, reason: say("api.filesMissing", "SCGKEG module files were not found on this device.") };
+    return { ok: false, reason: "SCGKEG module files were not found on this device.", code: "no-module" };
   }
   const parsed = parseBundle(result.stdout);
   if (!parsed.ok) return { ok: false, reason: parsed.reason };

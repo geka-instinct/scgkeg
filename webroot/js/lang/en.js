@@ -327,6 +327,7 @@ export default {
   // --- warnings and notices -------------------------------------------
   "warn.noTc": "No tc binary found: bandwidth limits cannot be applied on this device.",
   "warn.busyboxTc": "Only BusyBox tc is available: the global limit works, per-device shaping needs iproute2 tc in bin/tc.",
+  "notice.sectionUnread": "This panel could not be read on the device. The script said:",
   "notice.globalCleared": "Global limit cleared.",
   "notice.uploadCleared": "Upload limit cleared.",
   "notice.allDevicesCleared": "All device limits cleared.",
