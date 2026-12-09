@@ -239,6 +239,20 @@ function install(bundleText) {
   check(shell.seen.length <= 5, "degraded: a failed section does not trigger a retry storm");
 }
 
+// ---- fixture 3b: a section that fails with no output at all ------------
+// The case that was broken before the marker existed: the old code built its
+// message from the section text and threw a bare Error, so this path produced
+// a notice with no words the page could translate.
+{
+  const shell = install(bundle({ qos: { status: 1, payload: "" } }));
+  const { raw } = await runStartupSequence();
+  const qosFailure = (raw.find(entry => entry.name === "qosStatus") || {}).error;
+  console.log(`\n[silent-failure] root execs: ${shell.seen.length}`);
+  check(qosFailure && qosFailure.sectionReadFailed === true, "silent failure: still marked as a section read failure");
+  eq(qosFailure && qosFailure.detail, "", "silent failure: there is no script message to show");
+  eq(qosFailure && qosFailure.message, "exit 1", "silent failure: the error carries the exit code, not an empty message");
+}
+
 // ---- fixture 4: a malformed bundle -------------------------------------
 // Garbage from the bridge must cost the shortcut, never the page.
 {
