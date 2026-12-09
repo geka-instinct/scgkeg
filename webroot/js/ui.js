@@ -31,7 +31,9 @@ function noticeError(error) {
   // message stays verbatim underneath as the technical detail, so a reader in
   // either language sees a sentence they can understand before the raw text.
   if (error && error.sectionReadFailed) {
-    const lead = t("notice.sectionUnread");
+    // With no script message there is nothing to introduce, so the page says
+    // the plain sentence instead of ending on a colon with nothing after it.
+    const lead = t(error.detail ? "notice.sectionUnread" : "notice.sectionUnreadPlain");
     notice(error.detail ? `${lead}\n${error.detail}` : lead, "error");
     return;
   }
