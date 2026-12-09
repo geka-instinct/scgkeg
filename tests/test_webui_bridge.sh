@@ -86,6 +86,19 @@ grep -q 'tc_available === "1"' "$PROJECT_ROOT/webroot/js/ui.js" \
     else
         pass "node startup harness passes (one root call, section isolation, framing)"
     fi
+    # The join between the error marker and the sentence: ui.js runs against a
+    # stub DOM here, because the marker and the dictionaries can both be right
+    # while the page still prints a lead-in with nothing after it.
+    notice_out=$(node "$PROJECT_ROOT/tests/webui_notice_test.mjs" "$PROJECT_ROOT" 2>&1)
+    notice_rc=$?
+    printf '%s\n' "$notice_out"
+    if [ "$notice_rc" -ne 0 ]; then
+        fail "node notice harness failed (exit $notice_rc)"
+    elif printf '%s\n' "$notice_out" | grep -q '^FAIL:'; then
+        fail "node notice harness reported failures"
+    else
+        pass "node notice harness passes (plain sentence, script line verbatim, both languages)"
+    fi
 else
     # A skip is only acceptable on a developer machine. In CI a missing node
     # must fail the build: a green run that tested nothing is the same failure
