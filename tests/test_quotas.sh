@@ -65,12 +65,37 @@ ymd_offset() {
         }'
 }
 
+# The ISO weekday of DATE (1 = Monday .. 7 = Sunday), by the same civil
+# arithmetic. The fixtures and the script have to read the same clock:
+# quotas.sh derives the weekly period from the UTC day, so a bare `date +%u`
+# (local) disagrees with it for the hours after midnight east of UTC, and the
+# seeded rows then land in a different week than the one being measured.
+ymd_weekday() {
+    awk -v d="$1" '
+        function days_from_civil(y, m, day,    era, yoe, mp, doy, doe) {
+            if (m <= 2) y--
+            era = int((y >= 0 ? y : y - 399) / 400)
+            yoe = y - era * 400
+            mp = (m > 2) ? m - 3 : m + 9
+            doy = int((153 * mp + 2) / 5) + day - 1
+            doe = yoe * 365 + int(yoe / 4) - int(yoe / 100) + doy
+            return era * 146097 + doe - 719468
+        }
+        BEGIN {
+            n = split(d, p, "-")
+            print ((days_from_civil(p[1], p[2], p[3]) + 3) % 7 + 1)
+        }'
+}
+
 # --- fixture generator pinned to known dates ------------------------------
 assert_eq "$(ymd_offset 2026-12-04 -1)" "2026-12-03" "ymd_offset crosses a day"
 assert_eq "$(ymd_offset 2026-03-01 -1)" "2026-02-28" "ymd_offset handles a short month"
 assert_eq "$(ymd_offset 2024-03-01 -1)" "2024-02-29" "ymd_offset handles a leap year"
 assert_eq "$(ymd_offset 2026-01-01 -1)" "2025-12-31" "ymd_offset crosses a year"
 assert_eq "$(ymd_offset 2026-12-04 7)" "2026-12-11" "ymd_offset moves forward"
+assert_eq "$(ymd_weekday 2026-12-07)" "1" "ymd_weekday knows a Monday"
+assert_eq "$(ymd_weekday 2026-12-06)" "7" "ymd_weekday knows a Sunday"
+assert_eq "$(ymd_weekday 2026-12-10)" "4" "ymd_weekday knows a Thursday"
 
 YESTERDAY=$(ymd_offset "$TODAY" -1)
 TWO_DAYS_AGO=$(ymd_offset "$TODAY" -2)
@@ -292,9 +317,14 @@ assert_contains "$(cat "$D/qos.devices")" "$IP2|1|1:100|wlan1" "soft-block recor
 
 # --- weekly and monthly windows -------------------------------------------
 reset_state
-WEEKDAY=$(date +%u)
+WEEKDAY=$(ymd_weekday "$TODAY")
 MONDAY=$(ymd_offset "$TODAY" $((1 - WEEKDAY)))
 SUNDAY_BEFORE=$(ymd_offset "$MONDAY" -1)
+# The guard: the day the fixtures treat as Monday has to be a Monday, or the
+# two windows below measure different weeks and the failure looks like a
+# quota bug rather than a date bug.
+assert_eq "$(ymd_weekday "$MONDAY")" "1" "the weekly fixture week starts on a Monday"
+assert_eq "$(ymd_offset "$MONDAY" 1)" "$(ymd_offset "$TODAY" $((2 - WEEKDAY)))" "the weekly fixture week advances one day at a time"
 run_script quotas.sh set "$MAC1" weekly 1000000 0 throttle 128 1 >/dev/null
 printf '%s|%s|700000|0|0\n%s|%s|200000|0|0\n%s|%s|100000|0|0\n' "$SUNDAY_BEFORE" "$MAC1" "$MONDAY" "$MAC1" "$TODAY" "$MAC1" > "$D/analytics.devices"
 assert_contains "$(run_script quotas.sh usage "$MAC1")" "$MAC1|weekly|300000|1000000|30|0|0|0|0|throttle" "weekly usage counts Monday..today only"
