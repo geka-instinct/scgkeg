@@ -329,6 +329,7 @@ export default {
   // --- warnings and notices -------------------------------------------
   "warn.noTc": "مفيش ملف tc: حدود السرعة مش هتتطبق على الجهاز ده.",
   "warn.busyboxTc": "tc اللي من BusyBox بس: الحد العام شغال، أما تحديد سرعة كل جهاز فمحتاج iproute2 tc في bin/tc.",
+  "notice.sectionUnread": "البطاقة دي ما اتقريتش من الجهاز. رد السكربت:",
   "notice.globalCleared": "الحد العام اتشال.",
   "notice.uploadCleared": "حد الرفع اتشال.",
   "notice.allDevicesCleared": "حدود كل الأجهزة اتشالت.",

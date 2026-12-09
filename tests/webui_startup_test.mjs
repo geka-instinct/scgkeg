@@ -163,11 +163,12 @@ async function runStartupSequence() {
     ["getSetting.allow_replace_foreign", () => api.getSetting("allow_replace_foreign")]
   ];
   const errors = [];
+  const raw = [];
   const values = {};
   for (const [name, fn] of steps) {
-    try { values[name] = await fn(); } catch (error) { errors.push(`${name}: ${error.message}`); }
+    try { values[name] = await fn(); } catch (error) { errors.push(`${name}: ${error.message}`); raw.push({ name, error }); }
   }
-  return { errors, values };
+  return { errors, raw, values };
 }
 
 function install(bundleText) {
@@ -219,8 +220,14 @@ function install(bundleText) {
 // other panels must still have their data.
 {
   const shell = install(bundle({ qos: { status: 1, payload: "qos_engine: no such device\n" } }));
-  const { errors, values } = await runStartupSequence();
+  const { errors, raw, values } = await runStartupSequence();
   console.log(`\n[degraded] root execs: ${shell.seen.length}`);
+  // The failure is data the page wraps in its own translated sentence: the
+  // script's message stays verbatim as the detail, and api.js carries no prose.
+  const qosFailure = (raw.find(entry => entry.name === "qosStatus") || {}).error;
+  check(qosFailure && qosFailure.sectionReadFailed === true, "degraded: the failure is marked as a section read failure");
+  eq(qosFailure && qosFailure.section, "qos", "degraded: the failure names the section that failed");
+  eq(qosFailure && qosFailure.detail, "qos_engine: no such device", "degraded: the script's own message is kept as the detail");
   eq(errors.length, 1, "degraded: exactly one read fails");
   check(errors[0].startsWith("qosStatus: "), "degraded: the failing read is the one whose section failed", errors[0] || "");
   check(errors[0].includes("no such device"), "degraded: the failure carries the section's own message", errors[0] || "");

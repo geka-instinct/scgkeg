@@ -26,6 +26,15 @@ function notice(message, kind = "") {
 }
 
 function noticeError(error) {
+  // A startup section that failed inside the bundle carries the script's own
+  // message. The lead-in is the page's words and is translated; the script's
+  // message stays verbatim underneath as the technical detail, so a reader in
+  // either language sees a sentence they can understand before the raw text.
+  if (error && error.sectionReadFailed) {
+    const lead = t("notice.sectionUnread");
+    notice(error.detail ? `${lead}\n${error.detail}` : lead, "error");
+    return;
+  }
   // A timeout is a "still running" state, not a failure: neutral styling
   // so the user does not read it as "the command failed".
   notice(error.message, error && error.timedOut ? "" : "error");
