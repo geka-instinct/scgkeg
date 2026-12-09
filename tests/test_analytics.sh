@@ -310,9 +310,9 @@ else
     fail "daily retention outlives the longest monthly quota window (got ${retention_daily:-<none>})"
 fi
 set_fake_today 2026-12-31
-printf '2026-12-01|%s|500|50|0\n' "$MAC_A" > "$STATE/data/analytics.devices"
+printf '2026-11-30|%s|500|50|0\n' "$MAC_A" > "$STATE/data/analytics.devices"
 run_script analytics.sh prune >/dev/null 2>&1
-assert_contains "$(cat "$STATE/data/analytics.devices")" "2026-12-01" "a row 31 days old survives prune, so a monthly total is exact"
+assert_contains "$(cat "$STATE/data/analytics.devices")" "2026-11-30" "a row 31 days old survives prune, so a monthly total is exact"
 printf '2026-09-01|%s|1|1|0\n' "$MAC_A" >> "$STATE/data/analytics.devices"
 run_script analytics.sh prune >/dev/null 2>&1
 assert_not_contains "$(cat "$STATE/data/analytics.devices")" "2026-09-01" "prune still drops rows past the window"

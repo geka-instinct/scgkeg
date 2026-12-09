@@ -67,6 +67,20 @@ RETENTION_RAW=86400
 # figure could read low with nothing to show for it. 62 days covers the
 # current window and the previous one (docs/ARCHITECTURE.md V2-C), so the
 # monthly total is exact and the previous month stays readable.
+#
+# Lowering this number fails six assertions in tests/test_analytics.sh, and
+# the comment says so because they are a file away from here:
+#   - "daily retention outlives the longest monthly quota window" reads this
+#     value and requires at least 32 days;
+#   - "a row 31 days old survives prune, so a monthly total is exact" writes a
+#     row dated 31 days before the faked today and requires prune to keep it.
+#     Prune keeps a row whose day is on or after the cutoff, so a 30-day
+#     window drops that row;
+#   - the weekly view derives its own cutoff from this same value, so "row
+#     exactly at the retention cutoff is included" and the three weekly
+#     assertions that carry that week's row fail with it: the Monday-start
+#     aggregation and the two MAC filters.
+# Change the tests deliberately or not at all.
 RETENTION_DAILY=5356800
 PRUNE_INTERVAL=3600
 
