@@ -90,4 +90,23 @@ else
     pass "the Arabic startup-read lead-in carries no Latin words"
 fi
 
+
+# A failure with no script message has nothing to introduce: the page must
+# fall back to the plain sentence, not leave a colon with nothing after it.
+en_plain=$(grep -c '"notice.sectionUnreadPlain"' "$PROJECT_ROOT/webroot/js/lang/en.js")
+ar_plain=$(grep -c '"notice.sectionUnreadPlain"' "$PROJECT_ROOT/webroot/js/lang/ar.js")
+assert_eq "$en_plain" "1" "the silent-failure sentence is in the English dictionary"
+assert_eq "$ar_plain" "1" "the silent-failure sentence is in the Arabic dictionary"
+ar_plain_text=$(sed -n 's/.*"notice\.sectionUnreadPlain": "\(.*\)",$/\1/p' "$PROJECT_ROOT/webroot/js/lang/ar.js")
+if printf '%s' "$ar_plain_text" | grep -q '[A-Za-z]'; then
+    fail "the Arabic silent-failure sentence carries Latin words: $ar_plain_text"
+else
+    pass "the Arabic silent-failure sentence carries no Latin words"
+fi
+if printf '%s' "$ar_plain_text" | grep -q ':$'; then
+    fail "the silent-failure sentence ends on a colon with no message to follow"
+else
+    pass "the silent-failure sentence stands on its own"
+fi
+
 finish
