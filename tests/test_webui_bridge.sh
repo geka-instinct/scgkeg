@@ -73,6 +73,19 @@ grep -q 'tc_available === "1"' "$PROJECT_ROOT/webroot/js/ui.js" \
     else
         pass "node bridge harness passes (all return shapes, probe, timeout, setsid, state root)"
     fi
+    # The cold-load cost: one root call answers every startup read, and a
+    # failing section costs one panel rather than the first paint. The count in
+    # this harness is where the before/after number comes from.
+    startup_out=$(node "$PROJECT_ROOT/tests/webui_startup_test.mjs" "$PROJECT_ROOT" 2>&1)
+    startup_rc=$?
+    printf '%s\n' "$startup_out"
+    if [ "$startup_rc" -ne 0 ]; then
+        fail "node startup harness failed (exit $startup_rc)"
+    elif printf '%s\n' "$startup_out" | grep -q '^FAIL:'; then
+        fail "node startup harness reported failures"
+    else
+        pass "node startup harness passes (one root call, section isolation, framing)"
+    fi
 else
     # A skip is only acceptable on a developer machine. In CI a missing node
     # must fail the build: a green run that tested nothing is the same failure
