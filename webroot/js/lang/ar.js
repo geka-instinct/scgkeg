@@ -361,9 +361,9 @@ export default {
   "job.failedStatus": "فشل: {label} ({status}).",
   "job.timedOut": "وقت {label} خلص بعد {seconds} ث.",
   // --- رسائل عميل الـ API ---------------------------------------------
-  "bridge.missing": "مالقيناش WebUI bridge (window.ksu مش موجود). افتح الصفحة من زرار WebUI في المدير، والأوامر من الـ shell/CLI لسه شغالة.",
-  "bridge.unknown": "WebUI bridge مش معروف (شكل النداء: {callForm}، شكل الرد: {returnShape}). الجسر رد، بس مش اتأكدنا إزاي بيقول إن الأمر فشل، فالصفحة بترفض تشغّل أوامر بدل ما تبلغك بنتيجة غلط. الـ shell/CLI لسه شغال.",
-  "api.noAnswer": "الـ WebUI bridge مردش في الوقت المحدد.",
+  "bridge.missing": "مافيش اتصال بالـ WebUI (window.ksu مش موجود). افتح الصفحة من زر WebUI في المدير، والـ shell/CLI لسه شغال.",
+  "bridge.unknown": "اتصال الـ WebUI مش معروف (شكل النداء: {callForm}، شكل الرد: {returnShape}). الاتصال رد، بس مش اتأكدنا إزاي بيقول إن الأمر فشل، فالصفحة بترفض تشغّل أوامر بدل ما تبلغك بنتيجة غلط. والـ shell/CLI لسه شغال.",
+  "api.noAnswer": "اتصال الـ WebUI مردش في الوقت المحدد.",
   "api.filesMissing": "ملفات موديول SCGKEG مش موجودة على الجهاز ده.",
   "api.scriptNotAllowed": "السكربت ده مش مدعوم.",
   "api.stillRunning": "الأمر لسه شغال على الجهاز (مفيش رد في {seconds} ثانية). ممكن يخلص، فشوف الحالة تاني بدل ما تعيد الإرسال.",
