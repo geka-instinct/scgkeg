@@ -431,10 +431,9 @@ resetBridgeState();
     contains(uiSource, 'runJob(t("job.cancellingGlobalTimer"), "timers.sh", ["cancel", "global"])',
       "the dashboard can cancel the global timer");
     contains(pageHtml, 'id="cancelGlobalTimer"', "the global timer cancel is in the page");
-    contains(uiSource, 'await api.devices({ refresh: false })',
-      "the device page re-reads its row instead of trusting the one that opened it");
-    contains(uiSource, 'candidate.mac === currentDevice.mac',
-      "the re-read matches the device by MAC");
+    // The re-read and its MAC match are covered behaviourally in section 11b.
+    // A grep for the call passes whether or not the code acts on the answer,
+    // which is how a stale identity survived a green suite once already.
 
     // --- maintenance is printed, never dispatched -------------------------
     contains(pageHtml, 'id="maintenanceList"', "index.html has the maintenance list");
@@ -508,6 +507,122 @@ resetBridgeState();
     eq(serviceHealthState("wlan0", { tc_available: 1 }, running), "needsAttention", "numeric tc flag is not strictly 1");
     eq(serviceHealthState("wlan0", tc0, stopped), "needsAttention", "tc beats supervisor when both are bad");
     eq(serviceHealthState("", tc1, stopped), "needsAttention", "no interface beats supervisor");
+  } finally {
+    rmSync(uiWork, { recursive: true, force: true });
+  }
+}
+
+// --- 11b. the device page follows its row (behavioural) ----------------
+// Drives the real openDevice / refreshDeviceDetail from ui.js against a fake
+// api. Two things have to hold: the identity half follows a row that changed
+// under the MAC, and a device that dropped off the list takes the notFound
+// path instead of keeping the IP it had when the page opened. The text greps
+// this replaces passed whether or not the code acted on what it read.
+function makeStubDom() {
+  const elements = new Map();
+  const makeElement = tag => ({
+    tagName: String(tag).toUpperCase(),
+    id: "", className: "", textContent: "", value: "", checked: false,
+    disabled: false, hidden: false, placeholder: "", type: "", title: "",
+    children: [], dataset: {}, style: {},
+    classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+    appendChild(child) { this.children.push(child); return child; },
+    append(...kids) { for (const kid of kids) this.children.push(kid); },
+    replaceChildren(...kids) { this.children = [...kids]; },
+    insertBefore(child) { this.children.push(child); return child; },
+    setAttribute(name, value) { this[name] = value; },
+    getAttribute(name) { return this[name] === undefined ? null : this[name]; },
+    removeAttribute(name) { delete this[name]; },
+    addEventListener() {}, removeEventListener() {},
+    querySelector() { return null; }, querySelectorAll() { return []; },
+    closest() { return null; }, focus() {}, remove() {},
+    getContext: () => ({
+      clearRect() {}, fillRect() {}, beginPath() {}, moveTo() {}, lineTo() {},
+      stroke() {}, fill() {}, fillText() {}, setLineDash() {}, arc() {}, closePath() {},
+      measureText: () => ({ width: 0 }),
+      createLinearGradient: () => ({ addColorStop() {} }),
+      set fillStyle(_) {}, set strokeStyle(_) {}, set lineWidth(_) {},
+      set font(_) {}, set textAlign(_) {}, set textBaseline(_) {}
+    }),
+    getBoundingClientRect: () => ({ width: 320, height: 120, top: 0, left: 0 })
+  });
+  const document = {
+    documentElement: makeElement("html"),
+    body: makeElement("body"),
+    getElementById(id) {
+      if (!elements.has(id)) {
+        const element = makeElement("div");
+        element.id = id;
+        elements.set(id, element);
+      }
+      return elements.get(id);
+    },
+    createElement: tag => makeElement(tag),
+    createTextNode: text => ({ textContent: String(text), children: [] }),
+    querySelectorAll: () => [],
+    querySelector: () => null,
+    addEventListener() {}, removeEventListener() {}
+  };
+  const textOf = id => {
+    const walk = element => `${element.textContent || ""} ${(element.children || []).map(walk).join(" ")}`;
+    return walk(document.getElementById(id)).replace(/\s+/g, " ").trim();
+  };
+  return { document, textOf };
+}
+
+{
+  const uiWork = mkdtempSync(join(tmpdir(), "scgkeg-ui-device-"));
+  try {
+    cpSync(join(projectRoot, "webroot/js"), join(uiWork, "js"), { recursive: true });
+    writeFileSync(join(uiWork, "package.json"), JSON.stringify({ type: "module" }));
+    // Replace the bridge client with one that answers from test state, so the
+    // page's own code runs unchanged and nothing reaches a device.
+    writeFileSync(join(uiWork, "js/api.js"), `
+const state = () => globalThis.__fakeApiState;
+const ok = stdout => ({ ok: true, stdout, code: 0 });
+export function assertRate(value) { return String(value); }
+export function assertDuration(value) { return String(value); }
+export function parseJobStatus(value) { return value; }
+const stubbed = async () => ({ ok: false, stdout: "", code: 1 });
+const base = {
+  bridgeInfo: async () => ({ ok: true, manager: "KernelSU", callForm: "callback", returnShape: "object" }),
+  capabilities: async () => ({}),
+  status: async () => ok("Interface: wlan0\\nMode: devices-only\\n"),
+  devices: async () => state().rows,
+  timers: async () => [],
+  kernelState: async () => ok(""),
+  quotaActiveRate: async () => ({ ok: false, stdout: "", code: 1 }),
+  quotaBaseRate: async () => ({ ok: false, stdout: "", code: 1 }),
+  getSetting: async () => ""
+};
+export default new Proxy(base, { get: (target, prop) => (prop in target ? target[prop] : stubbed) });
+`);
+    globalThis.getComputedStyle = () => ({ getPropertyValue: () => "" });
+    if (typeof globalThis.addEventListener !== "function") globalThis.addEventListener = () => {};
+    if (typeof globalThis.removeEventListener !== "function") globalThis.removeEventListener = () => {};
+    const dom = makeStubDom();
+    globalThis.document = dom.document;
+    const header = ["id", "ip", "mac", "state", "iface", "policy", "quota", "lastSeen", "timer", "vendor", "name", "badge"];
+    globalThis.__fakeApiState = {
+      rows: [header, ["7", "192.168.1.5", "aa:bb:cc:dd:ee:07", "online", "wlan0", "none", "", "1700000000", "-", "Apple", "phone", ""]]
+    };
+    const uiDevice = await import(pathToFileURL(join(uiWork, "js/ui.js")).href);
+    await uiDevice.openDevice(uiDevice.normalizeDevice(globalThis.__fakeApiState.rows[1]));
+    contains(dom.textOf("deviceBody"), "192.168.1.5", "device page: the row it opened with is drawn");
+
+    // The IP moves under the MAC while the page is open.
+    globalThis.__fakeApiState.rows[1] = ["7", "192.168.1.9", "aa:bb:cc:dd:ee:07", "online", "wlan0", "none", "", "1700000060", "-", "Apple", "phone", ""];
+    await uiDevice.refreshDeviceDetail();
+    const redrawn = dom.textOf("deviceBody");
+    contains(redrawn, "192.168.1.9", "re-read: the identity half follows a changed row");
+    check(!redrawn.includes("192.168.1.5"), "re-read: the old IP is gone from the page", redrawn.slice(0, 200));
+
+    // The device leaves the list entirely.
+    globalThis.__fakeApiState.rows = [header, ["8", "192.168.1.20", "aa:bb:cc:dd:ee:08", "online", "wlan0", "none", "", "1700000060", "-", "Apple", "other", ""]];
+    await uiDevice.refreshDeviceDetail();
+    contains(dom.textOf("deviceTitle"), "no longer in the list", "gone: the title says the device left the list");
+    check(!dom.textOf("deviceBody").includes("192.168.1.9"), "gone: the stale IP is not left on the page");
+    contains(dom.textOf("notice"), "no longer in the list", "gone: the notice says why the page is empty");
   } finally {
     rmSync(uiWork, { recursive: true, force: true });
   }

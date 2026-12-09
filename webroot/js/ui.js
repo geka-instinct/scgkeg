@@ -1055,18 +1055,30 @@ function devicePage(record) {
   body.appendChild(live);
 }
 
-async function openDevice(record) {
+export async function openDevice(record) {
   currentDevice = record;
   devicePage(record);
   activateTab("device");
   await refreshDeviceDetail();
 }
 
+// The device we opened is no longer in the list. Both halves have to go: the
+// bug this covers was an identity half that kept drawing the IP the device had
+// when the page opened, after the backend had stopped reporting it at all.
+function deviceGone() {
+  currentDevice = null;
+  const body = $("deviceBody");
+  if (body) body.replaceChildren();
+  const title = $("deviceTitle");
+  if (title) title.textContent = t("device.notFound");
+  notice(t("device.notFound"), "");
+}
+
 // The live half of the detail page: what the backend reports now, for this
 // device. Every block says where its number came from, and anything the
 // backend does not report per device stays unknown rather than borrowed from
 // an interface-wide reading.
-async function refreshDeviceDetail() {
+export async function refreshDeviceDetail() {
   if (!currentDevice) return;
   // Re-read the row before drawing: the IP can change under a MAC while the
   // page is open, and the identity half must not be older than the live half.
@@ -1074,7 +1086,14 @@ async function refreshDeviceDetail() {
     const rows = await api.devices({ refresh: false });
     const fresh = rows.slice(1).map(normalizeDevice)
       .find(candidate => candidate.mac && candidate.mac === currentDevice.mac);
-    if (fresh && JSON.stringify(fresh) !== JSON.stringify(currentDevice)) {
+    // No row for this MAC means the device left the list, and the page has
+    // nothing left to vouch for. A failed read is a different thing and is
+    // handled below: that one keeps the row we opened with.
+    if (!fresh) {
+      deviceGone();
+      return;
+    }
+    if (JSON.stringify(fresh) !== JSON.stringify(currentDevice)) {
       currentDevice = fresh;
       devicePage(fresh);
     }
