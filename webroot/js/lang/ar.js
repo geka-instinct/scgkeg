@@ -33,7 +33,7 @@ export default {
   // --- header and navigation ------------------------------------------
   "app.title": "مركز تحكم SCGKEG",
   "app.subtitle": "التحكم في حركة بيانات نقطة الاتصال · GEKA",
-  "app.channel": "قناة تيليجرام",
+  "app.channel": "قناة تليجرام",
   "nav.sections": "الأقسام",
   "tab.dashboard": "اللوحة",
   "tab.devices": "الأجهزة",

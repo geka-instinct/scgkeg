@@ -1,11 +1,32 @@
 # Changelog
 
-## Unreleased
+## v1.5.0 (2026-12-09)
+
+### Added
+
+- **A new WebUI, rebuilt from scratch.** The page is a translation layer over the same scripts the shell commands call, so a value shown here is a value the module printed. It adds a display page with language, theme (dark, light, AMOLED) and a reduced-effects switch, all kept in the app's browser storage and touching no module setting; a tab bar that does not reflow when a label changes length; a per-device page built from one shared record, with the device's policy, kernel state, quota and traffic in one place, kept when the row is re-read; quota actions (apply, grant, clear) run through the allowlisted `webui_job.sh` path; a reads card that surfaces the state commands the scripts already had; maintenance entries that print the exact command with a copy button instead of running it; and the raw command output folded into Diagnostics.
+
+- **Words the scripts print are translated, identifiers are not.** Enum values that are words (`generic`, `permissive`, kernel verdicts) go through the dictionary; identifiers and tokens (`MAC`, `KernelSU`, `tc`, `htb`, device names, rates) stay verbatim, and an unknown word shows raw rather than being guessed. Text is never used as logic: state codes are compared and translated only at render, so a translated label cannot change a decision.
+
+- **Fail open now sits behind a dialog that has to be read.** The button no longer performs the action on one tap; the dialog says what stops being enforced until a policy is applied again.
 
 ### Fixed
 
 - **A monthly quota total can no longer read low because its oldest day was pruned.** `quotas.sh` sums a device's per-device daily rows over the quota's window, and the longest window is a monthly one: cycle day 1 through the 31st is 31 days. `analytics.sh` pruned those rows at 30 days, so for a monthly quota with an early cycle day the first day of the window was already gone and the usage figure came out short with nothing to indicate it. Retention is now 62 days, which covers the current window and the previous month (the V2-C target in `docs/ARCHITECTURE.md`). `tests/test_analytics.sh` fails if retention ever drops below the longest monthly window again, and asserts by behaviour that a row 31 days old survives `prune`.
 
+- **The weekly per-device read sends the device's MAC, not the day count.** The weekly usage read was passing the wrong argument, so the figure for a week was not that device's.
+
+- **The quota hint pointed at a tab that no longer exists.** It told the reader per-device usage is printed in the Raw tab, which was folded into Diagnostics; it now names the raw output fold inside Diagnostics, in both languages.
+
+- **The quota fields say what they take.** Each quota field carries its unit in the label, the MB value is converted to the bytes `quotas.sh` expects once, and the note says plainly that the engine has no full block: the choice is a throttle to a rate, or a throttle to 1 kbit/s.
+
+- **The device page and the timer.** Cancelling a timer is an action on the page, and the device page re-reads its own row instead of keeping an age from the first read.
+
+- **Arabic copy reads as Arabic.** Tab labels and headings that were literal translations are replaced (حركة البيانات for traffic, المظهر for display, البيانات الخام for raw, السرعة for rate, النتيجة for a verdict), the raw output no longer claims a server that does not exist, and the whole interface speaks in one register instead of half formal and half colloquial.
+
+### Note
+
+- The interface is tested by the node harnesses, the shell suites and 412px renders in both languages. It has not been tested on a phone.
 
 ## v1.4.4 (2026-12-08)
 
