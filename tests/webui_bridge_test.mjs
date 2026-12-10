@@ -401,6 +401,20 @@ resetBridgeState();
       contains(apiSource, `async ${method}(`, `api.js exposes the ${method} read`);
     }
     contains(apiSource, '"datapath_probe.sh"', "the probe report is on the read allowlist");
+    // Every section the bundle emits has a consumer in api.js. A section that
+    // is built and never read costs three root execs on every page load and
+    // nothing in the page looks wrong, because the tab that needs the data
+    // issues its own call and renders fine. So the pairing is asserted from the
+    // two files instead of being left to review.
+    const statusScript = readFileSync(join(projectRoot, "scripts/webui_status.sh"), "utf8");
+    const emitted = [...statusScript.matchAll(/^emit ([a-z0-9-]+) /gm)].map(match => match[1]);
+    const handledByStartup = new Set(["meta", "settings"]);
+    const orphaned = emitted.filter(name => !handledByStartup.has(name)
+      && !new RegExp(`take(?:Section|Run|RunStatus)\\("${name}"\\)`).test(apiSource));
+    check(emitted.length >= 8, "webui_status.sh emits its sections", emitted.join(" "));
+    check(orphaned.length === 0,
+      "every section the bundle emits is read by api.js", `orphaned: ${orphaned.join(" ")}`);
+    contains(apiSource, 'takeSection("portal")', "the portal section has a consumer, not just a builder");
     contains(pageHtml, 'id="readOut"', "index.html has the safe-read output pane");
     for (const id of ["readHotspotExplain", "readHotspotStatus", "readDeviceStatus", "readCounters", "readDatapathProbe"]) {
       contains(uiSource, `["${id}"`, `ui.js wires the ${id} button`);

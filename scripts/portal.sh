@@ -21,7 +21,7 @@
 #   resolve               print the HTTP server that would be used, or nothing
 #   sweep                 remove our chains when no state record exists
 #   mac-for-ip IP         print the MAC that address resolves to
-  pending               devices connected but not registered: mac|ip|state
+#   pending               devices connected but not registered: mac|ip|state
 #
 # The gate is a jump, never a policy. `iptables -P FORWARD DROP` is what every
 # Android portal project in the survey does, and it is how a portal turns into
@@ -67,6 +67,15 @@ NAT_CHAIN="SCGKEG_PORTAL_NAT"
 # nothing to redirect an IPv6 client to; the page is served over v4).
 CHAIN6="SCGKEG_PORTAL6"
 V6_FILE="$SCGKEG_RUN_DIR/portal.v6"
+# Liveness is not the pid. A hung httpd is a live process with a dead page:
+# the gate stays up, clients are blocked and nobody can register. So the two
+# requests arming already makes are repeated on a slow cadence, and the count
+# of consecutive failures lives here. One slow answer is not a dead server.
+PROBE_FILE="$SCGKEG_RUN_DIR/portal.probe"
+PROBE_TICKS="$SCGKEG_RUN_DIR/portal.probe.ticks"
+PROBE_EVERY=${SCGKEG_PORTAL_PROBE_EVERY:-10}
+RETRY_FILE="$SCGKEG_RUN_DIR/portal.retry"
+RETRY_PAUSE=${SCGKEG_PORTAL_RETRY_PAUSE:-300}
 SETTINGS="$SCGKEG_CONFIG_DIR/settings.conf"
 
 usage() {
@@ -602,6 +611,9 @@ portal_arm() {
         portal_log "ip6tables is not available: the gate is IPv4 only and IPv6 traffic is NOT held (declared in status)"
     fi
     portal_write_state armed "$_arm_iface" "$_arm_gw" 0
+    portal_retry_clear
+    printf '0\n' > "$PROBE_FILE" 2>/dev/null || true
+    printf '0\n' > "$PROBE_TICKS" 2>/dev/null || true
     "$SCGKEG_RM" -f "$ERROR_FILE" 2>/dev/null || true
     portal_log "armed on $_arm_iface ($_arm_gw); $(portal_client_count) device(s) registered"
     return 0
@@ -741,6 +753,88 @@ portal_pending() {
         }' "$_pn_registered" "$SNAPSHOT_FILE" 2>/dev/null || true
 }
 
+# The probe cadence is a tick counter, not a clock: the supervisor already runs
+# on its own cycle, and a counter lets a test drive it without waiting.
+portal_probe_due() {
+    _pd_n=0
+    if [ -f "$PROBE_TICKS" ]; then
+        _pd_n=$(scgkeg_trim "$("$SCGKEG_CAT" "$PROBE_TICKS" 2>/dev/null)")
+    fi
+    case "$_pd_n" in '' | *[!0-9]*) _pd_n=0 ;; esac
+    _pd_n=$((_pd_n + 1))
+    if [ "$_pd_n" -lt "$PROBE_EVERY" ]; then
+        printf '%s\n' "$_pd_n" > "$PROBE_TICKS" 2>/dev/null || true
+        return 1
+    fi
+    printf '0\n' > "$PROBE_TICKS" 2>/dev/null || true
+    return 0
+}
+
+# The same two requests arming makes: the page, then the CGI the button posts
+# to. A page that answers with no CGI behind it cannot register anyone, which is
+# why arming refuses in that case and why the probe repeats both.
+portal_probe_run() {
+    _pr_gw=$(portal_state_field gw 2>/dev/null) || _pr_gw=""
+    if [ -z "$_pr_gw" ]; then
+        _pr_if=$(portal_iface 2>/dev/null) || _pr_if=""
+        [ -n "$_pr_if" ] && _pr_gw=$(portal_gateway "$_pr_if" 2>/dev/null)
+    fi
+    [ -n "$_pr_gw" ] || return 1
+    portal_fetch "http://$_pr_gw/" || return 1
+    portal_fetch "http://$_pr_gw/cgi-bin/ping" || return 1
+    return 0
+}
+
+# Records one result and prints the consecutive failure count. Two in a row is
+# what acts; one is recorded, shown in status, and left alone.
+portal_probe_record() {
+    _prc=0
+    if [ -f "$PROBE_FILE" ]; then
+        _prc=$(scgkeg_trim "$("$SCGKEG_CAT" "$PROBE_FILE" 2>/dev/null)")
+    fi
+    case "$_prc" in '' | *[!0-9]*) _prc=0 ;; esac
+    if [ "$1" = "ok" ]; then
+        _prc=0
+    else
+        _prc=$((_prc + 1))
+    fi
+    printf '%s\n' "$_prc" > "$PROBE_FILE" 2>/dev/null || true
+    printf '%s\n' "$_prc"
+}
+
+portal_probe_word() {
+    _pw=0
+    if [ -f "$PROBE_FILE" ]; then
+        _pw=$(scgkeg_trim "$("$SCGKEG_CAT" "$PROBE_FILE" 2>/dev/null)")
+    fi
+    case "$_pw" in '' | *[!0-9]*) _pw=0 ;; esac
+    if [ "$_pw" -gt 0 ]; then printf 'failing\n'; else printf 'ok\n'; fi
+}
+
+# After two failed restarts the tick stops hammering. A log line that says the
+# gate stays off "until the next hotspot cycle" while the tick retries every 30
+# seconds describes something the code does not do, so the pause is real, it is
+# timed, and the line says how long it is.
+portal_retry_paused() {
+    [ -f "$RETRY_FILE" ] || return 1
+    _rp_at=$(scgkeg_trim "$("$SCGKEG_CAT" "$RETRY_FILE" 2>/dev/null)")
+    case "$_rp_at" in '' | *[!0-9]*) return 1 ;; esac
+    _rp_now=$(date +%s 2>/dev/null) || _rp_now=0
+    case "$_rp_now" in '' | *[!0-9]*) return 1 ;; esac
+    [ "$_rp_now" -lt "$_rp_at" ]
+}
+
+portal_retry_pause() {
+    _rpp_now=$(date +%s 2>/dev/null) || _rpp_now=0
+    case "$_rpp_now" in '' | *[!0-9]*) _rpp_now=0 ;; esac
+    printf '%s\n' "$((_rpp_now + RETRY_PAUSE))" > "$RETRY_FILE" 2>/dev/null || true
+    portal_log "two failed restarts; the gate stays off and the next restart attempt is $((RETRY_PAUSE / 60)) minute(s) away"
+}
+
+portal_retry_clear() {
+    "$SCGKEG_RM" -f "$RETRY_FILE" 2>/dev/null || true
+}
+
 portal_status() {
     _st=$(portal_state_field state 2>/dev/null) || _st="down"
     _si=$(portal_state_field iface 2>/dev/null) || _si=""
@@ -750,9 +844,17 @@ portal_status() {
     _sv6="unavailable"
     [ -f "$V6_FILE" ] && _sv6=$(scgkeg_trim "$("$SCGKEG_CAT" "$V6_FILE" 2>/dev/null)")
     [ -n "$_sv6" ] || _sv6="unavailable"
-    printf 'state=%s iface=%s gateway=%s clients=%s server=%s enabled=%s v6=%s\n' \
+    # A probe that is failing is part of the state, not only a line in the log:
+    # "server=alive probe=failing" is a server that answers nothing, and it is
+    # the difference between a healthy gate and one that blocks everyone.
+    if [ "$_st" = "armed" ] || [ "$_st" = "degraded" ]; then
+        _sprobe=$(portal_probe_word)
+    else
+        _sprobe="off"
+    fi
+    printf 'state=%s iface=%s gateway=%s clients=%s server=%s enabled=%s v6=%s probe=%s\n' \
         "$_st" "${_si:-none}" "${_sg:-none}" "$(portal_client_count)" "$_srv" \
-        "$(portal_enabled && printf yes || printf no)" "$_sv6"
+        "$(portal_enabled && printf yes || printf no)" "$_sv6" "$_sprobe"
 }
 
 # One supervisor cycle. The fail-open order is the whole point: if the
@@ -788,23 +890,53 @@ portal_tick() {
             portal_down
             return 0
         fi
-        portal_server_pid >/dev/null 2>&1 && return 0
-        portal_log "server is gone; removing the gate first, then retrying"
-        portal_down
-        _fails=$(portal_note_failure)
-        if [ "$_fails" -ge 2 ]; then
-            portal_log "two failed restarts; leaving the gate off until the next hotspot cycle"
+        if ! portal_server_pid >/dev/null 2>&1; then
+            portal_log "server is gone; removing the gate first, then retrying"
+            portal_down
+            _fails=$(portal_note_failure)
+            if [ "$_fails" -ge 2 ]; then
+                portal_retry_pause
+                return 1
+            fi
+            portal_arm && return 0
             return 1
         fi
-        portal_arm && return 0
-        return 1
+        # The pid is alive. That is not the same as the page being alive: a hung
+        # httpd keeps the gate up and blocks every client with nothing to
+        # register against. On a slow cadence the same two requests arming makes
+        # are repeated, and two consecutive failures take the gate down first.
+        if portal_probe_due; then
+            if portal_probe_run; then
+                portal_probe_record ok >/dev/null
+            else
+                _probe_fails=$(portal_probe_record fail)
+                if [ "$_probe_fails" -ge 2 ]; then
+                    portal_log "the page stopped answering twice in a row; removing the gate first, then retrying"
+                    portal_down
+                    _fails=$(portal_note_failure)
+                    if [ "$_fails" -ge 2 ]; then
+                        portal_retry_pause
+                        return 1
+                    fi
+                    portal_arm && return 0
+                    return 1
+                fi
+                portal_log "the page did not answer the liveness probe (1 of 2); the gate stays up and the next probe decides"
+            fi
+        fi
+        return 0
     fi
     portal_sweep >/dev/null 2>&1 || true
     portal_iface >/dev/null 2>&1 || return 0
+    # The pause after two failed restarts is real: the tick does not arm again
+    # until it ends, so the log line and the behaviour are the same statement.
+    if portal_retry_paused; then
+        return 1
+    fi
     portal_arm && return 0
     _fails=$(portal_note_failure)
     if [ "$_fails" -ge 2 ]; then
-        portal_log "two failed restarts; leaving the gate off until the next hotspot cycle"
+        portal_retry_pause
     fi
     return 1
 }

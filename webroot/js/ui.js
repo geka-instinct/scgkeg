@@ -7,7 +7,7 @@
  * script duplicated the whole controller in api.js/ui.js and drifted).
  */
 
-import api, { run as backendRun, assertRate, assertDuration, assertMAC, parseJobStatus, setTranslator } from "./api.js";
+import api, { assertRate, assertDuration, assertMAC, parseJobStatus, setTranslator } from "./api.js";
 import { parseDaily, formatBytes, bindResponsive, redrawLast } from "./charts.js";
 import { t, setLang, applyToDom, enumLabel } from "./i18n.js";
 
@@ -726,78 +726,80 @@ async function refreshPortal() {
   const serverCell = $("portalServer");
   const v6Cell = $("portalV6");
   const enabledCell = $("portalEnabled");
+
+  // One call for all three reads. The first one after a page load comes out of
+  // the bundled startup section, so opening the tab costs no extra root exec;
+  // after that (the Refresh button) the same call issues the reads itself.
+  let data;
   try {
-    const fields = portalFields(await backendRun("portal.sh", ["status"]));
+    data = await api.portal();
+  } catch (error) {
+    data = { ok: false, detail: error.message || UNKNOWN, status: "", list: "", pending: "" };
+  }
+  const detail = data.detail || UNKNOWN;
+
+  if (data.status) {
+    const fields = portalFields(data.status);
     if (stateCell) stateCell.textContent = portalWord(fields.state || "down");
     if (serverCell) serverCell.textContent = portalWord(fields.server || "unknown");
     if (v6Cell) v6Cell.textContent = portalWord(fields.v6 || "unavailable");
     if (enabledCell) enabledCell.textContent = portalWord(fields.enabled || "no");
-  } catch (error) {
-    const detail = orUnknown(error.message || UNKNOWN);
+  } else {
     // The banner already says why in full; the row stays a word so the table
-    // keeps its shape, with the reason one hover away.
+    // keeps its shape, with the reason one hover away. The fallback word comes
+    // from the dictionary too: "unknown" left raw turned the Arabic page
+    // half-English at the moment something was wrong.
     if (stateCell) { stateCell.textContent = portalWord("unavailable"); stateCell.title = detail; }
-    // The fallback word comes from the dictionary too: "unknown" left raw
-    // turned the Arabic page half-English at the moment something was wrong.
     if (serverCell) serverCell.textContent = portalWord("unknown");
     if (v6Cell) v6Cell.textContent = portalWord("unknown");
     if (enabledCell) enabledCell.textContent = portalWord("unknown");
   }
 
-  try {
-    const listed = await backendRun("portal.sh", ["list"]);
-    const rows = String(listed || "").trim().split(/\r?\n/).filter(Boolean).map(line => line.split("|")).filter(row => row.length >= 5);
-    const body = $("portalRows");
-    if (body) {
-      body.replaceChildren();
-      if (!rows.length) {
-        body.replaceChildren(tableMessage(t("portal.empty")));
-      } else {
-        const labels = tableLabels(body);
-        rows.forEach(row => {
-          const [mac, label, first, last, state] = row;
-          const tr = document.createElement("tr");
-          if (state === "revoked") tr.className = "offline";
-          [mac, label, ageText(Number(first) * 1000), ageText(Number(last) * 1000)].forEach((value, index) => {
-            const td = document.createElement("td");
-            td.dataset.label = labels[index] || "";
-            td.textContent = orUnknown(value);
-            tr.appendChild(td);
-          });
-          const stateTd = document.createElement("td");
-          stateTd.dataset.label = labels[4] || "";
-          stateTd.textContent = portalWord(state);
-          tr.appendChild(stateTd);
-          const actionTd = document.createElement("td");
-          actionTd.dataset.label = labels[5] || "";
-          if (state === "active") {
-            const button = document.createElement("button");
-            button.type = "button";
-            button.className = "danger";
-            button.textContent = t("portal.revoke");
-            button.setAttribute("aria-label", t("portal.revokeAria", { mac }));
-            button.addEventListener("click", () => revokePortalDevice(mac, button));
-            actionTd.appendChild(button);
-          }
-          tr.appendChild(actionTd);
-          body.appendChild(tr);
+  const rows = String(data.list || "").trim().split(/\r?\n/).filter(Boolean).map(line => line.split("|")).filter(row => row.length >= 5);
+  const body = $("portalRows");
+  if (body) {
+    body.replaceChildren();
+    if (!rows.length) {
+      body.replaceChildren(tableMessage(data.ok ? t("portal.empty") : detail));
+    } else {
+      const labels = tableLabels(body);
+      rows.forEach(row => {
+        const [mac, label, first, last, state] = row;
+        const tr = document.createElement("tr");
+        if (state === "revoked") tr.className = "offline";
+        [mac, label, ageText(Number(first) * 1000), ageText(Number(last) * 1000)].forEach((value, index) => {
+          const td = document.createElement("td");
+          td.dataset.label = labels[index] || "";
+          td.textContent = orUnknown(value);
+          tr.appendChild(td);
         });
-      }
+        const stateTd = document.createElement("td");
+        stateTd.dataset.label = labels[4] || "";
+        stateTd.textContent = portalWord(state);
+        tr.appendChild(stateTd);
+        const actionTd = document.createElement("td");
+        actionTd.dataset.label = labels[5] || "";
+        if (state === "active") {
+          const button = document.createElement("button");
+          button.type = "button";
+          button.className = "danger";
+          button.textContent = t("portal.revoke");
+          button.setAttribute("aria-label", t("portal.revokeAria", { mac }));
+          button.addEventListener("click", () => revokePortalDevice(mac, button));
+          actionTd.appendChild(button);
+        }
+        tr.appendChild(actionTd);
+        body.appendChild(tr);
+      });
     }
-  } catch (error) {
-    fillTable("portalRows", [], error.message || t("common.unknown"), 6, row => row);
   }
 
   // The state that matters when something looks wrong: a device on the hotspot
   // that has not pressed the button. It is its own answer here rather than
   // something the reader works out by comparing two tables.
-  try {
-    const pending = await backendRun("portal.sh", ["pending"]);
-    const rows = String(pending || "").trim().split(/\r?\n/).filter(Boolean).map(line => line.split("|"));
-    fillTable("portalPendingRows", rows, t("portal.pendingEmpty"), 3, row => [row[0], row[1], portalWord(row[2])]);
-  } catch (error) {
-    fillTable("portalPendingRows", [], error.message || t("common.unknown"), 3, row => row);
-  }
+  const pendingRows = String(data.pending || "").trim().split(/\r?\n/).filter(Boolean).map(line => line.split("|"));
+  fillTable("portalPendingRows", pendingRows, data.ok ? t("portal.pendingEmpty") : detail, 3, row => [row[0], row[1], portalWord(row[2])]);
+
   setAge("portalReadAt", Date.now());
 }
 

@@ -63,6 +63,7 @@ reset_env() {
     rm -rf "$IPT_STATE" "$IPT6_STATE"
     mkdir -p "$IPT_STATE" "$IPT6_STATE"
     rm -f "$RUN/portal.state" "$RUN/portal.v6" "$RUN/portal.pid" "$DATA/portal.error"
+    rm -f "$RUN/portal.probe" "$RUN/portal.probe.ticks" "$RUN/portal.retry"
     rm -rf "$DATA/portal"
     : > "$SETTINGS"
     printf 'portal=1\n' >> "$SETTINGS"
@@ -93,11 +94,35 @@ line_of() {
 # --- resolve ----------------------------------------------------------------
 
 reset_env
-out=$(SCGKEG_HTTPD="$BIN/nonexistent" run_script portal.sh resolve 2>/dev/null)
+out=$(SCGKEG_HTTPD="$BIN/nonexistent" run_script portal.sh resolve 2>"$TMP/read.err")
 assert_eq "$?" "1" "resolve refuses an override that is not executable"
 assert_eq "$out" "" "resolve prints nothing when there is no server"
-out=$(run_script portal.sh resolve 2>/dev/null)
+out=$(run_script portal.sh resolve 2>"$TMP/read.err")
 assert_eq "$out" "$SCGKEG_HTTPD" "resolve prints the configured server"
+
+# --- a normal run says nothing on stderr ------------------------------------
+# service.sh runs the supervisor every 30 seconds with 2>&1 into scgkeg.log, so
+# one stray stderr line is a banner in the log every cycle, and it rides into the
+# diagnostic bundle. A syntax check cannot see it: the stray line is a valid
+# command that is simply not found, and the script carries on. So the commands
+# that are supposed to be quiet are run with their streams kept apart and the
+# error stream counted.
+stderr_lines() {
+    err="$TMP/stderr.probe"
+    : > "$err"
+    run_script portal.sh "$@" >"$TMP/stdout.probe" 2>"$err" || true
+    wc -l < "$err" | tr -d ' '
+}
+
+reset_env
+run_script portal.sh arm >/dev/null 2>&1 || true
+assert_eq "$(stderr_lines status)" "0" "status writes nothing to stderr"
+assert_eq "$(stderr_lines list)" "0" "list writes nothing to stderr"
+assert_eq "$(stderr_lines pending)" "0" "pending writes nothing to stderr"
+assert_eq "$(stderr_lines resolve)" "0" "resolve writes nothing to stderr"
+assert_eq "$(stderr_lines tick)" "0" "a supervisor tick writes nothing to stderr"
+assert_eq "$(stderr_lines ensure)" "0" "ensure writes nothing to stderr"
+assert_eq "$(stderr_lines down)" "0" "down writes nothing to stderr"
 
 # --- arming refuses, in order, and installs nothing -------------------------
 
@@ -144,7 +169,7 @@ assert_eq "$?" "0" "arm succeeds with a working server"
 assert_contains "$(ipt6_show)" "-A SCGKEG_PORTAL6 -j DROP" "the IPv6 chain is installed with the same shape as the IPv4 one"
 assert_contains "$(ipt6_show)" "-i $IFACE -j SCGKEG_PORTAL6" "the IPv6 chain is jumped from FORWARD on the hotspot interface"
 assert_eq "$(cat "$RUN/portal.v6" 2>/dev/null)" "enforced" "the state records that the IPv6 gate is enforced"
-assert_contains "$(run_script portal.sh status 2>/dev/null)" "v6=enforced" "status reports the IPv6 gate as enforced"
+assert_contains "$(run_script portal.sh status 2>"$TMP/read.err")" "v6=enforced" "status reports the IPv6 gate as enforced"
 filter_rules=$(ipt_show filter)
 nat_rules=$(ipt_show nat)
 assert_contains "$filter_rules" "-A SCGKEG_PORTAL -j DROP" "the gate ends in DROP"
@@ -153,8 +178,8 @@ assert_contains "$nat_rules" "--to-destination $GW:80" "port 80 is redirected to
 assert_contains "$nat_rules" "-A PREROUTING -i $IFACE -j SCGKEG_PORTAL_NAT" "the redirect is scoped to the hotspot interface"
 assert_contains "$(cat "$RUN/portal.state" 2>/dev/null)" "armed|$IFACE|$GW" "the state record names what was armed"
 assert_eq "$(cat "$DATA/portal.error" 2>/dev/null)" "" "a successful arm clears the error record"
-assert_contains "$(run_script portal.sh status 2>/dev/null)" "state=armed" "status reports armed"
-assert_contains "$(run_script portal.sh status 2>/dev/null)" "server=alive" "status reports a live server"
+assert_contains "$(run_script portal.sh status 2>"$TMP/read.err")" "state=armed" "status reports armed"
+assert_contains "$(run_script portal.sh status 2>"$TMP/read.err")" "server=alive" "status reports a live server"
 
 # The gate must never be a policy. This is the defect every surveyed project
 # has: `-P FORWARD DROP` with no way back when the portal dies.
@@ -167,7 +192,7 @@ SCGKEG_IP6TABLES="$BIN/nonexistent" run_script portal.sh arm >/dev/null 2>&1
 assert_eq "$?" "0" "arm still succeeds when ip6tables is absent"
 assert_contains "$(ipt_show filter)" "-j SCGKEG_PORTAL" "the IPv4 gate is up even without ip6tables"
 assert_eq "$(cat "$RUN/portal.v6" 2>/dev/null)" "unavailable" "the state records that IPv6 is not held"
-assert_contains "$(run_script portal.sh status 2>/dev/null)" "v6=unavailable" "status says IPv6 is not held instead of implying it is"
+assert_contains "$(run_script portal.sh status 2>"$TMP/read.err")" "v6=unavailable" "status says IPv6 is not held instead of implying it is"
 assert_contains "$(cat "$SCGKEG_LOG_FILE" 2>/dev/null)" "NOT held" "the log says the IPv6 traffic is not held"
 run_script portal.sh down >/dev/null 2>&1
 
@@ -181,7 +206,7 @@ cat > "$DATA/clients.snapshot" <<'EOF'
 192.168.43.5|aa:bb:cc:dd:ee:01|REACHABLE||ipv4
 192.168.43.6|aa:bb:cc:dd:ee:02|STALE||ipv4
 EOF
-assert_eq "$(run_script portal.sh mac-for-ip 192.168.43.5 2>/dev/null)" "aa:bb:cc:dd:ee:01" "an address resolves to its MAC, not the other way round"
+assert_eq "$(run_script portal.sh mac-for-ip 192.168.43.5 2>"$TMP/read.err")" "aa:bb:cc:dd:ee:01" "an address resolves to its MAC, not the other way round"
 run_script portal.sh register aa:bb:cc:dd:ee:01 "phone" >/dev/null 2>&1
 assert_eq "$?" "0" "register accepts a valid MAC"
 assert_contains "$(cat "$DATA/portal/clients.tsv" 2>/dev/null)" "aa:bb:cc:dd:ee:01|phone|" "the device is recorded with its label"
@@ -218,12 +243,12 @@ printf '%s\n' \
     "192.168.43.7|aa:bb:cc:dd:ee:03|FAILED|0|ipv4" \
     "192.168.43.8|aa:bb:cc:dd:ee:02|DELAY|0|ipv4" \
     > "$DATA/clients.snapshot"
-out=$(run_script portal.sh pending 2>/dev/null)
+out=$(run_script portal.sh pending 2>"$TMP/read.err")
 assert_eq "$out" "aa:bb:cc:dd:ee:02|192.168.43.6|STALE" "pending lists the connected device that has not registered, once"
 assert_not_contains "$out" "aa:bb:cc:dd:ee:01" "pending leaves a registered device out"
 assert_not_contains "$out" "aa:bb:cc:dd:ee:03" "pending leaves an unresolved neighbour out"
 rm -f "$DATA/clients.snapshot"
-out=$(run_script portal.sh pending 2>/dev/null)
+out=$(run_script portal.sh pending 2>"$TMP/read.err")
 assert_eq "$out" "" "pending prints nothing with no neighbour snapshot"
 
 # --- fail open --------------------------------------------------------------
@@ -292,13 +317,113 @@ reset_env
 printf 'portal=0\n' > "$SETTINGS"
 run_script portal.sh tick >/dev/null 2>&1
 assert_eq "$(count_log '-N SCGKEG_PORTAL')" "0" "a disabled portal installs nothing"
-assert_eq "$(run_script portal.sh ensure 2>/dev/null; echo rc=$?)" "rc=0" "ensure is a no-op when disabled"
+assert_eq "$(run_script portal.sh ensure 2>"$TMP/read.err"; echo rc=$?)" "rc=0" "ensure is a no-op when disabled"
 printf 'portal=1\n' > "$SETTINGS"
 run_script portal.sh arm >/dev/null 2>&1
 printf 'portal=0\n' > "$SETTINGS"
 run_script portal.sh tick >/dev/null 2>&1
 assert_not_contains "$(ipt_show filter)" "-j SCGKEG_PORTAL" "disabling the portal takes an armed gate down"
 assert_contains "$(cat "$SCGKEG_LOG_FILE" 2>/dev/null)" "portal is disabled" "disabling is logged"
+
+# --- liveness: a live pid is not a live page --------------------------------
+# A hung httpd is a live process with a dead page: the gate stays up, every
+# client is blocked, and nobody can register. The probe repeats the two requests
+# arming already makes, on a slow cadence, and two failures in a row take the
+# gate down first — the same order as a dead pid.
+
+reset_env
+SCGKEG_PORTAL_PROBE_EVERY=1 run_script portal.sh arm >/dev/null 2>&1
+assert_eq "$?" "0" "the portal arms before the liveness tests"
+assert_contains "$(run_script portal.sh status 2>"$TMP/read.err")" "probe=ok" "status reports a healthy probe"
+assert_contains "$(run_script portal.sh status 2>"$TMP/read.err")" "probe=" "status carries the probe at all"
+
+# One failed probe is not a dead server: the gate stays up and the count shows.
+: > "$PROBE_FAIL"
+SCGKEG_PORTAL_PROBE_EVERY=1 run_script portal.sh tick >/dev/null 2>&1
+assert_contains "$(ipt_show filter)" "-j SCGKEG_PORTAL" "one failed probe leaves the gate up"
+assert_contains "$(run_script portal.sh status 2>"$TMP/read.err")" "probe=failing" "status shows the failing probe, not only the log"
+assert_contains "$(cat "$SCGKEG_LOG_FILE" 2>/dev/null)" "1 of 2" "the log says it is one failure of two"
+
+# The second failure in a row takes the gate down before the restart attempt.
+: > "$LOG"
+: > "$SCGKEG_LOG_FILE"
+SCGKEG_PORTAL_PROBE_EVERY=1 run_script portal.sh tick >/dev/null 2>&1
+assert_not_contains "$(ipt_show filter)" "-j SCGKEG_PORTAL" "two failed probes take the gate down"
+assert_contains "$(cat "$SCGKEG_LOG_FILE" 2>/dev/null)" "stopped answering twice" "the log says the page stopped answering"
+probe_line=$(grep -n 'stopped answering twice' "$SCGKEG_LOG_FILE" 2>/dev/null | head -n 1 | cut -d: -f1)
+arm_line=$(grep -n "arm refused at step" "$SCGKEG_LOG_FILE" 2>/dev/null | head -n 1 | cut -d: -f1)
+if [ -n "$probe_line" ] && [ -n "$arm_line" ] && [ "$probe_line" -lt "$arm_line" ]; then
+    pass "the restart is attempted only after the probe failure is recorded"
+else
+    fail "the probe path attempted the restart before recording the failure"
+fi
+
+# A page that answers again puts the gate back.
+rm -f "$PROBE_FAIL"
+printf '0\n' > "$RUN/portal.retry"
+SCGKEG_PORTAL_PROBE_EVERY=1 run_script portal.sh tick >/dev/null 2>&1
+assert_contains "$(ipt_show filter)" "-j SCGKEG_PORTAL" "the gate comes back when the page answers again"
+assert_contains "$(run_script portal.sh status 2>"$TMP/read.err")" "probe=ok" "status returns to probe=ok"
+
+# The restart after a probe failure succeeds here, so the order is observable:
+# the gate comes down before the arming attempts go out. The stub fails exactly
+# the two probe requests themselves (calls 3 and 4, because a probe stops at
+# the first failed request) and answers everything else, which is a page that
+# hangs once and then recovers.
+reset_env
+cat > "$BIN/portal-probe-burst" <<'EOF2'
+#!/bin/sh
+n=0
+[ -f "$PROBE_BURST" ] && n=$(cat "$PROBE_BURST")
+n=$((n + 1))
+printf '%s\n' "$n" > "$PROBE_BURST"
+if [ "$n" -ge 3 ] && [ "$n" -le 4 ]; then exit 1; fi
+exit 0
+EOF2
+chmod 0755 "$BIN/portal-probe-burst"
+export PROBE_BURST="$TMP/probe-burst"
+rm -f "$PROBE_BURST"
+SCGKEG_PORTAL_PROBE="$BIN/portal-probe-burst" SCGKEG_PORTAL_PROBE_EVERY=1 run_script portal.sh arm >/dev/null 2>&1
+assert_eq "$?" "0" "the portal arms with the burst probe"
+SCGKEG_PORTAL_PROBE="$BIN/portal-probe-burst" SCGKEG_PORTAL_PROBE_EVERY=1 run_script portal.sh tick >/dev/null 2>&1
+SCGKEG_PORTAL_PROBE="$BIN/portal-probe-burst" SCGKEG_PORTAL_PROBE_EVERY=1 run_script portal.sh tick >/dev/null 2>&1
+assert_contains "$(ipt_show filter)" "-j SCGKEG_PORTAL" "the gate is back after a restart that worked"
+# The last removal against the last insertion, not the first of each: the
+# original arm is in the same log, and comparing firsts would compare the
+# re-arm against its own predecessor.
+p_down=$(grep -n -- '-D FORWARD -i' "$LOG" 2>/dev/null | tail -n 1 | cut -d: -f1)
+p_up=$(grep -n -- '-I FORWARD 1' "$LOG" 2>/dev/null | tail -n 1 | cut -d: -f1)
+if [ -n "$p_down" ] && [ -n "$p_up" ] && [ "$p_down" -lt "$p_up" ]; then
+    pass "the gate comes down before the restart is attempted (probe path)"
+else
+    fail "the probe path attempted the restart before the gate came down"
+fi
+assert_contains "$(cat "$SCGKEG_LOG_FILE" 2>/dev/null)" "the page stopped answering twice" "the probe path says why the gate came down"
+unset PROBE_BURST
+export SCGKEG_PORTAL_PROBE="$BIN/portal-probe-stub"
+
+# --- the pause after two failed restarts is real ----------------------------
+# The log line used to promise the gate stays off until the next hotspot cycle
+# while the tick retried every 30 seconds. The pause is timed now, and a tick
+# inside it does not arm.
+
+reset_env
+SCGKEG_PORTAL_RETRY_PAUSE=600 run_script portal.sh arm >/dev/null 2>&1
+kill -KILL "$(cat "$RUN/portal.pid" 2>/dev/null)" 2>/dev/null || true
+rm -f "$RUN/portal.pid"
+SCGKEG_HTTPD="$BIN/nonexistent" SCGKEG_PORTAL_RETRY_PAUSE=600 run_script portal.sh tick >/dev/null 2>&1
+SCGKEG_HTTPD="$BIN/nonexistent" SCGKEG_PORTAL_RETRY_PAUSE=600 run_script portal.sh tick >/dev/null 2>&1
+assert_contains "$(cat "$SCGKEG_LOG_FILE" 2>/dev/null)" "next restart attempt is 10 minute" "the log names how long the pause is"
+refused_before=$(grep -c "arm refused" "$SCGKEG_LOG_FILE" 2>/dev/null || true)
+SCGKEG_PORTAL_RETRY_PAUSE=600 run_script portal.sh tick >/dev/null 2>&1
+refused_after=$(grep -c "arm refused" "$SCGKEG_LOG_FILE" 2>/dev/null || true)
+assert_eq "$refused_after" "$refused_before" "a tick inside the pause makes no arming attempt"
+assert_not_contains "$(ipt_show filter)" "-j SCGKEG_PORTAL" "the gate stays off through the pause"
+
+# When the pause ends the tick tries again, so a fixed server recovers.
+printf '0\n' > "$RUN/portal.retry"
+SCGKEG_PORTAL_RETRY_PAUSE=600 run_script portal.sh tick >/dev/null 2>&1
+assert_contains "$(ipt_show filter)" "-j SCGKEG_PORTAL" "the tick arms again once the pause has ended"
 
 # --- the webroot ------------------------------------------------------------
 

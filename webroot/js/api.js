@@ -680,6 +680,38 @@ export const api = {
     } catch (_) { /* fall through to a full detect */ }
     try { return (await run("hotspot.sh", ["detect"])).trim(); } catch (_) { return ""; }
   },
+  // The gate's state, the devices it has let through, and the clients held at
+  // the gate that never pressed the button. webui_status.sh builds all three
+  // into one section, so the first read after a page load costs nothing extra;
+  // the section is spent by that read and the same call issues the three reads
+  // itself afterwards (the Refresh button, and every tick of the panel).
+  async portal() {
+    const bundled = takeSection("portal");
+    if (bundled) {
+      const lines = String(bundled.text || "").split(/\r?\n/).filter(Boolean);
+      const strip = prefix => lines.filter(line => line.startsWith(prefix))
+        .map(line => line.slice(prefix.length)).join("\n");
+      return {
+        ok: bundled.status === 0,
+        detail: bundled.status === 0 ? "" : String(bundled.text || "").trim(),
+        status: lines.find(line => !line.startsWith("client|") && !line.startsWith("pending|")) || "",
+        list: strip("client|"),
+        pending: strip("pending|")
+      };
+    }
+    // No bundle (or the section is gone): the three reads on their own. A read
+    // that fails does not hide the other two — the panel shows what came back
+    // and puts the reason where the missing table would be.
+    const out = { ok: true, detail: "", status: "", list: "", pending: "" };
+    const grab = async (args, key) => {
+      try { out[key] = String(await run("portal.sh", args) || ""); }
+      catch (error) { out.ok = false; out.detail = error.message || String(error); }
+    };
+    await grab(["status"], "status");
+    await grab(["list"], "list");
+    await grab(["pending"], "pending");
+    return out;
+  },
   // Start a backend command in the background and return its job id
   // immediately; the command's own output is read later with jobStatus().
   // The start call itself is one mkdir plus a spawn, so the page never
