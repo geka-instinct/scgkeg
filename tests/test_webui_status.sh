@@ -32,6 +32,7 @@ write_stub() {
 write_stub hotspot.sh 'echo wlan0'
 write_stub qos_engine.sh 'case "$1" in capabilities) printf "tc_available=1\ntc_htb=1\n" ;; kernel-state) printf "upload=in place\ndownload=in place\niface=%s\n" "$2" ;; *) printf "Mode=global\nSaved policy=20000\n" ;; esac'
 write_stub device_manager.sh 'printf "192.168.43.5|aa:bb:cc:dd:ee:ff|20000\n"'
+write_stub portal.sh 'case "$1" in status) printf "state=armed iface=wlan0 gateway=192.168.43.1 clients=1 server=alive enabled=yes\n" ;; list) printf "aa:bb:cc:dd:ee:ff|phone|1700000000|1700000001|active\n" ;; pending) printf "aa:bb:cc:dd:ee:01|192.168.43.5|REACHABLE\n" ;; esac'
 write_stub timers.sh 'printf "global|-|600|restore||\n"'
 write_stub offload.sh 'exit 1'
 write_stub connectivity.sh 'printf "ok|reachable\n"'
@@ -73,7 +74,7 @@ rc=$?
 out=$(cat "$TMP/bundle.out")
 assert_eq "$rc" "0" "the bundle exits 0"
 names=$(printf '%s\n' "$out" | sed -n 's/^@@S \([a-z-]*\) .*/\1/p' | tr '\n' ' ')
-assert_eq "$names" "meta iface capabilities qos devices timers kernel offload connectivity settings " \
+assert_eq "$names" "meta iface capabilities qos devices portal timers kernel offload connectivity settings " \
     "every section appears exactly once, in the order the page reads them"
 if framing_check "$TMP/bundle.out"; then
     pass "every section's announced byte count matches its payload"
@@ -86,6 +87,9 @@ assert_eq "$(section_payload "$TMP/bundle.out" iface)" "wlan0" "iface payload is
 assert_eq "$(section_payload "$TMP/bundle.out" capabilities)" "tc_available=1
 tc_htb=1" "capabilities payload is byte-identical to the read"
 assert_eq "$(section_payload "$TMP/bundle.out" devices)" "192.168.43.5|aa:bb:cc:dd:ee:ff|20000" "devices payload is byte-identical to the read"
+assert_contains "$(section_payload "$TMP/bundle.out" portal)" "state=armed iface=wlan0" "the portal section carries the gate state"
+assert_contains "$(section_payload "$TMP/bundle.out" portal)" "client|aa:bb:cc:dd:ee:ff|phone|1700000000|1700000001|active" "the portal section lists a registered client"
+assert_contains "$(section_payload "$TMP/bundle.out" portal)" "pending|aa:bb:cc:dd:ee:01|192.168.43.5|REACHABLE" "the portal section lists a connected but unregistered client"
 assert_eq "$(section_payload "$TMP/bundle.out" kernel)" "upload=in place
 download=in place
 iface=wlan0" "kernel state was read for the interface the bundle found"
@@ -107,11 +111,11 @@ if grep -F -q '@@S qos 0 4' "$TMP/hostile.out"; then
 else
     fail "a payload containing the marker text was altered"
 fi
-# Ten real headers plus the marker text that sits inside the devices payload.
+# Eleven real headers plus the marker text that sits inside the devices payload.
 # That the parser still sees ten sections is asserted in the node harness,
 # which reads the length prefix the way api.js does.
 header_count=$(sed -n 's/^@@S \([a-z-]*\) .*/\1/p' "$TMP/hostile.out" | wc -l | tr -d ' ')
-assert_eq "$header_count" "11" "the marker inside a payload stays inside the payload on the wire"
+assert_eq "$header_count" "12" "the marker inside a payload stays inside the payload on the wire"
 
 # --- a failing read -------------------------------------------------------
 printf '#!/bin/sh\nprintf "device_manager: no such device\\n" >&2\nexit 4\n' > "$SCRIPTS/device_manager.sh"
@@ -154,7 +158,7 @@ case "$skipped" in
     *) fail "the bundle budget did not skip the remaining reads: ${skipped:-none}" ;;
 esac
 header_count=$(sed -n 's/^@@S \([a-z-]*\) .*/\1/p' "$TMP/budget.out" | wc -l | tr -d ' ')
-assert_eq "$header_count" "10" "every section header is still emitted after the budget is spent"
+assert_eq "$header_count" "11" "every section header is still emitted after the budget is spent"
 
 # --- the module dir the bundle reports is the one it ran from -------------
 assert_eq "$(sed -n 's/^module_dir=//p' "$TMP/bundle.out")" "$MOD" \

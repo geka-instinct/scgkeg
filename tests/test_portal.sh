@@ -167,6 +167,27 @@ run_script portal.sh unregister aa:bb:cc:dd:ee:01 >/dev/null 2>&1
 assert_contains "$(cat "$DATA/portal/clients.tsv" 2>/dev/null)" "|revoked" "unregister revokes the row rather than deleting the history"
 assert_not_contains "$(ipt_show filter)" "--mac-source aa:bb:cc:dd:ee:01" "unregister removes the rule"
 
+# --- connected but not registered -------------------------------------------
+
+reset_env
+run_script portal.sh arm >/dev/null 2>&1
+run_script portal.sh register aa:bb:cc:dd:ee:01 "phone" >/dev/null 2>&1
+# The neighbour snapshot is what device_manager writes each cycle: ip|mac|
+# state|...|family. ee:01 is registered, ee:02 is not, ee:03 never resolved.
+printf '%s\n' \
+    "192.168.43.5|aa:bb:cc:dd:ee:01|REACHABLE|0|ipv4" \
+    "192.168.43.6|aa:bb:cc:dd:ee:02|STALE|0|ipv4" \
+    "192.168.43.7|aa:bb:cc:dd:ee:03|FAILED|0|ipv4" \
+    "192.168.43.8|aa:bb:cc:dd:ee:02|DELAY|0|ipv4" \
+    > "$DATA/clients.snapshot"
+out=$(run_script portal.sh pending 2>/dev/null)
+assert_eq "$out" "aa:bb:cc:dd:ee:02|192.168.43.6|STALE" "pending lists the connected device that has not registered, once"
+assert_not_contains "$out" "aa:bb:cc:dd:ee:01" "pending leaves a registered device out"
+assert_not_contains "$out" "aa:bb:cc:dd:ee:03" "pending leaves an unresolved neighbour out"
+rm -f "$DATA/clients.snapshot"
+out=$(run_script portal.sh pending 2>/dev/null)
+assert_eq "$out" "" "pending prints nothing with no neighbour snapshot"
+
 # --- fail open --------------------------------------------------------------
 
 reset_env

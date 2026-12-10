@@ -156,6 +156,31 @@ emit qos "$CAP_STATUS" "$WORK/qos.out"
 capture devices "$SH" "$SCRIPTS/device_manager.sh" list
 emit devices "$CAP_STATUS" "$WORK/devices.out"
 
+# portal: the gate's state, who is registered, and who is connected but not
+# registered. The last part is the one that matters when something looks
+# wrong: a client held at the gate that never pressed the button is neither a
+# failure nor a normal device, and the page has to be able to say so.
+: > "$WORK/portal.out"
+PORTAL_STATUS=0
+capture "portal-state" "$SH" "$SCRIPTS/portal.sh" status
+[ "$CAP_STATUS" -eq 0 ] || PORTAL_STATUS=$CAP_STATUS
+if [ -s "$WORK/portal-state.out" ]; then
+    cat "$WORK/portal-state.out" >> "$WORK/portal.out" 2>/dev/null || true
+fi
+capture "portal-registered" "$SH" "$SCRIPTS/portal.sh" list
+[ "$CAP_STATUS" -eq 0 ] || PORTAL_STATUS=$CAP_STATUS
+if [ -s "$WORK/portal-registered.out" ]; then
+    awk -F'|' 'NF >= 5 { print "client|" tolower($1) "|" $2 "|" $3 "|" $4 "|" $5 }' \
+        "$WORK/portal-registered.out" >> "$WORK/portal.out" 2>/dev/null || true
+fi
+capture "portal-pending" "$SH" "$SCRIPTS/portal.sh" pending
+[ "$CAP_STATUS" -eq 0 ] || PORTAL_STATUS=$CAP_STATUS
+if [ -s "$WORK/portal-pending.out" ]; then
+    awk -F'|' 'NF >= 3 { print "pending|" tolower($1) "|" $2 "|" $3 }' \
+        "$WORK/portal-pending.out" >> "$WORK/portal.out" 2>/dev/null || true
+fi
+emit portal "$PORTAL_STATUS" "$WORK/portal.out"
+
 capture timers "$SH" "$SCRIPTS/timers.sh" list
 emit timers "$CAP_STATUS" "$WORK/timers.out"
 

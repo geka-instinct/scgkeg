@@ -21,6 +21,7 @@
 #   resolve               print the HTTP server that would be used, or nothing
 #   sweep                 remove our chains when no state record exists
 #   mac-for-ip IP         print the MAC that address resolves to
+  pending               devices connected but not registered: mac|ip|state
 #
 # The gate is a jump, never a policy. `iptables -P FORWARD DROP` is what every
 # Android portal project in the survey does, and it is how a portal turns into
@@ -49,6 +50,7 @@ KSU_BUSYBOX="/data/adb/ksu/bin/busybox"
 
 PORTAL_DIR="$SCGKEG_DATA_DIR/portal"
 CLIENTS_FILE="$PORTAL_DIR/clients.tsv"
+SNAPSHOT_FILE="$SCGKEG_DATA_DIR/clients.snapshot"
 STATE_FILE="$SCGKEG_RUN_DIR/portal.state"
 ERROR_FILE="$SCGKEG_DATA_DIR/portal.error"
 PID_FILE="$SCGKEG_RUN_DIR/portal.pid"
@@ -607,6 +609,30 @@ portal_list() {
     "$SCGKEG_CAT" "$CLIENTS_FILE" 2>/dev/null
 }
 
+# portal_pending: devices the neighbour snapshot shows as present whose MAC is
+# not in clients.tsv. This is the state that matters when something is wrong:
+# a client that is connected, is being held at the gate, and has not pressed
+# the button. Rows: mac|ip|neighbour state.
+portal_pending() {
+    [ -f "$SNAPSHOT_FILE" ] || return 0
+    if [ -f "$CLIENTS_FILE" ]; then
+        _pn_registered="$CLIENTS_FILE"
+    else
+        _pn_registered=/dev/null
+    fi
+    "$SCGKEG_AWK" -F'|' '
+        FILENAME == ARGV[1] { registered[tolower($1)] = 1; next }
+        {
+            mac = tolower($2)
+            if (mac == "") next
+            if ($3 == "FAILED" || $3 == "INCOMPLETE") next
+            if (mac in registered) next
+            if (mac in seen) next
+            seen[mac] = 1
+            print mac "|" $1 "|" $3
+        }' "$_pn_registered" "$SNAPSHOT_FILE" 2>/dev/null || true
+}
+
 portal_status() {
     _st=$(portal_state_field state 2>/dev/null) || _st="down"
     _si=$(portal_state_field iface 2>/dev/null) || _si=""
@@ -696,6 +722,7 @@ if [ -z "${SCGKEG_NO_MAIN:-}" ]; then
         resolve) shift; portal_httpd_resolve ;;
         sweep) shift; IPT=$(portal_iptables_resolve) || IPT=""; portal_sweep ;;
         mac-for-ip) shift; scgkeg_mac_for_ip "${1:-}" ;;
+        pending) shift; portal_pending ;;
         enable)
             shift
             scgkeg_set_config "$SETTINGS" portal 1 || exit 1
