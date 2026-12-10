@@ -397,8 +397,15 @@ portal_install_rules() {
     $IPT -t nat -N "$NAT_CHAIN" 2>/dev/null
     # shellcheck disable=SC2086
     $IPT -t nat -F "$NAT_CHAIN" 2>/dev/null
+    # REDIRECT, not DNAT: the packet is sent to port 80 on this phone, so the
+    # rule never carries an address. The gateway address is read at arm time and
+    # can be stale after an interface change or simply different on another
+    # phone; a rule that names it is one more thing that can be wrong, and this
+    # rule does not need it. The server binds to that same address, which is the
+    # address a redirected packet is rewritten to, so the packet lands on the
+    # socket that is already listening.
     # shellcheck disable=SC2086
-    $IPT -t nat -A "$NAT_CHAIN" -p tcp --dport 80 -j DNAT --to-destination "$_gw:80" || return 1
+    $IPT -t nat -A "$NAT_CHAIN" -p tcp --dport 80 -j REDIRECT --to-ports 80 || return 1
     # shellcheck disable=SC2086
     if ! $IPT -t nat -C PREROUTING -i "$_iface" -j "$NAT_CHAIN" 2>/dev/null; then
         # shellcheck disable=SC2086
@@ -521,8 +528,14 @@ portal_readback() {
     $IPT -S "$CHAIN" 2>/dev/null | "$SCGKEG_GREP" -q -- "-j DROP" || return 1
     # shellcheck disable=SC2086
     $IPT -S FORWARD 2>/dev/null | "$SCGKEG_GREP" -q -- "-i $_iface -j $CHAIN" || return 1
-    # shellcheck disable=SC2086
-    $IPT -t nat -S "$NAT_CHAIN" 2>/dev/null | "$SCGKEG_GREP" -q -- "--to-destination $_gw:80" || return 1
+    # The readback asserts the redirect exists and that it names no address:
+    # an address in this rule is the thing the design just removed, so a future
+    # edit that puts one back fails arming instead of passing quietly.
+    _rb_nat=$($IPT -t nat -S "$NAT_CHAIN" 2>/dev/null) || return 1
+    printf '%s\n' "$_rb_nat" | "$SCGKEG_GREP" -q -- "-j REDIRECT --to-ports 80" || return 1
+    if printf '%s\n' "$_rb_nat" | "$SCGKEG_GREP" -Eq -- '([0-9]{1,3}\.){3}[0-9]{1,3}'; then
+        return 1
+    fi
     # shellcheck disable=SC2086
     $IPT -t nat -S PREROUTING 2>/dev/null | "$SCGKEG_GREP" -q -- "-i $_iface -j $NAT_CHAIN" || return 1
     return 0
@@ -610,6 +623,7 @@ portal_arm() {
         printf 'unavailable\n' > "$V6_FILE" 2>/dev/null || true
         portal_log "ip6tables is not available: the gate is IPv4 only and IPv6 traffic is NOT held (declared in status)"
     fi
+    portal_log "port 80 on $_arm_iface is redirected to the local page (page address $_arm_gw, not in the rule)"
     portal_write_state armed "$_arm_iface" "$_arm_gw" 0
     portal_retry_clear
     printf '0\n' > "$PROBE_FILE" 2>/dev/null || true

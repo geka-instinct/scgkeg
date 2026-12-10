@@ -174,7 +174,12 @@ filter_rules=$(ipt_show filter)
 nat_rules=$(ipt_show nat)
 assert_contains "$filter_rules" "-A SCGKEG_PORTAL -j DROP" "the gate ends in DROP"
 assert_contains "$filter_rules" "-A FORWARD -i $IFACE -j SCGKEG_PORTAL" "the gate is a jump from FORWARD"
-assert_contains "$nat_rules" "--to-destination $GW:80" "port 80 is redirected to the portal on the gateway"
+assert_contains "$nat_rules" "-j REDIRECT --to-ports 80" "port 80 is redirected to the portal on this phone"
+# The rule must not name an address: the gateway is read at arm time and can be
+# stale after an interface change or different on another phone, which is the
+# whole reason this is REDIRECT and not DNAT.
+assert_not_contains "$nat_rules" "$GW" "the redirect rule carries no gateway address"
+assert_not_contains "$nat_rules" "--to-destination" "the redirect rule is not a DNAT to a fixed address"
 assert_contains "$nat_rules" "-A PREROUTING -i $IFACE -j SCGKEG_PORTAL_NAT" "the redirect is scoped to the hotspot interface"
 assert_contains "$(cat "$RUN/portal.state" 2>/dev/null)" "armed|$IFACE|$GW" "the state record names what was armed"
 assert_eq "$(cat "$DATA/portal.error" 2>/dev/null)" "" "a successful arm clears the error record"
