@@ -110,7 +110,7 @@ assert_eq "$out" "$SCGKEG_HTTPD" "resolve prints the configured server"
 stderr_lines() {
     err="$TMP/stderr.probe"
     : > "$err"
-    run_script portal.sh "$@" >"$TMP/stdout.probe" 2>"$err" || true
+    "$TEST_SH" "$PORTAL" "$@" >"$TMP/stdout.probe" 2>"$err" || true
     wc -l < "$err" | tr -d ' '
 }
 

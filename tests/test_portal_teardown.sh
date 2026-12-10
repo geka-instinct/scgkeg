@@ -89,6 +89,8 @@ count_log() {
 reset_env
 run_script portal.sh arm >/dev/null 2>&1
 assert_contains "$(ipt_show filter)" "-j SCGKEG_PORTAL" "the gate is armed before teardown"
+assert_contains "$(cat "$RUN/portal.state" 2>/dev/null)" "armed|$IFACE|$GW" "the armed record names the interface and the gateway"
+assert_contains "$("$TEST_SH" "$PORTAL" status 2>/dev/null)" "state=armed" "the engine reports armed before teardown begins"
 server_pid=$(sed -n '1p' "$RUN/portal.pid" 2>/dev/null)
 run_script portal.sh down >/dev/null 2>&1
 assert_eq "$?" "0" "down returns success"
