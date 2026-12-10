@@ -407,6 +407,10 @@ portal_install_rules() {
     # rule does not need it. The server binds to that same address, which is the
     # address a redirected packet is rewritten to, so the packet lands on the
     # socket that is already listening.
+    # PREROUTING is decided before FORWARD, so an ACCEPT in the gate never
+    # saves a registered device from the redirect: without a RETURN here a
+    # signed-in device's plain HTTP still lands on the portal page.
+    portal_append_nat_exempts || return 1
     # shellcheck disable=SC2086
     $IPT -t nat -A "$NAT_CHAIN" -p tcp --dport 80 -j REDIRECT --to-ports 80 || return 1
     # shellcheck disable=SC2086
@@ -420,6 +424,22 @@ portal_install_rules() {
     # shellcheck disable=SC2086
     $IPT -F "$CHAIN" 2>/dev/null
     portal_append_clients || return 1
+    # A page cannot be reached by name until DNS answers, and a client whose
+    # resolver is not this phone is otherwise blocked from resolving anything
+    # at all: it sees "no internet" and never asks for the page.
+    # shellcheck disable=SC2086
+    $IPT -A "$CHAIN" -p udp --dport 53 -j ACCEPT || return 1
+    # shellcheck disable=SC2086
+    $IPT -A "$CHAIN" -p tcp --dport 53 -j ACCEPT || return 1
+    # A silent drop on 443 leaves a modern client in a long TLS timeout, which
+    # is how a hotspot ends up "connected, no internet" with no sign-in prompt.
+    # A reset fails the handshake at once so the client falls back to plain
+    # HTTP and meets the page. Best effort: a phone without the REJECT target
+    # must still arm, and 443 then stays dropped.
+    # shellcheck disable=SC2086
+    if ! $IPT -A "$CHAIN" -p tcp --dport 443 -j REJECT --reject-with tcp-reset 2>/dev/null; then
+        portal_log "the TLS reset rule could not be installed; 443 stays dropped"
+    fi
     # shellcheck disable=SC2086
     $IPT -A "$CHAIN" -j DROP || return 1
     # shellcheck disable=SC2086
@@ -427,6 +447,20 @@ portal_install_rules() {
         # shellcheck disable=SC2086
         $IPT -I FORWARD 1 -i "$_iface" -j "$CHAIN" || return 1
     fi
+    return 0
+}
+
+# One RETURN per registered MAC, ahead of the REDIRECT. A registered device
+# is exempt from the capture, not only from the DROP.
+portal_append_nat_exempts() {
+    [ -f "$CLIENTS_FILE" ] || return 0
+    while IFS='|' read -r _nem_mac _nem_label _nem_first _nem_last _nem_state; do
+        [ -n "$_nem_mac" ] || continue
+        [ "$_nem_state" = "active" ] || continue
+        scgkeg_valid_mac "$_nem_mac" || continue
+        # shellcheck disable=SC2086
+        $IPT -t nat -A "$NAT_CHAIN" -m mac --mac-source "$_nem_mac" -j RETURN || return 1
+    done < "$CLIENTS_FILE"
     return 0
 }
 
@@ -791,6 +825,16 @@ portal_register() {
         fi
         # shellcheck disable=SC2086
         $IPT -S "$CHAIN" 2>/dev/null | "$SCGKEG_GREP" -q -- "--mac-source $_r_mac" || return 1
+        # The exemption from the redirect goes in ahead of it, so the device
+        # that has just signed in can browse plain HTTP like any other client.
+        # shellcheck disable=SC2086
+        if ! $IPT -t nat -C "$NAT_CHAIN" -m mac --mac-source "$_r_mac" -j RETURN 2>/dev/null; then
+            # shellcheck disable=SC2086
+            _rpos=$($IPT -t nat -S "$NAT_CHAIN" 2>/dev/null | "$SCGKEG_GREP" -c -- "-A $NAT_CHAIN")
+            case "$_rpos" in '' | *[!0-9]* | 0) _rpos=1 ;; esac
+            # shellcheck disable=SC2086
+            $IPT -t nat -I "$NAT_CHAIN" "$_rpos" -m mac --mac-source "$_r_mac" -j RETURN || return 1
+        fi
         # The same device has to be let out on IPv6, or it registers and then
         # finds half its traffic blocked. Absent ip6tables is recorded, not
         # assumed away.

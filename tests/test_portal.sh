@@ -175,6 +175,18 @@ filter_rules=$(ipt_show filter)
 nat_rules=$(ipt_show nat)
 assert_contains "$filter_rules" "-A SCGKEG_PORTAL -j DROP" "the gate ends in DROP"
 assert_contains "$filter_rules" "-A FORWARD -i $IFACE -j SCGKEG_PORTAL" "the gate is a jump from FORWARD"
+# DNS has to answer before a page can be fetched by name, and a client that
+# resolves against a resolver other than this phone is otherwise dead.
+assert_contains "$filter_rules" "-A SCGKEG_PORTAL -p udp --dport 53 -j ACCEPT" "DNS over UDP is allowed through the gate"
+assert_contains "$filter_rules" "-A SCGKEG_PORTAL -p tcp --dport 53 -j ACCEPT" "DNS over TCP is allowed through the gate"
+# A silent drop on 443 is a TLS timeout, and a TLS timeout is a client that
+# never shows the sign-in prompt. The reset makes it fall back to HTTP.
+assert_contains "$filter_rules" "-A SCGKEG_PORTAL -p tcp --dport 443 -j REJECT --reject-with tcp-reset" "TLS is reset instead of silently dropped"
+dns_line=$(printf '%s\n' "$filter_rules" | grep -n -- '--dport 53 -j ACCEPT' | cut -d: -f1 | head -1)
+tls_line=$(printf '%s\n' "$filter_rules" | grep -n -- '--dport 443 -j REJECT' | cut -d: -f1 | head -1)
+drop_line_hp=$(printf '%s\n' "$filter_rules" | grep -n -- '-A SCGKEG_PORTAL -j DROP' | cut -d: -f1 | head -1)
+assert_eq "$([ "${dns_line:-0}" -lt "${drop_line_hp:-0}" ] && echo yes || echo no)" "yes" "the DNS accept comes before the DROP"
+assert_eq "$([ "${tls_line:-0}" -lt "${drop_line_hp:-0}" ] && echo yes || echo no)" "yes" "the TLS reset comes before the DROP"
 assert_contains "$nat_rules" "-j REDIRECT --to-ports 80" "port 80 is redirected to the portal on this phone"
 # The rule must not name an address: the gateway is read at arm time and can be
 # stale after an interface change or different on another phone, which is the
@@ -222,7 +234,13 @@ order=$(ipt_show filter | grep -- '-A SCGKEG_PORTAL' | tr '\n' ' ')
 case "$order" in
     *"$IFACE"*) : ;;
 esac
-assert_contains "$order" "-m mac --mac-source aa:bb:cc:dd:ee:01 -j ACCEPT -A SCGKEG_PORTAL -j DROP" "the per-MAC ACCEPT comes before the DROP"
+acc_line=$(ipt_show filter | grep -n -- '--mac-source aa:bb:cc:dd:ee:01 -j ACCEPT' | cut -d: -f1 | head -1)
+drop_line=$(ipt_show filter | grep -n -- '-A SCGKEG_PORTAL -j DROP' | cut -d: -f1 | head -1)
+assert_eq "$([ "${acc_line:-0}" -lt "${drop_line:-0}" ] && echo yes || echo no)" "yes" "the per-MAC ACCEPT comes before the DROP"
+assert_contains "$(ipt_show nat)" "-A SCGKEG_PORTAL_NAT -m mac --mac-source aa:bb:cc:dd:ee:01 -j RETURN" "registration exempts the device from the redirect"
+ret_line=$(ipt_show nat | grep -n -- '--mac-source aa:bb:cc:dd:ee:01 -j RETURN' | cut -d: -f1 | head -1)
+red_line=$(ipt_show nat | grep -n -- 'REDIRECT --to-ports 80' | cut -d: -f1 | head -1)
+assert_eq "$([ "${ret_line:-0}" -lt "${red_line:-0}" ] && echo yes || echo no)" "yes" "the exemption is ahead of the redirect, not behind it"
 run_script portal.sh register aa:bb:cc:dd:ee:01 "phone" >/dev/null 2>&1
 assert_eq "$(grep -c 'aa:bb:cc:dd:ee:01' "$DATA/portal/clients.tsv" 2>/dev/null)" "1" "registering the same device twice keeps one row"
 assert_eq "$(grep -c -- '--mac-source aa:bb:cc:dd:ee:01' <<EOF
