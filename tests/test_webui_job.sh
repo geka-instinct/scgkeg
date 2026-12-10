@@ -71,4 +71,51 @@ case "$out" in
     *) fail "a failing job never finished (got: $out)" ;;
 esac
 
+# --- the argument allowlist ---------------------------------------------------
+# The bridge never accepts a free-form command: a script on the list can still
+# only be started with the verbs the validator knows. portal.sh is the first
+# allowed script with one, so it is where that rule gets pinned.
+if run_script webui_job.sh start j4 portal.sh unregister aa:bb:cc:dd:ee:01 >/dev/null 2>&1; then
+    pass "revoking a device is accepted with a well-formed MAC"
+else
+    fail "revoking a device with a well-formed MAC was refused"
+fi
+for bad in "aa:bb:cc:dd:ee" "aa-bb-cc-dd-ee-01" "aa:bb:cc:dd:ee:01; rm -rf /" ""; do
+    if run_script webui_job.sh start j5 portal.sh unregister "$bad" >/dev/null 2>&1; then
+        fail "a malformed MAC was accepted: '$bad'"
+    else
+        pass "a malformed MAC is refused: '${bad:-<empty>}'"
+    fi
+done
+for verb in arm down sweep "unregister aa:bb:cc:dd:ee:01 extra"; do
+    # shellcheck disable=SC2086 # the verbs are split on purpose
+    if run_script webui_job.sh start j6 portal.sh $verb >/dev/null 2>&1; then
+        fail "portal.sh $verb was accepted by the bridge"
+    else
+        pass "portal.sh $verb is refused by the bridge"
+    fi
+done
+if run_script webui_job.sh start j7 portal.sh list >/dev/null 2>&1; then
+    pass "the read verbs are allowed"
+else
+    fail "portal.sh list was refused"
+fi
+
+# --- the two allowlists ------------------------------------------------------
+# api.js guards the direct bridge call and webui_job.sh guards a detached job.
+# They are deliberately not equal (webui_job.sh does not carry discovery.sh,
+# connectivity.sh, quotas.sh or datapath_probe.sh), but the page must be able
+# to start a job for every script the bridge accepts, or the button is dead
+# while the bridge would have taken it. That one-way containment is the
+# invariant; a name missing on either side breaks this assertion.
+bridge_list=$(sed -n 's/^ALLOWED_SCRIPTS="\(.*\)"$/\1/p' "$PROJECT_ROOT/scripts/webui_job.sh" | tr ' ' '\n' | sort)
+page_list=$(sed -n 's/.*const ALLOWED_SCRIPTS = new Set(\[\(.*\)\]);.*/\1/p' "$PROJECT_ROOT/webroot/js/api.js" | tr ',' '\n' | tr -d ' "' | sort)
+missing=$(printf '%s\n' "$bridge_list" | while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    printf '%s\n' "$page_list" | grep -qx "$name" || printf '%s ' "$name"
+done)
+assert_eq "$missing" "" "every script the job bridge accepts is one the page is allowed to call"
+assert_contains "$page_list" "portal.sh" "the page's allowlist carries portal.sh"
+assert_contains "$bridge_list" "portal.sh" "the bridge's allowlist carries portal.sh"
+
 finish

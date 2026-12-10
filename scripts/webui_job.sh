@@ -49,7 +49,7 @@ fi
 scgkeg_init_state || exit 1
 
 JOBS_DIR="$SCGKEG_RUN_DIR/webui-jobs"
-ALLOWED_SCRIPTS="hotspot.sh qos_engine.sh device_manager.sh timers.sh proof.sh offload.sh analytics.sh database.sh doctor.sh diag_export.sh quotas.sh"
+ALLOWED_SCRIPTS="hotspot.sh qos_engine.sh device_manager.sh timers.sh proof.sh offload.sh analytics.sh database.sh doctor.sh diag_export.sh quotas.sh portal.sh"
 
 valid_id() {
     case "${1:-}" in
@@ -65,6 +65,28 @@ script_allowed() {
         *" ${1:-} "*) return 0 ;;
     esac
     return 1
+}
+
+# A script can be allowed and still not accept arbitrary arguments: the
+# browser chooses them, so anything that changes state is checked by shape
+# here rather than trusted. portal.sh is the first allowed script with a verb,
+# so it is the first to need a validator. Adding a state-changing verb to it
+# without adding it here makes the bridge refuse it, which is the safe
+# direction to fail.
+args_allowed() {
+    _aa_script="${1:-}"
+    shift || true
+    case "$_aa_script" in
+        portal.sh)
+            case "${1:-}" in
+                list | status | pending) [ "$#" -eq 1 ] ;;
+                enable | disable) [ "$#" -eq 1 ] ;;
+                unregister) [ "$#" -eq 2 ] && scgkeg_valid_mac "${2:-}" ;;
+                *) return 1 ;;
+            esac
+            ;;
+        *) return 0 ;;
+    esac
 }
 
 # Finished jobs older than an hour are dropped, so the run directory does not
@@ -103,6 +125,7 @@ start_job() {
     shift 2
     valid_id "$id" || { printf 'webui_job.sh: invalid job id\n' >&2; return 2; }
     script_allowed "$script" || { printf 'webui_job.sh: unsupported backend script: %s\n' "$script" >&2; return 2; }
+    args_allowed "$script" "$@" || { printf 'webui_job.sh: unsupported arguments for %s\n' "$script" >&2; return 2; }
     "$SCGKEG_MKDIR" -p "$JOBS_DIR" 2>/dev/null || return 1
     job="$JOBS_DIR/$id"
     "$SCGKEG_RM" -rf "$job" 2>/dev/null || true
