@@ -38,6 +38,19 @@ exit 0
 EOF
 chmod 0755 "$BIN/portal-httpd-stub" "$BIN/portal-probe-stub" "$BIN/fast-sleep"
 
+# The IPv6 gate shares the mock binary with its own state directory, so the
+# teardown paths remove a real v6 chain instead of finding the host's.
+export IPT6_STATE="$TMP/ipt6state"
+mkdir -p "$IPT6_STATE"
+cat > "$BIN/ip6tables" <<'EOF6'
+#!/bin/sh
+IPT_STATE="${IPT6_STATE:-$IPT_STATE}"
+export IPT_STATE
+exec "$(dirname "$0")/iptables" "$@"
+EOF6
+chmod 0755 "$BIN/ip6tables"
+export SCGKEG_IP6TABLES="$BIN/ip6tables"
+
 export SCGKEG_HTTPD="$BIN/portal-httpd-stub"
 export SCGKEG_PORTAL_PROBE="$BIN/portal-probe-stub"
 export SCGKEG_SLEEP="$BIN/fast-sleep"
@@ -46,8 +59,8 @@ reset_env() {
     # uninstall.sh removes the whole state directory on a clean run, so every
     # reset has to put its directories back, not only the iptables mock state.
     mkdir -p "$RUN" "$DATA" "$SCGKEG_CONFIG_DIR" "$SCGKEG_LOG_DIR" 2>/dev/null || true
-    rm -rf "$IPT_STATE"
-    mkdir -p "$IPT_STATE"
+    rm -rf "$IPT_STATE" "$IPT6_STATE"
+    mkdir -p "$IPT_STATE" "$IPT6_STATE"
     rm -f "$RUN/portal.state" "$RUN/portal.pid" "$DATA/portal.error"
     rm -rf "$DATA/portal"
     : > "$SETTINGS"
@@ -57,6 +70,10 @@ reset_env() {
 
 ipt_show() {
     "$BIN/iptables" -t "${1:-filter}" -S 2>/dev/null
+}
+
+ipt6_show() {
+    IPT6_STATE="$IPT6_STATE" "$BIN/ip6tables" -S 2>/dev/null
 }
 
 count_log() {
@@ -77,6 +94,7 @@ run_script portal.sh down >/dev/null 2>&1
 assert_eq "$?" "0" "down returns success"
 assert_not_contains "$(ipt_show filter)" "SCGKEG_PORTAL" "down removes the chain and the jump"
 assert_not_contains "$(ipt_show nat)" "SCGKEG_PORTAL_NAT" "down removes the nat chain and the redirect"
+assert_not_contains "$(ipt6_show)" "SCGKEG_PORTAL6" "down removes the IPv6 chain and its jump"
 [ -f "$RUN/portal.state" ] && fail "down leaves no state record behind" || pass "down leaves no state record behind"
 _alive=0
 if [ -n "$server_pid" ] && kill -0 "$server_pid" 2>/dev/null; then

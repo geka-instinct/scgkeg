@@ -61,6 +61,12 @@ IFACE_FILE="$SCGKEG_RUN_DIR/active_iface"
 
 CHAIN="SCGKEG_PORTAL"
 NAT_CHAIN="SCGKEG_PORTAL_NAT"
+# The gate has to hold IPv6 too. iptables and ip6tables are separate rule sets,
+# so a v4-only gate is a gate an IPv6 client walks around: it never sees the
+# page and never registers. Same shape as the v4 chain, no NAT (there is
+# nothing to redirect an IPv6 client to; the page is served over v4).
+CHAIN6="SCGKEG_PORTAL6"
+V6_FILE="$SCGKEG_RUN_DIR/portal.v6"
 SETTINGS="$SCGKEG_CONFIG_DIR/settings.conf"
 
 usage() {
@@ -182,6 +188,62 @@ portal_sha256() {
 
 # A bundled binary is only trusted with a checksum record (bin/README.md):
 # an unverified binary is refused, never run.
+portal_ip6tables_resolve() {
+    if [ -n "${SCGKEG_IP6TABLES:-}" ]; then
+        scgkeg_cmd_usable "$SCGKEG_IP6TABLES" && { printf '%s\n' "$SCGKEG_IP6TABLES"; return 0; }
+        return 1
+    fi
+    for _ip6 in /system/bin/ip6tables /system/xbin/ip6tables; do
+        [ -x "$_ip6" ] && { printf '%s\n' "$_ip6"; return 0; }
+    done
+    if [ -x "$KSU_BUSYBOX" ] && "$KSU_BUSYBOX" --list 2>/dev/null | "$SCGKEG_GREP" -qx 'ip6tables'; then
+        printf '%s ip6tables\n' "$KSU_BUSYBOX"
+        return 0
+    fi
+    if command -v ip6tables >/dev/null 2>&1; then
+        command -v ip6tables
+        return 0
+    fi
+    return 1
+}
+
+# The IPv6 gate: registered MACs accepted, everything else dropped, jumped from
+# FORWARD on the hotspot interface. A missing ip6tables is not a silent pass:
+# the caller records it and the status says so.
+portal_install_rules6() {
+    _i6="$1"
+    [ -n "${IPT6:-}" ] || return 1
+    # shellcheck disable=SC2086
+    $IPT6 -N "$CHAIN6" 2>/dev/null || true
+    # shellcheck disable=SC2086
+    $IPT6 -F "$CHAIN6" 2>/dev/null || true
+    if [ -f "$CLIENTS_FILE" ]; then
+        while IFS='|' read -r _m6 _l6 _f6 _la6 _s6; do
+            [ -n "$_m6" ] || continue
+            [ "$_s6" = "active" ] || continue
+            # shellcheck disable=SC2086
+            $IPT6 -A "$CHAIN6" -m mac --mac-source "$_m6" -j ACCEPT 2>/dev/null || true
+        done < "$CLIENTS_FILE"
+    fi
+    # shellcheck disable=SC2086
+    $IPT6 -A "$CHAIN6" -j DROP || return 1
+    # shellcheck disable=SC2086
+    if ! $IPT6 -C FORWARD -i "$_i6" -j "$CHAIN6" 2>/dev/null; then
+        # shellcheck disable=SC2086
+        $IPT6 -I FORWARD 1 -i "$_i6" -j "$CHAIN6" || return 1
+    fi
+    return 0
+}
+
+portal_readback6() {
+    _ri6="$1"
+    # shellcheck disable=SC2086
+    $IPT6 -S "$CHAIN6" 2>/dev/null | "$SCGKEG_GREP" -q -- "-j DROP" || return 1
+    # shellcheck disable=SC2086
+    $IPT6 -S FORWARD 2>/dev/null | "$SCGKEG_GREP" -q -- "-i $_ri6 -j $CHAIN6" || return 1
+    return 0
+}
+
 portal_bundled_httpd() {
     _bh="$ROOTDIR/bin/httpd"
     [ -x "$_bh" ] || return 1
@@ -426,6 +488,18 @@ portal_remove_rules() {
         # shellcheck disable=SC2086
         $IPT -t nat -X "$NAT_CHAIN" 2>/dev/null || true
     fi
+    IPT6=$(portal_ip6tables_resolve) || IPT6=""
+    if [ -n "${IPT6:-}" ]; then
+        # shellcheck disable=SC2086
+        $IPT6 -D FORWARD -i "$_iface" -j "$CHAIN6" 2>/dev/null || true
+        # shellcheck disable=SC2086
+        $IPT6 -D FORWARD -j "$CHAIN6" 2>/dev/null || true
+        portal_drop_jumps "$CHAIN6" FORWARD
+        # shellcheck disable=SC2086
+        $IPT6 -F "$CHAIN6" 2>/dev/null || true
+        # shellcheck disable=SC2086
+        $IPT6 -X "$CHAIN6" 2>/dev/null || true
+    fi
     return 0
 }
 
@@ -514,6 +588,19 @@ portal_arm() {
         portal_fail readback "the kernel does not show the rules that were just installed"
         return 1
     fi
+    IPT6=$(portal_ip6tables_resolve) || IPT6=""
+    if [ -n "${IPT6:-}" ]; then
+        if ! portal_install_rules6 "$_arm_iface" || ! portal_readback6 "$_arm_iface"; then
+            portal_remove_rules "$_arm_iface"
+            portal_stop_server
+            portal_fail rules6 "the IPv6 gate could not be installed or read back on $_arm_iface"
+            return 1
+        fi
+        printf 'enforced\n' > "$V6_FILE" 2>/dev/null || true
+    else
+        printf 'unavailable\n' > "$V6_FILE" 2>/dev/null || true
+        portal_log "ip6tables is not available: the gate is IPv4 only and IPv6 traffic is NOT held (declared in status)"
+    fi
     portal_write_state armed "$_arm_iface" "$_arm_gw" 0
     "$SCGKEG_RM" -f "$ERROR_FILE" 2>/dev/null || true
     portal_log "armed on $_arm_iface ($_arm_gw); $(portal_client_count) device(s) registered"
@@ -526,6 +613,7 @@ portal_down() {
     [ -n "$_down_iface" ] || _down_iface=$(portal_iface) || _down_iface=""
     portal_remove_rules "$_down_iface"
     portal_stop_server
+    "$SCGKEG_RM" -f "$V6_FILE" 2>/dev/null || true
     portal_clear_state
     return 0
 }
@@ -559,8 +647,7 @@ portal_register() {
     else
         portal_append_row "$CLIENTS_FILE" "$_r_mac|$_r_label|$_now|$_now|active" || return 1
     fi
-    # The rule goes in at position 4: after the DNS and portal ACCEPTs, ahead
-    # of every other device and ahead of the DROP.
+    # The rule goes in ahead of the DROP, which is the last rule in the chain.
     if portal_armed; then
         IPT=$(portal_iptables_resolve) || IPT=""
         _ri=$(portal_state_field iface 2>/dev/null)
@@ -577,6 +664,20 @@ portal_register() {
         fi
         # shellcheck disable=SC2086
         $IPT -S "$CHAIN" 2>/dev/null | "$SCGKEG_GREP" -q -- "--mac-source $_r_mac" || return 1
+        # The same device has to be let out on IPv6, or it registers and then
+        # finds half its traffic blocked. Absent ip6tables is recorded, not
+        # assumed away.
+        IPT6=$(portal_ip6tables_resolve) || IPT6=""
+        if [ -n "${IPT6:-}" ]; then
+            # shellcheck disable=SC2086
+            if ! $IPT6 -C "$CHAIN6" -m mac --mac-source "$_r_mac" -j ACCEPT 2>/dev/null; then
+                # shellcheck disable=SC2086
+                _pos6=$($IPT6 -S "$CHAIN6" 2>/dev/null | "$SCGKEG_GREP" -c -- "-A $CHAIN6")
+                case "$_pos6" in '' | *[!0-9]* | 0) _pos6=1 ;; esac
+                # shellcheck disable=SC2086
+                $IPT6 -I "$CHAIN6" "$_pos6" -m mac --mac-source "$_r_mac" -j ACCEPT || return 1
+            fi
+        fi
         portal_log "registered $_r_mac${_r_label:+ ($_r_label)} on $_ri"
     else
         portal_log "recorded $_r_mac${_r_label:+ ($_r_label)}; the gate is not armed, it applies on the next arm"
@@ -600,6 +701,13 @@ portal_unregister() {
         # shellcheck disable=SC2086
         $IPT -D "$CHAIN" -m mac --mac-source "$_u_mac" -j ACCEPT 2>/dev/null || true
         portal_log "revoked $_u_mac"
+    fi
+    if portal_armed; then
+        IPT6=$(portal_ip6tables_resolve) || IPT6=""
+        if [ -n "${IPT6:-}" ]; then
+            # shellcheck disable=SC2086
+            $IPT6 -D "$CHAIN6" -m mac --mac-source "$_u_mac" -j ACCEPT 2>/dev/null || true
+        fi
     fi
     return 0
 }
@@ -639,9 +747,12 @@ portal_status() {
     _sg=$(portal_state_field gw 2>/dev/null) || _sg=""
     _srv="dead"
     portal_server_pid >/dev/null 2>&1 && _srv="alive"
-    printf 'state=%s iface=%s gateway=%s clients=%s server=%s enabled=%s\n' \
+    _sv6="unavailable"
+    [ -f "$V6_FILE" ] && _sv6=$(scgkeg_trim "$("$SCGKEG_CAT" "$V6_FILE" 2>/dev/null)")
+    [ -n "$_sv6" ] || _sv6="unavailable"
+    printf 'state=%s iface=%s gateway=%s clients=%s server=%s enabled=%s v6=%s\n' \
         "$_st" "${_si:-none}" "${_sg:-none}" "$(portal_client_count)" "$_srv" \
-        "$(portal_enabled && printf yes || printf no)"
+        "$(portal_enabled && printf yes || printf no)" "$_sv6"
 }
 
 # One supervisor cycle. The fail-open order is the whole point: if the

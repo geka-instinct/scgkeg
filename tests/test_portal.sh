@@ -39,6 +39,19 @@ exit 0
 EOF
 chmod 0755 "$BIN/portal-httpd-stub" "$BIN/portal-probe-stub" "$BIN/fast-sleep"
 
+# The IPv6 gate is a separate rule set, so it gets its own mock state: the
+# same mock binary, pointed at its own directory.
+export IPT6_STATE="$TMP/ipt6state"
+mkdir -p "$IPT6_STATE"
+cat > "$BIN/ip6tables" <<'EOF6'
+#!/bin/sh
+IPT_STATE="${IPT6_STATE:-$IPT_STATE}"
+export IPT_STATE
+exec "$(dirname "$0")/iptables" "$@"
+EOF6
+chmod 0755 "$BIN/ip6tables"
+export SCGKEG_IP6TABLES="$BIN/ip6tables"
+
 export SCGKEG_HTTPD="$BIN/portal-httpd-stub"
 export SCGKEG_PORTAL_PROBE="$BIN/portal-probe-stub"
 export SCGKEG_SLEEP="$BIN/fast-sleep"
@@ -47,9 +60,9 @@ export PROBE_NOFETCH="$TMP/probe-nofetch"
 
 reset_env() {
     rm -f "$PROBE_FAIL" "$PROBE_NOFETCH"
-    rm -rf "$IPT_STATE"
-    mkdir -p "$IPT_STATE"
-    rm -f "$RUN/portal.state" "$RUN/portal.pid" "$DATA/portal.error"
+    rm -rf "$IPT_STATE" "$IPT6_STATE"
+    mkdir -p "$IPT_STATE" "$IPT6_STATE"
+    rm -f "$RUN/portal.state" "$RUN/portal.v6" "$RUN/portal.pid" "$DATA/portal.error"
     rm -rf "$DATA/portal"
     : > "$SETTINGS"
     printf 'portal=1\n' >> "$SETTINGS"
@@ -67,6 +80,10 @@ count_log() {
     else
         printf '0\n'
     fi
+}
+
+ipt6_show() {
+    IPT6_STATE="$IPT6_STATE" "$BIN/ip6tables" -S 2>/dev/null
 }
 
 line_of() {
@@ -124,6 +141,10 @@ assert_eq "$(count_log '-N SCGKEG_PORTAL')" "0" "no chain is created when CGI do
 reset_env
 run_script portal.sh arm >/dev/null 2>&1
 assert_eq "$?" "0" "arm succeeds with a working server"
+assert_contains "$(ipt6_show)" "-A SCGKEG_PORTAL6 -j DROP" "the IPv6 chain is installed with the same shape as the IPv4 one"
+assert_contains "$(ipt6_show)" "-i $IFACE -j SCGKEG_PORTAL6" "the IPv6 chain is jumped from FORWARD on the hotspot interface"
+assert_eq "$(cat "$RUN/portal.v6" 2>/dev/null)" "enforced" "the state records that the IPv6 gate is enforced"
+assert_contains "$(run_script portal.sh status 2>/dev/null)" "v6=enforced" "status reports the IPv6 gate as enforced"
 filter_rules=$(ipt_show filter)
 nat_rules=$(ipt_show nat)
 assert_contains "$filter_rules" "-A SCGKEG_PORTAL -j DROP" "the gate ends in DROP"
@@ -139,6 +160,21 @@ assert_contains "$(run_script portal.sh status 2>/dev/null)" "server=alive" "sta
 # has: `-P FORWARD DROP` with no way back when the portal dies.
 assert_eq "$(count_log '-P ')" "0" "arm never writes a policy rule"
 
+# --- no ip6tables: the gate is v4 only, and it says so ----------------------
+
+reset_env
+SCGKEG_IP6TABLES="$BIN/nonexistent" run_script portal.sh arm >/dev/null 2>&1
+assert_eq "$?" "0" "arm still succeeds when ip6tables is absent"
+assert_contains "$(ipt_show filter)" "-j SCGKEG_PORTAL" "the IPv4 gate is up even without ip6tables"
+assert_eq "$(cat "$RUN/portal.v6" 2>/dev/null)" "unavailable" "the state records that IPv6 is not held"
+assert_contains "$(run_script portal.sh status 2>/dev/null)" "v6=unavailable" "status says IPv6 is not held instead of implying it is"
+assert_contains "$(cat "$SCGKEG_LOG_FILE" 2>/dev/null)" "NOT held" "the log says the IPv6 traffic is not held"
+run_script portal.sh down >/dev/null 2>&1
+
+# Back to a clean armed gate for the registration cases below.
+reset_env
+run_script portal.sh arm >/dev/null 2>&1
+
 # --- registration -----------------------------------------------------------
 
 cat > "$DATA/clients.snapshot" <<'EOF'
@@ -150,6 +186,7 @@ run_script portal.sh register aa:bb:cc:dd:ee:01 "phone" >/dev/null 2>&1
 assert_eq "$?" "0" "register accepts a valid MAC"
 assert_contains "$(cat "$DATA/portal/clients.tsv" 2>/dev/null)" "aa:bb:cc:dd:ee:01|phone|" "the device is recorded with its label"
 assert_contains "$(ipt_show filter)" "-A SCGKEG_PORTAL -m mac --mac-source aa:bb:cc:dd:ee:01 -j ACCEPT" "registration installs the per-MAC ACCEPT"
+assert_contains "$(ipt6_show)" "-A SCGKEG_PORTAL6 -m mac --mac-source aa:bb:cc:dd:ee:01 -j ACCEPT" "registration installs the same ACCEPT on the IPv6 chain"
 order=$(ipt_show filter | grep -- '-A SCGKEG_PORTAL' | tr '\n' ' ')
 case "$order" in
     *"$IFACE"*) : ;;
@@ -166,6 +203,7 @@ assert_eq "$?" "2" "register rejects an invalid MAC"
 run_script portal.sh unregister aa:bb:cc:dd:ee:01 >/dev/null 2>&1
 assert_contains "$(cat "$DATA/portal/clients.tsv" 2>/dev/null)" "|revoked" "unregister revokes the row rather than deleting the history"
 assert_not_contains "$(ipt_show filter)" "--mac-source aa:bb:cc:dd:ee:01" "unregister removes the rule"
+assert_not_contains "$(ipt6_show)" "--mac-source aa:bb:cc:dd:ee:01" "unregister removes the IPv6 rule too"
 
 # --- connected but not registered -------------------------------------------
 
@@ -241,6 +279,8 @@ run_script portal.sh down >/dev/null 2>&1
 assert_eq "$?" "0" "down succeeds on an armed portal"
 assert_not_contains "$(ipt_show filter)" "SCGKEG_PORTAL" "down removes the filter chain and the jump"
 assert_not_contains "$(ipt_show nat)" "SCGKEG_PORTAL_NAT" "down removes the nat chain and the jump"
+assert_not_contains "$(ipt6_show)" "SCGKEG_PORTAL6" "down removes the IPv6 gate as well"
+[ -f "$RUN/portal.v6" ] && fail "down clears the IPv6 record" || pass "down clears the IPv6 record"
 assert_eq "$(cat "$RUN/portal.state" 2>/dev/null)" "" "down clears the state record"
 run_script portal.sh down >/dev/null 2>&1
 assert_eq "$?" "0" "down succeeds again when nothing is armed"
