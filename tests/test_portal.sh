@@ -254,6 +254,29 @@ assert_contains "$(cat "$DATA/portal/clients.tsv" 2>/dev/null)" "|revoked" "unre
 assert_not_contains "$(ipt_show filter)" "--mac-source aa:bb:cc:dd:ee:01" "unregister removes the rule"
 assert_not_contains "$(ipt6_show)" "--mac-source aa:bb:cc:dd:ee:01" "unregister removes the IPv6 rule too"
 
+# --- a device registered before arming is exempt from the redirect ----------
+# The exemption is installed from the client store at arm time, and that is
+# what a reboot or a re-arm relies on: without it a device that signed in
+# before the restart is captured by the redirect again and sees the page.
+reset_env
+run_script portal.sh register aa:bb:cc:dd:ee:09 "laptop" >/dev/null 2>&1
+assert_eq "$?" "0" "a device can be recorded while the gate is down"
+run_script portal.sh arm >/dev/null 2>&1
+assert_eq "$?" "0" "the gate arms with a device already registered"
+assert_contains "$(ipt_show nat)" "-A SCGKEG_PORTAL_NAT -m mac --mac-source aa:bb:cc:dd:ee:09 -j RETURN" "arming exempts a device that was registered before it"
+pre_line=$(ipt_show nat | grep -n -- '--mac-source aa:bb:cc:dd:ee:09 -j RETURN' | cut -d: -f1 | head -1)
+pre_red=$(ipt_show nat | grep -n -- 'REDIRECT --to-ports 80' | cut -d: -f1 | head -1)
+assert_eq "$([ -n "${pre_line:-}" ] && [ "$pre_line" -lt "${pre_red:-0}" ] && echo yes || echo no)" "yes" "the pre-registered exemption is ahead of the redirect"
+# Registration inserts ahead of the redirect by counting the chain, which is
+# only correct while the redirect is its last rule. Assert that here, so a
+# rule added after the redirect fails by name instead of quietly capturing a
+# device that has already signed in.
+nat_last=$(ipt_show nat | grep -- '-A SCGKEG_PORTAL_NAT' | tail -n 1)
+case "$nat_last" in
+    *"REDIRECT --to-ports 80") pass "the redirect is the last rule in the NAT chain, so the insert position holds" ;;
+    *) fail "the redirect is the last rule in the NAT chain, so the insert position holds (last: $nat_last)" ;;
+esac
+
 # --- connected but not registered -------------------------------------------
 
 reset_env
