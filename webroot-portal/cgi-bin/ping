@@ -6,4 +6,8 @@
 # and silently ignores /cgi-bin/. A portal that cannot accept a form is not a
 # portal, so the arming step probes this file and refuses to install rules when
 # it does not answer.
+PORTAL="${SCGKEG_ROOT:-}/scripts/portal.sh"
+if [ -n "${SCGKEG_ROOT:-}" ] && [ -x "$PORTAL" ] && [ -n "${REMOTE_ADDR:-}" ]; then
+    "$PORTAL" client-request "$REMOTE_ADDR" "${HTTP_HOST:-}" >/dev/null 2>&1 || true
+fi
 printf 'Content-Type: text/plain\r\n\r\npong\n'

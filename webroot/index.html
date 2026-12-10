@@ -144,6 +144,12 @@
         <button id="portalToggle" type="button" data-i18n="portal.switchOn">Switch on</button>
         <button id="refreshPortal" type="button" data-i18n="common.refresh">Refresh</button>
       </div>
+      <div class="spaced" id="portalPreview" hidden>
+        <p data-i18n="portal.previewFirst">First, open this address on the connected test device.</p>
+        <p><code id="portalPreviewUrl" dir="ltr"></code></p>
+        <button id="portalTrial" type="button" disabled></button>
+        <p id="portalTrialHint" hidden><span data-i18n="portal.previewNext">Now open this test address on that same device:</span> <code dir="ltr">http://192.0.2.1/cgi-bin/register</code></p>
+      </div>
       <div id="portalReadAt" class="age" data-i18n="age.notReadYet">not read yet</div>
       <p class="hint" data-i18n="portal.hint">A registered device stays known when its address changes. A device that forgets the network comes back as a new one.</p>
     </div>

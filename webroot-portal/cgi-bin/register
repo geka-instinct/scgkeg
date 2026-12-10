@@ -37,7 +37,13 @@ fi
 
 REMOTE=${REMOTE_ADDR:-}
 if [ -n "$REMOTE" ]; then
-    "$PORTAL" client-request "$REMOTE" >/dev/null 2>&1 || true
+    "$PORTAL" client-request "$REMOTE" "${HTTP_HOST:-}" >/dev/null 2>&1 || true
+    if [ "$("$PORTAL" preview-mode 2>/dev/null)" = preview ]; then
+        page_header
+        printf '%s\n' '<p>صفحة تجربة هوتسبوت SCGKEG وصلت. النت العادي شغال زي ما هو.</p>'
+        page_footer
+        exit 0
+    fi
     MAC=$("$PORTAL" mac-for-ip "$REMOTE" 2>/dev/null)
 fi
 

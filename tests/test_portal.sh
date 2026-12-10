@@ -52,6 +52,7 @@ EOF6
 chmod 0755 "$BIN/ip6tables"
 export SCGKEG_IP6TABLES="$BIN/ip6tables"
 
+export SCGKEG_PORTAL_TEST_FULL_GATE=1
 export SCGKEG_HTTPD="$BIN/portal-httpd-stub"
 export SCGKEG_PORTAL_PROBE="$BIN/portal-probe-stub"
 export SCGKEG_SLEEP="$BIN/fast-sleep"
@@ -63,7 +64,7 @@ reset_env() {
     rm -rf "$IPT_STATE" "$IPT6_STATE"
     mkdir -p "$IPT_STATE" "$IPT6_STATE"
     rm -f "$RUN/portal.state" "$RUN/portal.v6" "$RUN/portal.pid" "$DATA/portal.error"
-    rm -f "$RUN/portal.probe" "$RUN/portal.probe.ticks" "$RUN/portal.retry"
+    rm -f "$RUN/portal.probe" "$RUN/portal.probe.ticks" "$RUN/portal.retry" "$RUN/portal.trial" "$RUN/portal.receipt"
     rm -rf "$DATA/portal"
     : > "$SETTINGS"
     printf 'portal=1\n' >> "$SETTINGS"
@@ -426,6 +427,44 @@ assert_not_contains "$(ipt_show filter)" "-j SCGKEG_PORTAL" "the gate stays off 
 printf '0\n' > "$RUN/portal.retry"
 SCGKEG_PORTAL_RETRY_PAUSE=600 run_script portal.sh tick >/dev/null 2>&1
 assert_contains "$(ipt_show filter)" "-j SCGKEG_PORTAL" "the tick arms again once the pause has ended"
+
+# --- The staged device run cannot drop normal browsing --------------------
+reset_env
+SCGKEG_PORTAL_TEST_FULL_GATE=0 run_script portal.sh tick >/dev/null 2>&1
+assert_contains "$(run_script portal.sh status)" 'state=preview' 'an enabled shipped build defaults to preview'
+assert_not_contains "$(ipt_show nat)" 'SCGKEG_PORTAL_NAT' 'preview does not install interception'
+assert_not_contains "$(ipt_show filter)" 'SCGKEG_PORTAL' 'preview never filters IPv4 forwarding'
+assert_not_contains "$(ipt6_show)" 'SCGKEG_PORTAL6' 'preview never filters IPv6 forwarding'
+run_script portal.sh trial aa:bb:cc:dd:ee:01 >/dev/null 2>&1
+assert_eq "$?" 1 'cannot start interception without a real client receipt'
+run_script portal.sh client-request "$GW" "$GW"
+run_script portal.sh trial aa:bb:cc:dd:ee:01 >/dev/null 2>&1
+assert_eq "$?" 1 'a self-probe does not authorize interception'
+run_script portal.sh client-request 192.168.43.5 "$GW"
+run_script portal.sh trial aa:bb:cc:dd:ee:02 >/dev/null 2>&1
+assert_eq "$?" 1 'cannot target a different device from the observed client'
+run_script portal.sh trial aa:bb:cc:dd:ee:01 >/dev/null 2>&1
+assert_eq "$?" 0 'trial starts after a real client opens the gateway'
+assert_contains "$(ipt_show nat)" '-m mac --mac-source aa:bb:cc:dd:ee:01 -d 192.0.2.1 -p tcp --dport 80 -j SCGKEG_PORTAL_NAT' 'only one MAC and the documentation address are intercepted'
+assert_not_contains "$(ipt_show filter)" '-j SCGKEG_PORTAL' 'even the active trial installs no forwarding DROP'
+assert_not_contains "$(ipt6_show)" '-j SCGKEG_PORTAL6' 'even the active trial installs no IPv6 DROP'
+# The next tick sweeps the trial when the deadline elapses.
+printf '1|aa:bb:cc:dd:ee:01\n' > "$RUN/portal.trial"
+SCGKEG_PORTAL_TEST_FULL_GATE=0 run_script portal.sh tick >/dev/null 2>&1
+assert_not_contains "$(ipt_show nat)" 'SCGKEG_PORTAL_NAT' 'trial expires and removes its NAT jump'
+assert_contains "$(run_script portal.sh status)" 'state=preview' 'the page keeps running without interception'
+run_script portal.sh trial aa:bb:cc:dd:ee:01 >/dev/null 2>&1
+: > "$PROBE_FAIL"
+SCGKEG_PORTAL_TEST_FULL_GATE=0 run_script portal.sh tick >/dev/null 2>&1
+assert_not_contains "$(ipt_show nat)" 'SCGKEG_PORTAL_NAT' 'the first preview health failure removes interception'
+
+# An armed record from an earlier build must not carry a gate into preview.
+reset_env
+run_script portal.sh arm >/dev/null 2>&1
+SCGKEG_PORTAL_TEST_FULL_GATE=0 run_script portal.sh tick >/dev/null 2>&1
+assert_contains "$(run_script portal.sh status)" 'state=preview' 'a legacy armed state migrates to preview without needing a reboot'
+assert_not_contains "$(ipt_show filter)" '-j SCGKEG_PORTAL' 'legacy IPv4 forwarding gate is removed during migration'
+assert_not_contains "$(ipt6_show)" '-j SCGKEG_PORTAL6' 'legacy IPv6 forwarding gate is removed during migration'
 
 # --- the webroot ------------------------------------------------------------
 

@@ -81,7 +81,8 @@ args_allowed() {
             case "${1:-}" in
                 list | status | pending) [ "$#" -eq 1 ] ;;
                 enable | disable) [ "$#" -eq 1 ] ;;
-                unregister) [ "$#" -eq 2 ] && scgkeg_valid_mac "${2:-}" ;;
+                unregister | trial) [ "$#" -eq 2 ] && scgkeg_valid_mac "${2:-}" ;;
+                trial-stop) [ "$#" -eq 1 ] ;;
                 *) return 1 ;;
             esac
             ;;

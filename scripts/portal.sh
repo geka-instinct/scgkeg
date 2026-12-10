@@ -52,6 +52,9 @@ PORTAL_DIR="$SCGKEG_DATA_DIR/portal"
 CLIENTS_FILE="$PORTAL_DIR/clients.tsv"
 SNAPSHOT_FILE="$SCGKEG_DATA_DIR/clients.snapshot"
 STATE_FILE="$SCGKEG_RUN_DIR/portal.state"
+TRIAL_FILE="$SCGKEG_RUN_DIR/portal.trial"
+RECEIPT_FILE="$SCGKEG_RUN_DIR/portal.receipt"
+TRIAL_ADDRESS=192.0.2.1
 ERROR_FILE="$SCGKEG_DATA_DIR/portal.error"
 PID_FILE="$SCGKEG_RUN_DIR/portal.pid"
 SERVER_LOG="$SCGKEG_LOG_DIR/portal-httpd.log"
@@ -143,7 +146,7 @@ portal_state_field() {
     _field="$1"
     [ -f "$STATE_FILE" ] || return 1
     "$SCGKEG_AWK" -F'|' -v f="$_field" '
-        $1 == "armed" || $1 == "degraded" { if (f == "state") print $1; else if (f == "iface") print $2; else if (f == "gw") print $3; else if (f == "fails") print $4 }
+        $1 == "armed" || $1 == "degraded" || $1 == "preview" { if (f == "state") print $1; else if (f == "iface") print $2; else if (f == "gw") print $3; else if (f == "fails") print $4 }
     ' "$STATE_FILE" 2>/dev/null | "$SCGKEG_SED" -n '1p'
 }
 
@@ -575,10 +578,11 @@ portal_arm() {
         portal_fail server "no usable HTTP server (no busybox httpd applet, no verified bundled binary)"
         return 1
     }
-    IPT=$(portal_iptables_resolve) || {
+    IPT=$(portal_iptables_resolve) || IPT=""
+    if [ "${1:-}" != preview ] && [ -z "$IPT" ]; then
         portal_fail iptables "no iptables binary on this phone"
         return 1
-    }
+    fi
     portal_write_conf || {
         portal_fail config "could not write $HTTPD_CONF"
         return 1
@@ -600,6 +604,13 @@ portal_arm() {
         portal_stop_server
         portal_fail selftest-cgi "CGI did not answer on http://$_arm_gw/cgi-bin/ping (fetch rc=$_rc); this build of httpd has no CGI support"
         return 1
+    fi
+    if [ "${1:-}" = preview ]; then
+        portal_write_state preview "$_arm_iface" "$_arm_gw" 0 || { portal_stop_server; return 1; }
+        portal_retry_clear
+        "$SCGKEG_RM" -f "$ERROR_FILE" 2>/dev/null || true
+        portal_log "preview serving the hotspot gateway; no forward or interception rules installed"
+        return 0
     fi
     if ! portal_install_rules "$_arm_iface" "$_arm_gw"; then
         portal_remove_rules "$_arm_iface"
@@ -642,9 +653,96 @@ portal_down() {
     [ -n "$_down_iface" ] || _down_iface=$(portal_iface) || _down_iface=""
     portal_remove_rules "$_down_iface"
     portal_stop_server
-    "$SCGKEG_RM" -f "$V6_FILE" 2>/dev/null || true
+    "$SCGKEG_RM" -f "$V6_FILE" "$TRIAL_FILE" "$RECEIPT_FILE" 2>/dev/null || true
     portal_clear_state
     return 0
+}
+
+# Record only actual CGI requests, without URLs, form values or cookies.
+portal_client_receipt() {
+    scgkeg_valid_ipv4 "$1" || return 1
+    _pcr_gw=$(portal_state_field gw)
+    [ -n "$_pcr_gw" ] && [ "$1" != "$_pcr_gw" ] || return 0
+    portal_log "request reached CGI from $1"
+    [ "$(portal_state_field state)" = preview ] || return 0
+    # BusyBox copies the request host into the CGI environment. Record the
+    # two diagnostic destinations only; do not retain arbitrary headers.
+    case "$2" in
+        "$_pcr_gw" | "$_pcr_gw:80")
+            # A local self-probe cannot authorize interception.
+            _pcr_mac=$(portal_trial_mac "$1") || return 0
+            scgkeg_atomic_write "$RECEIPT_FILE" "$_pcr_mac" || return 1
+            portal_log "direct gateway page reached from client $1"
+            ;;
+        "$TRIAL_ADDRESS" | "$TRIAL_ADDRESS:80") portal_log "trial destination reached CGI from client $1" ;;
+    esac
+}
+
+portal_trial_mac() {
+    _ptm_if=$(portal_state_field iface)
+    scgkeg_valid_iface "$_ptm_if" || return 1
+    _ptm_mac=$("$SCGKEG_IP" neigh show dev "$_ptm_if" 2>/dev/null | "$SCGKEG_AWK" -v addr="$1" '
+        $1 == addr && $NF != "FAILED" && $NF != "INCOMPLETE" {
+            for (i = 2; i < NF; i++) if ($i == "lladdr") { print tolower($(i+1)); exit }
+        }')
+    scgkeg_valid_mac "$_ptm_mac" || return 1
+    printf '%s\n' "$_ptm_mac"
+}
+
+# The trial affects one MAC and one documentation-only address, never a
+# real site's traffic. This path never installs a FORWARD or IPv6 rule.
+portal_trial() {
+    [ "$(portal_state_field state)" = preview ] && portal_enabled || return 1
+    scgkeg_valid_mac "$1" || return 2
+    [ "$("$SCGKEG_CAT" "$RECEIPT_FILE" 2>/dev/null)" = "$1" ] || return 1
+    _ptr_iface=$(portal_state_field iface)
+    _ptr_gw=$(portal_state_field gw)
+    scgkeg_valid_iface "$_ptr_iface" && scgkeg_valid_ipv4 "$_ptr_gw" || return 1
+    [ "$_ptr_iface" = "$(portal_iface)" ] && [ "$_ptr_gw" = "$(portal_gateway "$_ptr_iface")" ] || return 1
+    portal_probe_run || { portal_down; return 1; }
+    IPT=$(portal_iptables_resolve) || return 1
+    _ptr_now=$(scgkeg_now) || return 1
+    scgkeg_valid_uint "$_ptr_now" && [ "$_ptr_now" -gt 0 ] || return 1
+    portal_trial_clear
+    scgkeg_atomic_write "$TRIAL_FILE" "$((_ptr_now + 120))|$1" || return 1
+    # shellcheck disable=SC2086
+    if ! { $IPT -t nat -N "$NAT_CHAIN" &&
+           $IPT -t nat -A "$NAT_CHAIN" -p tcp --dport 80 -j REDIRECT --to-ports 80 &&
+           $IPT -t nat -I PREROUTING 1 -i "$_ptr_iface" -m mac --mac-source "$1" -d "$TRIAL_ADDRESS" -p tcp --dport 80 -j "$NAT_CHAIN"; }; then
+        portal_trial_clear
+        return 1
+    fi
+    portal_log "one-client trial activated for the documentation-only destination"
+}
+
+portal_trial_clear() {
+    if [ -n "${IPT:-}" ]; then
+        portal_drop_jumps "$NAT_CHAIN" PREROUTING nat
+        # shellcheck disable=SC2086
+        $IPT -t nat -F "$NAT_CHAIN" 2>/dev/null || true
+        # shellcheck disable=SC2086
+        $IPT -t nat -X "$NAT_CHAIN" 2>/dev/null || true
+    fi
+    "$SCGKEG_RM" -f "$TRIAL_FILE" 2>/dev/null || true
+}
+
+portal_preview_tick() {
+    _ppt_iface=$(portal_state_field iface)
+    _ppt_gw=$(portal_state_field gw)
+    if [ "$(portal_iface)" != "$_ppt_iface" ] ||
+       [ "$(portal_gateway "$_ppt_iface")" != "$_ppt_gw" ] || ! portal_probe_run; then
+        portal_log "preview path changed or stopped answering; removing the trial"
+        portal_down
+        return 1
+    fi
+    if [ -f "$TRIAL_FILE" ]; then
+        IFS='|' read -r _ppt_deadline _ppt_mac < "$TRIAL_FILE" || _ppt_deadline=0
+        _ppt_now=$(scgkeg_now) || _ppt_now=0
+        if ! scgkeg_valid_uint "$_ppt_deadline" || ! scgkeg_valid_uint "$_ppt_now" ||
+           [ "$_ppt_now" -le 0 ] || [ "$_ppt_now" -ge "$_ppt_deadline" ]; then
+            portal_trial_clear
+        fi
+    fi
 }
 
 portal_append_row() {
@@ -869,9 +967,11 @@ portal_status() {
     else
         _sprobe="off"
     fi
-    printf 'state=%s iface=%s gateway=%s clients=%s server=%s enabled=%s v6=%s probe=%s\n' \
+    _st_receipt=$("$SCGKEG_CAT" "$RECEIPT_FILE" 2>/dev/null) || _st_receipt=none
+    scgkeg_valid_mac "$_st_receipt" || _st_receipt=none
+    printf 'state=%s iface=%s gateway=%s clients=%s server=%s enabled=%s v6=%s probe=%s receipt=%s trial=%s\n'  \
         "$_st" "${_si:-none}" "${_sg:-none}" "$(portal_client_count)" "$_srv" \
-        "$(portal_enabled && printf yes || printf no)" "$_sv6" "$_sprobe"
+        "$(portal_enabled && printf yes || printf no)" "$_sv6" "$_sprobe" "$_st_receipt" "$( [ -f "$TRIAL_FILE" ] && printf yes || printf no )"
 }
 
 # One supervisor cycle. The fail-open order is the whole point: if the
@@ -897,6 +997,16 @@ portal_tick() {
             portal_sweep >/dev/null 2>&1 || true
         fi
         return 0
+    fi
+    if [ "$(portal_state_field state)" = preview ]; then
+        portal_preview_tick
+        return $?
+    fi
+    if portal_armed && [ "${SCGKEG_PORTAL_TEST_FULL_GATE:-0}" != 1 ]; then
+        # The preview build must not inherit an old full-gate record across an update.
+        portal_down
+        portal_supervised_arm
+        return $?
     fi
     if portal_armed; then
         # The hotspot going away takes the gate with it: rules left behind on
@@ -946,7 +1056,7 @@ portal_tick() {
     if portal_retry_paused; then
         return 1
     fi
-    portal_arm && return 0
+    portal_supervised_arm && return 0
     _fails=$(portal_note_failure)
     if [ "$_fails" -ge 2 ]; then
         portal_retry_pause
@@ -997,17 +1107,26 @@ portal_diagnose() {
         printf '(socket table unavailable)\n'
     fi
     printf '\n-- requests observed by portal CGI (client IP only) --\n'
-    if [ -f "$SCGKEG_LOG_FILE" ]; then
-        "$SCGKEG_GREP" -F 'portal: request reached CGI from ' "$SCGKEG_LOG_FILE" | "$SCGKEG_TAIL" -n 20
-    fi
+    for _pdiag_log in "$SCGKEG_LOG_FILE" "$SCGKEG_LOG_DIR/service.log"; do
+        [ -f "$_pdiag_log" ] || continue
+        "$SCGKEG_GREP" -E 'portal: (request reached CGI|direct gateway page reached|trial destination reached)' "$_pdiag_log" | "$SCGKEG_TAIL" -n 20
+        [ "$SCGKEG_LOG_FILE" != "$SCGKEG_LOG_DIR/service.log" ] || break
+    done
     printf 'No CGI entry is not proof that the socket never received a connection.\n'
+}
+
+portal_supervised_arm() {
+    # Full gate is exercised by existing root-side checks only. The next
+    # user build always starts in non-blocking preview mode.
+    if [ "${SCGKEG_PORTAL_TEST_FULL_GATE:-0}" = 1 ]; then portal_arm; else portal_arm preview; fi
 }
 
 portal_ensure() {
     portal_enabled || return 0
+    [ "$(portal_state_field state)" != preview ] || return 0
     portal_armed && return 0
     portal_iface >/dev/null 2>&1 || return 0
-    portal_arm
+    portal_supervised_arm
 }
 
 # --- main -------------------------------------------------------------------
@@ -1025,13 +1144,13 @@ if [ -z "${SCGKEG_NO_MAIN:-}" ]; then
         list) shift; portal_list ;;
         status) shift; portal_status ;;
         diagnose) shift; portal_diagnose ;;
+        preview-mode) portal_state_field state ;;
         resolve) shift; portal_httpd_resolve ;;
         sweep) shift; IPT=$(portal_iptables_resolve) || IPT=""; portal_sweep ;;
         mac-for-ip) shift; scgkeg_mac_for_ip "${1:-}" ;;
-        client-request)
-            shift
-            scgkeg_valid_ipv4 "${1:-}" && portal_log "request reached CGI from $1"
-            ;;
+        client-request) shift; portal_client_receipt "${1:-}" "${2:-}" ;;
+        trial) shift; portal_trial "${1:-}" ;;
+        trial-stop) IPT=$(portal_iptables_resolve) || IPT=""; portal_trial_clear ;;
         pending) shift; portal_pending ;;
         enable)
             shift

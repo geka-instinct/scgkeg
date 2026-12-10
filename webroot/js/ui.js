@@ -9,7 +9,7 @@
 
 import api, { assertRate, assertDuration, assertMAC, parseJobStatus, setTranslator } from "./api.js";
 import { parseDaily, formatBytes, bindResponsive, redrawLast } from "./charts.js";
-import { t, setLang, applyToDom, enumLabel } from "./i18n.js";
+import { t, getLang, setLang, applyToDom, enumLabel } from "./i18n.js";
 
 // api.js throws its own messages (a broken bridge is exactly when they matter),
 // so it gets the dictionary once, here, and falls back to English without it.
@@ -182,7 +182,7 @@ function scheduleDelayedRefresh(delayMs, refreshFn) {
 function stampUpdated(ok = true) {
   const element = $("lastUpdated");
   if (!element) return;
-  const time = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", timeZone: "UTC" });
+  const time = new Date().toLocaleTimeString(getLang() === "ar" ? "ar-EG" : [], { hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23", timeZone: "UTC" });
   element.textContent = ok ? t("common.updated", { time }) : t("common.refreshFailedAt", { time });
 }
 
@@ -829,6 +829,29 @@ async function refreshPortal() {
     }
   }
 
+  const status = portalFields(data.status);
+  const preview = $("portalPreview");
+  const trial = $("portalTrial");
+  if (preview && trial) {
+    preview.hidden = status.state !== "preview";
+    const url = $("portalPreviewUrl");
+    if (url) url.textContent = status.gateway && status.gateway !== "none" ? `http://${status.gateway}/cgi-bin/register` : "";
+    const hint = $("portalTrialHint");
+    if (hint) hint.hidden = status.trial !== "yes";
+    trial.textContent = t(status.trial === "yes" ? "portal.previewStop" : "portal.previewStart");
+    trial.disabled = status.trial !== "yes" && (!status.receipt || status.receipt === "none");
+    trial.onclick = async () => {
+      try {
+        busy(trial, true);
+        const args = status.trial === "yes" ? ["trial-stop"] : ["trial", assertMAC(status.receipt)];
+        await runJob(t(status.trial === "yes" ? "portal.previewStop" : "portal.previewStart"), "portal.sh", args);
+        await refreshPortal();
+      } catch (error) {
+        busy(trial, false);
+        noticeError(error);
+      }
+    };
+  }
   setAge("portalReadAt", Date.now());
 }
 
