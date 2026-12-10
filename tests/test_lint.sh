@@ -134,4 +134,35 @@ undefined_helpers=$(
 
 assert_eq "$undefined_helpers" "" "every scgkeg_* helper that is called is defined somewhere in the repo"
 
+# --- ShellCheck, with the workflow's own rules ------------------------------
+# CI ran ShellCheck as a separate step and this suite did not, so a green local
+# run said nothing about the check that actually blocks the build. That is how
+# three SC2034 warnings reached main. The rules below are the workflow's, on the
+# workflow's file list, with its exclusions; when the binary is not installed the
+# suite says so by name instead of passing quietly.
+SC_BIN=${SCGKEG_SHELLCHECK:-}
+if [ -z "$SC_BIN" ]; then
+    SC_BIN=$(command -v shellcheck 2>/dev/null || true)
+fi
+if [ -z "$SC_BIN" ]; then
+    printf 'SKIP: shellcheck is not installed here; the workflow still runs it (SC2086,SC1090,SC3043 excluded)\n'
+else
+    sc_out=$("$SC_BIN" -S warning -s sh -e SC2086,SC1090,SC3043 \
+        "$PROJECT_ROOT"/post-fs-data.sh "$PROJECT_ROOT"/service.sh \
+        "$PROJECT_ROOT"/uninstall.sh "$PROJECT_ROOT"/action.sh \
+        "$PROJECT_ROOT"/scripts/*.sh "$PROJECT_ROOT"/build.sh \
+        "$PROJECT_ROOT"/tests/*.sh 2>&1)
+    assert_eq "$sc_out" "" "ShellCheck is clean on the workflow's file list and rules"
+
+    # The rule is only worth anything if it can fire. A file with an unused
+    # variable is handed to the same invocation; SC2034 must come back.
+    sc_red="$TMP/sc2034-red.sh"
+    printf '%s\n' '#!/bin/sh' 'UNUSED_THING=1' 'printf "ok\\n"' > "$sc_red"
+    sc_red_out=$("$SC_BIN" -S warning -s sh -e SC2086,SC1090,SC3043 "$sc_red" 2>&1)
+    case "$sc_red_out" in
+        *SC2034*) pass "SC2034 fires on an unused variable (the rule is live)" ;;
+        *) fail "SC2034 did not fire on an unused variable: $sc_red_out" ;;
+    esac
+fi
+
 finish
