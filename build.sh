@@ -66,6 +66,15 @@ if [ -f "$STAGE/bin/tc" ]; then
     chmod 0755 "$STAGE/bin/tc"
 fi
 
+# The portal's CGI entry points are not .sh, so the generic rule leaves them
+# at 0644 and busybox httpd refuses to run a CGI that is not executable. The
+# boot repair would put it right on the next boot, but the portal has to work
+# on the boot it was installed, and a zip whose CGI cannot run is a portal
+# that fails its own arming self-test for a reason nobody can see.
+if [ -d "$STAGE/webroot-portal/cgi-bin" ]; then
+    find "$STAGE/webroot-portal/cgi-bin" -type f -exec chmod 0755 {} +
+fi
+
 # A bundled tc is only shippable with a checksum record (bin/tc.sha256),
 # and the record must match the binary. The same rule is covered by
 # tests/test_bundled_tc.sh; this gate stops a bad binary at packaging
