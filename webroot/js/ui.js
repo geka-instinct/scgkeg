@@ -708,6 +708,23 @@ function portalWord(value) {
   return enumLabel("portal.enum", value);
 }
 
+// The portal is off by default, so this is the control that puts the gate on a
+// hotspot at all. It writes the setting and re-reads; the supervisor's next
+// cycle arms the gate, which is why the button says "switch on" and not "armed".
+async function togglePortal(button) {
+  const wanted = button && button.dataset.next === "1" ? "1" : "0";
+  try {
+    busy(button, true);
+    await api.setSetting("portal", wanted);
+    notice(t(wanted === "1" ? "portal.switchedOn" : "portal.switchedOff"), "ok");
+    await refreshPortal();
+  } catch (error) {
+    noticeError(error);
+  } finally {
+    busy(button, false);
+  }
+}
+
 async function revokePortalDevice(mac, button) {
   try {
     busy(button, true);
@@ -799,6 +816,18 @@ async function refreshPortal() {
   // something the reader works out by comparing two tables.
   const pendingRows = String(data.pending || "").trim().split(/\r?\n/).filter(Boolean).map(line => line.split("|"));
   fillTable("portalPendingRows", pendingRows, data.ok ? t("portal.pendingEmpty") : detail, 3, row => [row[0], row[1], portalWord(row[2])]);
+
+  // The switch shows the action, not the state: the state is the row above it.
+  const toggle = $("portalToggle");
+  if (toggle) {
+    const on = data.status ? (portalFields(data.status).enabled || "no") === "yes" : false;
+    toggle.dataset.next = on ? "0" : "1";
+    toggle.textContent = t(on ? "portal.switchOff" : "portal.switchOn");
+    if (!toggle.dataset.wired) {
+      toggle.addEventListener("click", () => togglePortal(toggle));
+      toggle.dataset.wired = "1";
+    }
+  }
 
   setAge("portalReadAt", Date.now());
 }

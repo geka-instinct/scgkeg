@@ -22,8 +22,10 @@ away from changing.
    If he wants a name and a number, or a code, the page and the store change and
    nothing else does.
 2. **The portal is off by default.** It does nothing to the hotspot until it is
-   switched on from the WebUI Portal tab. This is what makes landing it safe: on
-   `main` the module behaves exactly as it did before until someone turns it on.
+   switched on from the WebUI Portal tab (`portal.switchOn`, which writes
+   `portal=1` into `config/settings.conf`; the supervisor's next cycle arms the
+   gate). This is what makes landing it safe: on `main` the module behaves
+   exactly as it did before until someone turns it on.
 3. **Registrations do not expire in this version.** No timer, no duration, no
    automatic revocation. A duration is added after the device pass if he wants
    one.

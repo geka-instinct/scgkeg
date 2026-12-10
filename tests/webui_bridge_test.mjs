@@ -415,6 +415,13 @@ resetBridgeState();
     check(orphaned.length === 0,
       "every section the bundle emits is read by api.js", `orphaned: ${orphaned.join(" ")}`);
     contains(apiSource, 'takeSection("portal")', "the portal section has a consumer, not just a builder");
+    // The portal is off by default, so the panel has to carry the control that
+    // turns it on. Without it the only way in is a shell command, and "off by
+    // default" turns into "off forever" for anyone who does not read docs.
+    contains(pageHtml, 'id="portalToggle"', "the portal tab carries the switch that turns the gate on");
+    contains(uiSource, 'api.setSetting("portal"', "the switch writes the portal setting");
+    contains(uiSource, 'function togglePortal(', "the switch has its own handler");
+    contains(uiSource, 'portal.switchOn', "the switch label comes from the dictionary");
     contains(pageHtml, 'id="readOut"', "index.html has the safe-read output pane");
     for (const id of ["readHotspotExplain", "readHotspotStatus", "readDeviceStatus", "readCounters", "readDatapathProbe"]) {
       contains(uiSource, `["${id}"`, `ui.js wires the ${id} button`);
