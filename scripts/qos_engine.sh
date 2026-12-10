@@ -2332,10 +2332,16 @@ remove_owned_upload_filters() (
             # names only one protocol would leave the other behind, and
             # the verification below (any protocol at the prio) would
             # then fail the removal.
-            scgkeg_ingress_del "$dif" "$dprio" ipv6 2>"$ERROR_FILE" || {
-                write_error "failed to delete IPv6 upload police filter prio $dprio for $dip on $dif: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
-                return 1
-            }
+            # The IPv6 sibling only exists where its install succeeded. On this
+            # kernel it does not, and deleting a filter that was never there
+            # writes RTNETLINK 'Invalid argument' into the error file and fails
+            # the removal for a filter nobody installed.
+            if [ "$(scgkeg_ingress_police_count "$dif" "$dprio" ipv6 2>/dev/null || echo 0)" != "0" ]; then
+                scgkeg_ingress_del "$dif" "$dprio" ipv6 2>"$ERROR_FILE" || {
+                    write_error "failed to delete IPv6 upload police filter prio $dprio for $dip on $dif: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
+                    return 1
+                }
+            fi
         done < "$DEVICE_UP_FILE"
     fi
     if [ -n "$owner" ] && scgkeg_iface_exists "$owner" && ingress_present "$owner"; then
@@ -2347,10 +2353,12 @@ remove_owned_upload_filters() (
                 write_error "failed to delete upload police filter prio $SCGKEG_INGRESS_GLOBAL_PRIO on $owner: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
                 return 1
             }
-            scgkeg_ingress_del "$owner" "$SCGKEG_INGRESS_GLOBAL_PRIO" ipv6 2>"$ERROR_FILE" || {
-                write_error "failed to delete IPv6 upload police filter prio $SCGKEG_INGRESS_GLOBAL_PRIO on $owner: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
-                return 1
-            }
+            if [ "$(scgkeg_ingress_police_count "$owner" "$SCGKEG_INGRESS_GLOBAL_PRIO" ipv6 2>/dev/null || echo 0)" != "0" ]; then
+                scgkeg_ingress_del "$owner" "$SCGKEG_INGRESS_GLOBAL_PRIO" ipv6 2>"$ERROR_FILE" || {
+                    write_error "failed to delete IPv6 upload police filter prio $SCGKEG_INGRESS_GLOBAL_PRIO on $owner: $("$SCGKEG_CAT" "$ERROR_FILE" 2>/dev/null)"
+                    return 1
+                }
+            fi
         fi
     fi
     # Verify only after every deletion (device and catch-all): checking

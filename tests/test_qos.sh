@@ -239,6 +239,31 @@ assert_contains "$(cat "$TC_STATE/ingress.wlan1")" "clsact" "clsact qdisc still 
 [ -f "$STATE/data/qos.owner.up" ] && fail "upload ownership survived clear-global-up on clsact" || pass "upload ownership removed on shared clsact"
 [ -f "$STATE/data/global.up.conf" ] && fail "upload policy survived clear-global-up on clsact" || pass "upload policy removed on shared clsact"
 
+# --- a missing IPv6 sibling is not an error -------------------------------
+# The kernel refuses to delete an IPv6 police node that was never installed
+# ("RTNETLINK answers: Invalid argument", the ERROR line in bundle 205318).
+# Removal deleted that sibling blindly after the IPv4 node, so every device
+# removal failed and wrote an error for a filter nobody installed.
+printf 'qdisc clsact ffff: parent ffff:fff1\n' > "$TC_STATE/ingress.wlan1"
+printf 'filter parent ffff: protocol ip pref 11 u32 match ip src 192.0.2.9/32 police rate 500Kbit burst 3000b drop flowid :1\n' > "$TC_STATE/ingressfilters.wlan1"
+printf '192.0.2.9|500|11|wlan1|1700000000\n' > "$STATE/data/qos.devices.up"
+: > "$TC_STATE/ipv6-del-strict"
+out=$(run_script qos_engine.sh clear-global-up 2>&1) && pass "removal succeeds when no IPv6 police was ever installed" || fail "removal failed on a missing IPv6 sibling: $out"
+assert_not_contains "$out" "Invalid argument" "the removal does not report the kernel's missing-filter error"
+[ -f "$STATE/data/qos.devices.up" ] && fail "the device upload record survived the removal" || pass "the device upload record is gone after the removal"
+rm -f "$TC_STATE/ipv6-del-strict"
+
+# With the sibling actually present the delete still has to happen, so the
+# guard above cannot be satisfied by skipping the delete entirely.
+printf 'qdisc clsact ffff: parent ffff:fff1\n' > "$TC_STATE/ingress.wlan1"
+printf 'filter parent ffff: protocol ip pref 11 u32 match ip src 192.0.2.9/32 police rate 500Kbit burst 3000b drop flowid :1\n' > "$TC_STATE/ingressfilters.wlan1"
+printf 'filter parent ffff: protocol ipv6 pref 11 u32 match ip6 src 2001:db8::9/128 police rate 500Kbit burst 3000b drop flowid :1\n' >> "$TC_STATE/ingressfilters.wlan1"
+printf '192.0.2.9|500|11|wlan1|1700000000\n' > "$STATE/data/qos.devices.up"
+: > "$TC_STATE/ipv6-del-strict"
+out=$(run_script qos_engine.sh clear-global-up 2>&1) && pass "removal succeeds with both protocols present" || fail "removal failed with both protocols present: $out"
+assert_not_contains "$(cat "$TC_STATE/ingressfilters.wlan1" 2>/dev/null)" "pref 11" "both nodes at the pref are removed"
+rm -f "$TC_STATE/ipv6-del-strict"
+
 # --- a foreign filter at prio 999 is not replaced -------------------------
 # The install deletes the module's node at prio 999 before adding one, so
 # without this guard it would silently destroy whatever filter already

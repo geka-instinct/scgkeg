@@ -601,6 +601,17 @@ case "$obj:$action" in
     filter:del)
         if ingress_parent "$parent" || [ "$ingress" = "1" ]; then
             file="$state/ingressfilters.$dev"
+            # The kernel on this phone refuses to delete an IPv6 police node
+            # that is not there: "RTNETLINK answers: Invalid argument", which
+            # is the ERROR line in bundle 205318. Opt-in, because most cases
+            # here delete whatever the mock happens to hold.
+            if [ -f "$state/ipv6-del-strict" ] && [ -z "$src" ] &&
+               { [ "$ip6" = "1" ] || [ "$proto" = "ipv6" ]; }; then
+                if [ ! -f "$file" ] || ! grep -q "protocol ipv6 pref $prio " "$file"; then
+                    printf 'RTNETLINK answers: Invalid argument\n' >&2
+                    exit 2
+                fi
+            fi
             if [ -f "$file" ]; then
                 if [ -n "$src" ]; then
                     # A match-scoped delete removes one address only: a
