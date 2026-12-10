@@ -2,7 +2,13 @@ name: build
 
 on:
   push:
-    branches: [main]
+    # Every branch, not just main: a change that only ever runs CI after it
+    # lands has no way to be checked before it lands, and a token that cannot
+    # open a pull request or dispatch a run (403 on both) leaves this as the
+    # only trigger that can test a branch. The counter commit and the release
+    # job are gated on main and on a v* tag, so a branch push runs the tests and
+    # the build and publishes nothing.
+    branches: ['**']
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
