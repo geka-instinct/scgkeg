@@ -11,6 +11,11 @@
 #   - tick takes the gate down when the hotspot interface goes away
 #   - uninstall.sh removes the gate before it removes the state it needs
 set -u
+# This suite covers the teardown of the full forwarding gate, which an enabled
+# shipped build no longer arms by default: it arms into preview. Without the
+# full-gate switch the scenarios below would exercise the preview path and the
+# teardown they exist to prove would never run.
+export SCGKEG_PORTAL_TEST_FULL_GATE=1
 . "$(dirname "$0")/lib.sh"
 write_fixtures
 
