@@ -1,0 +1,173 @@
+#!/bin/sh
+# Mock iptables for the SCGKEG tests.
+#
+# State lives in $IPT_STATE: one "<table>|<chain>|<spec>" line per rule, a
+# "<table>.chains" file for chain existence and a "<table>.policy" file for
+# policies. Every invocation is appended to $IPT_STATE/log in order, so a test
+# can assert what was called and in which order (the fail-open order is an
+# assertion, not a comment).
+#
+# $IPT_FAIL may hold a pattern; an invocation whose arguments match it exits 1,
+# which is how the tests drive the failure branches.
+
+STATE=${IPT_STATE:?IPT_STATE is not set}
+mkdir -p "$STATE" 2>/dev/null || exit 1
+LOG="$STATE/log"
+RULES="$STATE/rules"
+[ -f "$RULES" ] || : > "$RULES"
+: >> "$LOG"
+printf '%s\n' "$*" >> "$LOG"
+
+table=filter
+case "${1:-}" in
+    -t)
+        table=${2:-filter}
+        shift 2
+        ;;
+esac
+
+if [ -n "${IPT_FAIL:-}" ]; then
+    case " $* " in
+        *"$IPT_FAIL"*) exit 1 ;;
+    esac
+fi
+
+chains_file="$STATE/$table.chains"
+policy_file="$STATE/$table.policy"
+[ -f "$chains_file" ] || : > "$chains_file"
+[ -f "$policy_file" ] || : > "$policy_file"
+
+chain_exists() {
+    case "$1" in
+        PREROUTING | INPUT | FORWARD | OUTPUT | POSTROUTING) return 0 ;;
+    esac
+    grep -qx -- "$1" "$chains_file" 2>/dev/null
+}
+
+op=${1:-}
+[ -n "$op" ] || exit 2
+shift
+
+case "$op" in
+    -N)
+        c=${1:-}
+        [ -n "$c" ] || exit 2
+        chain_exists "$c" && exit 1
+        printf '%s\n' "$c" >> "$chains_file"
+        exit 0
+        ;;
+    -F)
+        c=${1:-}
+        if [ -z "$c" ]; then
+            awk -F'|' -v t="$table" '$1 != t' "$RULES" > "$RULES.new" && mv "$RULES.new" "$RULES"
+            exit 0
+        fi
+        awk -F'|' -v t="$table" -v c="$c" '!($1 == t && $2 == c)' "$RULES" > "$RULES.new" && mv "$RULES.new" "$RULES"
+        exit 0
+        ;;
+    -X)
+        c=${1:-}
+        [ -n "$c" ] || exit 2
+        chain_exists "$c" || exit 1
+        if awk -F'|' -v t="$table" -v c="$c" '$1 == t && $2 == c { found = 1 } END { exit !found }' "$RULES"; then
+            exit 1
+        fi
+        grep -vx -- "$c" "$chains_file" > "$chains_file.new" && mv "$chains_file.new" "$chains_file"
+        awk -F'|' -v c="$c" '!($2 == c)' "$policy_file" > "$policy_file.new" && mv "$policy_file.new" "$policy_file"
+        exit 0
+        ;;
+    -A)
+        c=${1:-}
+        shift
+        chain_exists "$c" || exit 1
+        printf '%s|%s|%s\n' "$table" "$c" "$*" >> "$RULES"
+        exit 0
+        ;;
+    -I)
+        c=${1:-}
+        shift
+        chain_exists "$c" || exit 1
+        pos=1
+        case "${1:-}" in
+            '' | *[!0-9]*) : ;;
+            *) pos=$1; shift ;;
+        esac
+        spec="$*"
+        awk -F'|' -v t="$table" -v c="$c" -v p="$pos" -v s="$spec" '
+            { line[NR] = $0; tbl[NR] = $1; ch[NR] = $2 }
+            END {
+                n = 0
+                for (i = 1; i <= NR; i++) {
+                    if (tbl[i] == t && ch[i] == c) {
+                        n++
+                        if (n == p) print t "|" c "|" s
+                    }
+                    print line[i]
+                }
+                if (n < p) print t "|" c "|" s
+            }' "$RULES" > "$RULES.new" && mv "$RULES.new" "$RULES"
+        exit 0
+        ;;
+    -D)
+        c=${1:-}
+        shift
+        spec="$*"
+        if ! grep -qxF -- "$table|$c|$spec" "$RULES" 2>/dev/null; then
+            exit 1
+        fi
+        awk -F'|' -v t="$table" -v c="$c" -v s="$spec" '
+            BEGIN { done = 0 }
+            {
+                if (!done && $1 == t && $2 == c && substr($0, length(t) + length(c) + 3) == s) { done = 1; next }
+                print
+            }' "$RULES" > "$RULES.new" && mv "$RULES.new" "$RULES"
+        exit 0
+        ;;
+    -C)
+        c=${1:-}
+        shift
+        spec="$*"
+        grep -qxF -- "$table|$c|$spec" "$RULES" 2>/dev/null
+        exit $?
+        ;;
+    -P)
+        c=${1:-}
+        p=${2:-}
+        chain_exists "$c" || exit 1
+        awk -F'|' -v c="$c" '$1 != c' "$policy_file" > "$policy_file.new" && mv "$policy_file.new" "$policy_file"
+        printf '%s|%s\n' "$c" "$p" >> "$policy_file"
+        exit 0
+        ;;
+    -S)
+        c=${1:-}
+        if [ -z "$c" ]; then
+            awk -F'|' -v t="$table" '$1 == t { print $2 }' "$RULES" | sort -u | while IFS= read -r ch; do
+                [ -n "$ch" ] || continue
+                pol=$(awk -F'|' -v c="$ch" '$1 == c { print $2; exit }' "$policy_file" 2>/dev/null)
+                if [ -n "$pol" ]; then
+                    printf -- '-P %s %s\n' "$ch" "$pol"
+                else
+                    printf -- '-N %s\n' "$ch"
+                fi
+            done
+            awk -F'|' -v t="$table" '$1 == t && $3 != "" { print "-A " $2 " " $3 }' "$RULES"
+            exit 0
+        fi
+        chain_exists "$c" || exit 1
+        pol=$(awk -F'|' -v c="$c" '$1 == c { print $2; exit }' "$policy_file" 2>/dev/null)
+        if [ -n "$pol" ]; then
+            printf -- '-P %s %s\n' "$c" "$pol"
+        else
+            printf -- '-N %s\n' "$c"
+        fi
+        awk -F'|' -v t="$table" -v c="$c" '$1 == t && $2 == c && $3 != "" { print "-A " $2 " " $3 }' "$RULES"
+        exit 0
+        ;;
+    -L)
+        awk -F'|' -v t="$table" '$1 == t { print $2 " " $3 }' "$RULES"
+        exit 0
+        ;;
+    *)
+        exit 2
+        ;;
+esac

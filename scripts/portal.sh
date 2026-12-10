@@ -1,0 +1,713 @@
+#!/system/bin/sh
+# SCGKEG — captive portal engine
+# Author: GEKA (@GEKA_EP)
+# Channel: https://t.me/SCGKEG
+#
+# A client that connects to the hotspot gets a page and presses one button.
+# The device is then known by its MAC address, which is the only key that
+# survives the address it was handed changing (an IP-keyed portal logs the
+# client out on the next DHCP renewal). The MAC comes from the neighbour
+# table, never from the request: an address is not an identity.
+#
+# Commands:
+#   arm                   start the server, verify it, install the gate
+#   down                  remove the gate, stop the server (idempotent)
+#   ensure                arm when the hotspot is up and the portal is enabled
+#   tick                  one supervisor cycle: fail open first, then retry
+#   register MAC [LABEL]  let one device through the gate
+#   unregister MAC        take one device out of the gate
+#   list                  print the registered devices
+#   status                one line: state, interface, gateway, clients, server
+#   resolve               print the HTTP server that would be used, or nothing
+#   sweep                 remove our chains when no state record exists
+#   mac-for-ip IP         print the MAC that address resolves to
+#
+# The gate is a jump, never a policy. `iptables -P FORWARD DROP` is what every
+# Android portal project in the survey does, and it is how a portal turns into
+# a hotspot with no internet that nobody can sign in to. This script never
+# writes a policy rule: it adds one jump, and removing that jump restores
+# exactly the state the module found.
+#
+# Fail-open invariant: rules exist only while a proven-working server is
+# listening. If the server cannot be resolved, started, probed or read back,
+# no rules are installed. If a live portal's server dies, the gate comes down
+# first and the restart is attempted second.
+
+case "$0" in
+    */*) MODDIR=${0%/*} ;;
+    *) MODDIR=. ;;
+esac
+SCRIPTDIR="$MODDIR"
+[ -f "$SCRIPTDIR/common.sh" ] || SCRIPTDIR="${MODDIR%/scripts}/scripts"
+ROOTDIR=${SCRIPTDIR%/scripts}
+[ -n "$ROOTDIR" ] || ROOTDIR=.
+
+# shellcheck disable=SC1091
+. "$SCRIPTDIR/common.sh" || { printf 'portal.sh: common.sh is missing\n' >&2; exit 1; }
+
+KSU_BUSYBOX="/data/adb/ksu/bin/busybox"
+
+PORTAL_DIR="$SCGKEG_DATA_DIR/portal"
+CLIENTS_FILE="$PORTAL_DIR/clients.tsv"
+STATE_FILE="$SCGKEG_RUN_DIR/portal.state"
+ERROR_FILE="$SCGKEG_DATA_DIR/portal.error"
+PID_FILE="$SCGKEG_RUN_DIR/portal.pid"
+SERVER_LOG="$SCGKEG_LOG_DIR/portal-httpd.log"
+WEBROOT="$ROOTDIR/webroot-portal"
+HTTPD_CONF="$SCGKEG_CONFIG_DIR/portal-httpd.conf"
+IFACE_FILE="$SCGKEG_RUN_DIR/active_iface"
+
+CHAIN="SCGKEG_PORTAL"
+NAT_CHAIN="SCGKEG_PORTAL_NAT"
+SETTINGS="$SCGKEG_CONFIG_DIR/settings.conf"
+
+usage() {
+    "$SCGKEG_CAT" <<'EOF'
+portal.sh — SCGKEG captive portal
+
+  arm                   start the server, verify it, install the gate
+  down                  remove the gate, stop the server
+  ensure                arm when the hotspot is up and the portal is enabled
+  tick                  one supervisor cycle
+  register MAC [LABEL]  let one device through
+  unregister MAC        take one device out
+  list                  print the registered devices
+  status                one line of state
+  resolve               print the HTTP server that would be used
+  sweep                 remove our chains when no state record exists
+  mac-for-ip IP         print the MAC that address resolves to
+EOF
+}
+
+# --- config -----------------------------------------------------------------
+
+portal_enabled() {
+    [ "$(scgkeg_get_config "$SETTINGS" portal 2>/dev/null)" = "1" ]
+}
+
+portal_log() {
+    scgkeg_log "portal: $*"
+}
+
+# Every failure names the step that failed, in the log and in portal.error,
+# so "the portal did not arm" is never a mystery on a phone with no shell.
+portal_fail() {
+    _step="$1"
+    _why="$2"
+    portal_log "arm refused at step '$_step': $_why"
+    scgkeg_atomic_write "$ERROR_FILE" "step=$_step why=$_why" 2>/dev/null || true
+    return 1
+}
+
+# --- what the module currently looks like -----------------------------------
+
+portal_iface() {
+    [ -f "$IFACE_FILE" ] || return 1
+    _iface=$(scgkeg_trim "$("$SCGKEG_CAT" "$IFACE_FILE" 2>/dev/null)")
+    scgkeg_valid_iface "$_iface" || return 1
+    printf '%s\n' "$_iface"
+}
+
+portal_gateway() {
+    _pg_iface="$1"
+    # -o keeps the interface name, the "inet" token and the address on one
+    # line, which is the only form that parses the same on Android and in the
+    # test double.
+    "$SCGKEG_IP" -o -4 addr show dev "$_pg_iface" 2>/dev/null \
+        | "$SCGKEG_AWK" '
+            {
+                for (i = 1; i < NF; i++) {
+                    if ($i == "inet") { cidr = $(i + 1); sub(/\/.*/, "", cidr); print cidr; exit }
+                }
+            }'
+}
+
+portal_state_field() {
+    _field="$1"
+    [ -f "$STATE_FILE" ] || return 1
+    "$SCGKEG_AWK" -F'|' -v f="$_field" '
+        $1 == "armed" || $1 == "degraded" { if (f == "state") print $1; else if (f == "iface") print $2; else if (f == "gw") print $3; else if (f == "fails") print $4 }
+    ' "$STATE_FILE" 2>/dev/null | "$SCGKEG_SED" -n '1p'
+}
+
+portal_armed() {
+    [ "$(portal_state_field state 2>/dev/null)" = "armed" ]
+}
+
+portal_write_state() {
+    _st="$1"
+    _si="$2"
+    _sg="$3"
+    _sf="$4"
+    scgkeg_atomic_write "$STATE_FILE" "$_st|$_si|$_sg|${_sf:-0}"
+}
+
+portal_clear_state() {
+    "$SCGKEG_RM" -f "$STATE_FILE" 2>/dev/null || true
+}
+
+# --- binaries ---------------------------------------------------------------
+
+# Resolved once per process, in the module's usual order: an explicit
+# override for tests, the ROM's binary, the KernelSU BusyBox applet, PATH.
+portal_iptables_resolve() {
+    if [ -n "${SCGKEG_IPTABLES:-}" ]; then
+        scgkeg_cmd_usable "$SCGKEG_IPTABLES" && { printf '%s\n' "$SCGKEG_IPTABLES"; return 0; }
+        return 1
+    fi
+    for _ipt in /system/bin/iptables /system/xbin/iptables; do
+        [ -x "$_ipt" ] && { printf '%s\n' "$_ipt"; return 0; }
+    done
+    if [ -x "$KSU_BUSYBOX" ] && "$KSU_BUSYBOX" --list 2>/dev/null | "$SCGKEG_GREP" -qx 'iptables'; then
+        printf '%s iptables\n' "$KSU_BUSYBOX"
+        return 0
+    fi
+    if command -v iptables >/dev/null 2>&1; then
+        command -v iptables
+        return 0
+    fi
+    return 1
+}
+
+portal_sha256() {
+    if [ -x "$KSU_BUSYBOX" ] && "$KSU_BUSYBOX" --list 2>/dev/null | "$SCGKEG_GREP" -qx 'sha256sum'; then
+        "$KSU_BUSYBOX" sha256sum "$1" 2>/dev/null | "$SCGKEG_AWK" '{ print $1; exit }'
+        return 0
+    fi
+    command -v sha256sum >/dev/null 2>&1 || return 1
+    sha256sum "$1" 2>/dev/null | "$SCGKEG_AWK" '{ print $1; exit }'
+}
+
+# A bundled binary is only trusted with a checksum record (bin/README.md):
+# an unverified binary is refused, never run.
+portal_bundled_httpd() {
+    _bh="$ROOTDIR/bin/httpd"
+    [ -x "$_bh" ] || return 1
+    if [ ! -f "$ROOTDIR/bin/httpd.sha256" ]; then
+        portal_log "bundled bin/httpd has no bin/httpd.sha256; refusing to run it"
+        return 1
+    fi
+    _want=$(scgkeg_trim "$("$SCGKEG_AWK" '{ print tolower($1); exit }' "$ROOTDIR/bin/httpd.sha256" 2>/dev/null)")
+    _got=$(portal_sha256 "$_bh")
+    if [ -z "$_want" ] || [ "$_want" != "$_got" ]; then
+        portal_log "bundled bin/httpd checksum mismatch (want ${_want:-none}, got ${_got:-none}); refusing to run it"
+        return 1
+    fi
+    printf '%s\n' "$_bh"
+}
+
+# Server resolution: override, KernelSU BusyBox httpd, verified bundled
+# binary, nothing. "Nothing" is a real answer and the caller must refuse to
+# arm on it.
+portal_httpd_resolve() {
+    if [ -n "${SCGKEG_HTTPD:-}" ]; then
+        scgkeg_cmd_usable "$SCGKEG_HTTPD" && { printf '%s\n' "$SCGKEG_HTTPD"; return 0; }
+        portal_log "SCGKEG_HTTPD=$SCGKEG_HTTPD is not usable"
+        return 1
+    fi
+    if [ -x "$KSU_BUSYBOX" ] && "$KSU_BUSYBOX" --list 2>/dev/null | "$SCGKEG_GREP" -qx 'httpd'; then
+        printf '%s httpd\n' "$KSU_BUSYBOX"
+        return 0
+    fi
+    portal_bundled_httpd && return 0
+    return 1
+}
+
+# The self-test fetcher. 0 = the body arrived, non-zero = it did not,
+# 2 = inconclusive because nothing on this phone can fetch.
+portal_fetch() {
+    _url="$1"
+    if [ -n "${SCGKEG_PORTAL_PROBE:-}" ]; then
+        $SCGKEG_PORTAL_PROBE "$_url" >/dev/null 2>&1
+        return $?
+    fi
+    if [ -x "$KSU_BUSYBOX" ] && "$KSU_BUSYBOX" --list 2>/dev/null | "$SCGKEG_GREP" -qx 'wget'; then
+        "$KSU_BUSYBOX" wget -q -T 5 -O /dev/null "$_url" >/dev/null 2>&1
+        return $?
+    fi
+    if command -v wget >/dev/null 2>&1; then
+        wget -q -T 5 -O /dev/null "$_url" >/dev/null 2>&1
+        return $?
+    fi
+    return 2
+}
+
+# --- the server -------------------------------------------------------------
+
+portal_write_conf() {
+    "$SCGKEG_MKDIR" -p "$SCGKEG_CONFIG_DIR" 2>/dev/null || true
+    {
+        printf 'H:%s\n' "$WEBROOT"
+        printf 'I:index.html\n'
+        printf 'E404:%s/index.html\n' "$WEBROOT"
+    } > "$HTTPD_CONF" 2>/dev/null || return 1
+    "$SCGKEG_CHMOD" 0600 "$HTTPD_CONF" 2>/dev/null || true
+    return 0
+}
+
+portal_server_pid() {
+    [ -f "$PID_FILE" ] || return 1
+    _pid=$(scgkeg_trim "$("$SCGKEG_CAT" "$PID_FILE" 2>/dev/null)")
+    case "$_pid" in
+        '' | *[!0-9]*) return 1 ;;
+    esac
+    kill -0 "$_pid" 2>/dev/null || return 1
+    printf '%s\n' "$_pid"
+}
+
+# busybox httpd parses -p as a port when the whole argument is numeric and
+# as an address (on port 80) otherwise. Passing the gateway address binds the
+# portal to the hotspot address only, never to the mobile-data interface.
+portal_start_server() {
+    _httpd="$1"
+    _gw="$2"
+    _pid=$(portal_server_pid) && return 0
+    # shellcheck disable=SC2086 # the resolved server may be "busybox httpd"
+    SCGKEG_ROOT="$ROOTDIR" SCGKEG_STATE_DIR="$SCGKEG_STATE_DIR" \
+        $_httpd -f -p "$_gw" -h "$WEBROOT" -c "$HTTPD_CONF" \
+        >> "$SERVER_LOG" 2>&1 &
+    _new=$!
+    printf '%s\n' "$_new" > "$PID_FILE" 2>/dev/null || true
+    "$SCGKEG_CHMOD" 0600 "$PID_FILE" 2>/dev/null || true
+    # The server is given a moment to bind before it is probed; the probe
+    # itself is the authority, not this sleep.
+    scgkeg_sleep 1
+    kill -0 "$_new" 2>/dev/null
+}
+
+# A killed process can linger as a zombie until its new parent reaps it, and
+# `kill -0` still succeeds on a zombie. Reading the state out of /proc keeps a
+# teardown from claiming the server is alive when it is already gone.
+portal_pid_alive() {
+    case "$1" in
+        '' | *[!0-9]*) return 1 ;;
+    esac
+    kill -0 "$1" 2>/dev/null || return 1
+    if [ -r "/proc/$1/stat" ]; then
+        _pal_state=$("$SCGKEG_SED" -n 's/^.*) \([A-Za-z]\).*/\1/p' "/proc/$1/stat" 2>/dev/null || true)
+        [ "$_pal_state" = "Z" ] && return 1
+    fi
+    return 0
+}
+
+portal_stop_server() {
+    _pid=$(portal_server_pid) || _pid=""
+    if [ -n "$_pid" ]; then
+        kill -TERM "$_pid" 2>/dev/null || true
+        _waited=0
+        while [ "$_waited" -lt 5 ] && portal_pid_alive "$_pid"; do
+            scgkeg_sleep 1
+            _waited=$((_waited + 1))
+        done
+        if portal_pid_alive "$_pid"; then
+            kill -KILL "$_pid" 2>/dev/null || true
+            _waited=0
+            while [ "$_waited" -lt 5 ] && portal_pid_alive "$_pid"; do
+                scgkeg_sleep 1
+                _waited=$((_waited + 1))
+            done
+        fi
+        portal_pid_alive "$_pid" && portal_log "server pid $_pid did not exit after KILL"
+    fi
+    "$SCGKEG_RM" -f "$PID_FILE" 2>/dev/null || true
+    return 0
+}
+
+# --- rules ------------------------------------------------------------------
+
+# Every rule this script adds, and nothing else. The interface is passed in
+# so a removed or renamed interface is cleaned up by name, not guessed.
+portal_install_rules() {
+    _iface="$1"
+    _gw="$2"
+    # shellcheck disable=SC2086
+    $IPT -t nat -N "$NAT_CHAIN" 2>/dev/null
+    # shellcheck disable=SC2086
+    $IPT -t nat -F "$NAT_CHAIN" 2>/dev/null
+    # shellcheck disable=SC2086
+    $IPT -t nat -A "$NAT_CHAIN" -p tcp --dport 80 -j DNAT --to-destination "$_gw:80" || return 1
+    # shellcheck disable=SC2086
+    if ! $IPT -t nat -C PREROUTING -i "$_iface" -j "$NAT_CHAIN" 2>/dev/null; then
+        # shellcheck disable=SC2086
+        $IPT -t nat -I PREROUTING 1 -i "$_iface" -j "$NAT_CHAIN" || return 1
+    fi
+
+    # shellcheck disable=SC2086
+    $IPT -N "$CHAIN" 2>/dev/null
+    # shellcheck disable=SC2086
+    $IPT -F "$CHAIN" 2>/dev/null
+    portal_append_clients || return 1
+    # shellcheck disable=SC2086
+    $IPT -A "$CHAIN" -j DROP || return 1
+    # shellcheck disable=SC2086
+    if ! $IPT -C FORWARD -i "$_iface" -j "$CHAIN" 2>/dev/null; then
+        # shellcheck disable=SC2086
+        $IPT -I FORWARD 1 -i "$_iface" -j "$CHAIN" || return 1
+    fi
+    return 0
+}
+
+# One ACCEPT per registered MAC, ahead of the DROP. MAC matching is what
+# survives an address change; the alternative (an ACCEPT per source IP) is
+# what every surveyed project does and it is why they log people out.
+portal_append_clients() {
+    [ -f "$CLIENTS_FILE" ] || return 0
+    while IFS='|' read -r _mac _label _first _last _cstate; do
+        [ -n "$_mac" ] || continue
+        [ "$_cstate" = "active" ] || continue
+        scgkeg_valid_mac "$_mac" || continue
+        # shellcheck disable=SC2086
+        $IPT -A "$CHAIN" -m mac --mac-source "$_mac" -j ACCEPT || return 1
+    done < "$CLIENTS_FILE"
+    return 0
+}
+
+# portal_drop_jumps <chain> <parent> [table]
+# Delete every rule in <parent> whose target is <chain>, using the rule spec
+# the listing returns, so an interface this run does not know about still gets
+# its jump removed.
+portal_drop_jumps() {
+    _dj_chain="$1"
+    _dj_parent="$2"
+    _dj_table="${3:-}"
+    if [ -n "$_dj_table" ]; then
+        # shellcheck disable=SC2086
+        _dj_list=$($IPT -t "$_dj_table" -S "$_dj_parent" 2>/dev/null || true)
+    else
+        # shellcheck disable=SC2086
+        _dj_list=$($IPT -S "$_dj_parent" 2>/dev/null || true)
+    fi
+    [ -n "$_dj_list" ] || return 0
+    printf '%s\n' "$_dj_list" | "$SCGKEG_GREP" -F -- "-j $_dj_chain" | while IFS= read -r _dj_rule; do
+        _dj_spec=${_dj_rule#-A }
+        [ -n "$_dj_spec" ] || continue
+        # shellcheck disable=SC2086 # the spec is a rule, split on purpose
+        if [ -n "$_dj_table" ]; then
+            $IPT -t "$_dj_table" -D $_dj_spec 2>/dev/null || true
+        else
+            $IPT -D $_dj_spec 2>/dev/null || true
+        fi
+    done
+    return 0
+}
+
+portal_remove_rules() {
+    _iface="$1"
+    if [ -n "${IPT:-}" ]; then
+        # The jump is removed by interface, then bare: a leftover from a
+        # crash may have been installed on an interface that no longer
+        # exists, and a jump left behind is what makes a later `-X` fail.
+        if [ -n "$_iface" ]; then
+            # shellcheck disable=SC2086
+            $IPT -D FORWARD -i "$_iface" -j "$CHAIN" 2>/dev/null || true
+            # shellcheck disable=SC2086
+            $IPT -t nat -D PREROUTING -i "$_iface" -j "$NAT_CHAIN" 2>/dev/null || true
+        fi
+        # shellcheck disable=SC2086
+        $IPT -D FORWARD -j "$CHAIN" 2>/dev/null || true
+        # shellcheck disable=SC2086
+        $IPT -t nat -D PREROUTING -j "$NAT_CHAIN" 2>/dev/null || true
+        # With the state record gone the interface is unknown, and a jump
+        # installed with `-i <iface>` does not match a delete without it. The
+        # chain then cannot be deleted (the kernel refuses while it is still
+        # referenced) and the gate keeps blocking every client. So every jump
+        # that names our chain is removed by its own rule spec, whatever
+        # interface it was installed on.
+        portal_drop_jumps "$CHAIN" FORWARD
+        portal_drop_jumps "$NAT_CHAIN" PREROUTING nat
+        # shellcheck disable=SC2086
+        $IPT -F "$CHAIN" 2>/dev/null || true
+        # shellcheck disable=SC2086
+        $IPT -X "$CHAIN" 2>/dev/null || true
+        # shellcheck disable=SC2086
+        $IPT -t nat -F "$NAT_CHAIN" 2>/dev/null || true
+        # shellcheck disable=SC2086
+        $IPT -t nat -X "$NAT_CHAIN" 2>/dev/null || true
+    fi
+    return 0
+}
+
+# Read-back: the portal is armed only when the kernel agrees it is. A rule
+# that cannot be read back is a failure, never a success.
+portal_readback() {
+    _iface="$1"
+    _gw="$2"
+    # shellcheck disable=SC2086
+    $IPT -S "$CHAIN" 2>/dev/null | "$SCGKEG_GREP" -q -- "-j DROP" || return 1
+    # shellcheck disable=SC2086
+    $IPT -S FORWARD 2>/dev/null | "$SCGKEG_GREP" -q -- "-i $_iface -j $CHAIN" || return 1
+    # shellcheck disable=SC2086
+    $IPT -t nat -S "$NAT_CHAIN" 2>/dev/null | "$SCGKEG_GREP" -q -- "--to-destination $_gw:80" || return 1
+    # shellcheck disable=SC2086
+    $IPT -t nat -S PREROUTING 2>/dev/null | "$SCGKEG_GREP" -q -- "-i $_iface -j $NAT_CHAIN" || return 1
+    return 0
+}
+
+# A chain named SCGKEG_PORTAL with no state record is our own crash, not a
+# foreign rule: the names are ours by construction. It is removed at boot so
+# a leftover DROP cannot survive a reboot with no server behind it.
+portal_sweep() {
+    IPT=$(portal_iptables_resolve) || IPT=""
+    _sw_iface=$(portal_state_field iface 2>/dev/null) || _sw_iface=""
+    [ -n "$_sw_iface" ] || _sw_iface=$(portal_iface 2>/dev/null) || _sw_iface=""
+    if [ -n "${IPT:-}" ] && $IPT -S "$CHAIN" >/dev/null 2>&1; then
+        portal_log "found a leftover $CHAIN with no state record; removing it"
+        portal_remove_rules "$_sw_iface"
+        return 0
+    fi
+    return 1
+}
+
+# --- the operations ---------------------------------------------------------
+
+portal_arm() {
+    _arm_iface=$(portal_iface) || {
+        portal_fail iface "no active hotspot interface ($IFACE_FILE)"
+        return 1
+    }
+    _arm_gw=$(portal_gateway "$_arm_iface")
+    [ -n "$_arm_gw" ] || {
+        portal_fail gateway "no IPv4 address on $_arm_iface"
+        return 1
+    }
+    _arm_httpd=$(portal_httpd_resolve) || {
+        portal_fail server "no usable HTTP server (no busybox httpd applet, no verified bundled binary)"
+        return 1
+    }
+    IPT=$(portal_iptables_resolve) || {
+        portal_fail iptables "no iptables binary on this phone"
+        return 1
+    }
+    portal_write_conf || {
+        portal_fail config "could not write $HTTPD_CONF"
+        return 1
+    }
+    portal_start_server "$_arm_httpd" "$_arm_gw" || {
+        portal_fail start "the server did not stay up"
+        return 1
+    }
+    portal_fetch "http://$_arm_gw/"
+    _rc=$?
+    if [ "$_rc" -ne 0 ]; then
+        portal_stop_server
+        portal_fail selftest-index "the page did not answer on http://$_arm_gw/ (fetch rc=$_rc)"
+        return 1
+    fi
+    portal_fetch "http://$_arm_gw/cgi-bin/ping"
+    _rc=$?
+    if [ "$_rc" -ne 0 ]; then
+        portal_stop_server
+        portal_fail selftest-cgi "CGI did not answer on http://$_arm_gw/cgi-bin/ping (fetch rc=$_rc); this build of httpd has no CGI support"
+        return 1
+    fi
+    if ! portal_install_rules "$_arm_iface" "$_arm_gw"; then
+        portal_remove_rules "$_arm_iface"
+        portal_stop_server
+        portal_fail rules "a rule could not be installed on $_arm_iface"
+        return 1
+    fi
+    if ! portal_readback "$_arm_iface" "$_arm_gw"; then
+        portal_remove_rules "$_arm_iface"
+        portal_stop_server
+        portal_fail readback "the kernel does not show the rules that were just installed"
+        return 1
+    fi
+    portal_write_state armed "$_arm_iface" "$_arm_gw" 0
+    "$SCGKEG_RM" -f "$ERROR_FILE" 2>/dev/null || true
+    portal_log "armed on $_arm_iface ($_arm_gw); $(portal_client_count) device(s) registered"
+    return 0
+}
+
+portal_down() {
+    IPT=$(portal_iptables_resolve) || IPT=""
+    _down_iface=$(portal_state_field iface 2>/dev/null) || _down_iface=""
+    [ -n "$_down_iface" ] || _down_iface=$(portal_iface) || _down_iface=""
+    portal_remove_rules "$_down_iface"
+    portal_stop_server
+    portal_clear_state
+    return 0
+}
+
+portal_append_row() {
+    _f="$1"
+    _row="$2"
+    printf '%s\n' "$_row" >> "$_f" 2>/dev/null || return 1
+    "$SCGKEG_CHMOD" 0600 "$_f" 2>/dev/null || true
+    return 0
+}
+
+portal_client_count() {
+    [ -f "$CLIENTS_FILE" ] || { printf '0\n'; return 0; }
+    "$SCGKEG_AWK" -F'|' '$5 == "active" { n++ } END { print n + 0 }' "$CLIENTS_FILE" 2>/dev/null
+}
+
+portal_register() {
+    _r_mac=$(printf '%s' "${1:-}" | "$SCGKEG_TR" 'A-Z' 'a-z')
+    scgkeg_valid_mac "$_r_mac" || { printf 'portal.sh: invalid MAC: %s\n' "${1:-}" >&2; return 2; }
+    _r_label=${2:-}
+    "$SCGKEG_MKDIR" -p "$PORTAL_DIR" 2>/dev/null || true
+    "$SCGKEG_CHMOD" 0700 "$PORTAL_DIR" 2>/dev/null || true
+    _now=$(scgkeg_now)
+    if [ -f "$CLIENTS_FILE" ] && "$SCGKEG_AWK" -F'|' -v m="$_r_mac" '$1 == m { found = 1 } END { exit !found }' "$CLIENTS_FILE"; then
+        _rows=$("$SCGKEG_AWK" -F'|' -v m="$_r_mac" -v t="$_now" -v l="$_r_label" '
+            BEGIN { OFS = "|" }
+            $1 == m { $2 = (l != "" ? l : $2); $4 = t; $5 = "active"; print; next }
+            { print }' "$CLIENTS_FILE" 2>/dev/null)
+        scgkeg_atomic_write "$CLIENTS_FILE" "$_rows" || return 1
+    else
+        portal_append_row "$CLIENTS_FILE" "$_r_mac|$_r_label|$_now|$_now|active" || return 1
+    fi
+    # The rule goes in at position 4: after the DNS and portal ACCEPTs, ahead
+    # of every other device and ahead of the DROP.
+    if portal_armed; then
+        IPT=$(portal_iptables_resolve) || IPT=""
+        _ri=$(portal_state_field iface 2>/dev/null)
+        # shellcheck disable=SC2086
+        if ! $IPT -C "$CHAIN" -m mac --mac-source "$_r_mac" -j ACCEPT 2>/dev/null; then
+            # The DROP is the last rule in the chain, so the new ACCEPT goes in
+            # at the DROP's position: a rule appended after it would never be
+            # reached, and the device would be registered and still blocked.
+            # shellcheck disable=SC2086
+            _pos=$($IPT -S "$CHAIN" 2>/dev/null | "$SCGKEG_GREP" -c -- "-A $CHAIN")
+            case "$_pos" in '' | *[!0-9]* | 0) _pos=1 ;; esac
+            # shellcheck disable=SC2086
+            $IPT -I "$CHAIN" "$_pos" -m mac --mac-source "$_r_mac" -j ACCEPT || return 1
+        fi
+        # shellcheck disable=SC2086
+        $IPT -S "$CHAIN" 2>/dev/null | "$SCGKEG_GREP" -q -- "--mac-source $_r_mac" || return 1
+        portal_log "registered $_r_mac${_r_label:+ ($_r_label)} on $_ri"
+    else
+        portal_log "recorded $_r_mac${_r_label:+ ($_r_label)}; the gate is not armed, it applies on the next arm"
+    fi
+    return 0
+}
+
+portal_unregister() {
+    _u_mac=$(printf '%s' "${1:-}" | "$SCGKEG_TR" 'A-Z' 'a-z')
+    scgkeg_valid_mac "$_u_mac" || { printf 'portal.sh: invalid MAC: %s\n' "${1:-}" >&2; return 2; }
+    [ -f "$CLIENTS_FILE" ] || return 0
+    _rows=$("$SCGKEG_AWK" -F'|' -v m="$_u_mac" '
+        BEGIN { OFS = "|" }
+        $1 == m { $5 = "revoked"; print; next }
+        { print }' "$CLIENTS_FILE" 2>/dev/null)
+    scgkeg_atomic_write "$CLIENTS_FILE" "$_rows" || return 1
+    if portal_armed; then
+        IPT=$(portal_iptables_resolve) || IPT=""
+    fi
+    if portal_armed && [ -n "${IPT:-}" ]; then
+        # shellcheck disable=SC2086
+        $IPT -D "$CHAIN" -m mac --mac-source "$_u_mac" -j ACCEPT 2>/dev/null || true
+        portal_log "revoked $_u_mac"
+    fi
+    return 0
+}
+
+portal_list() {
+    [ -f "$CLIENTS_FILE" ] || return 0
+    "$SCGKEG_CAT" "$CLIENTS_FILE" 2>/dev/null
+}
+
+portal_status() {
+    _st=$(portal_state_field state 2>/dev/null) || _st="down"
+    _si=$(portal_state_field iface 2>/dev/null) || _si=""
+    _sg=$(portal_state_field gw 2>/dev/null) || _sg=""
+    _srv="dead"
+    portal_server_pid >/dev/null 2>&1 && _srv="alive"
+    printf 'state=%s iface=%s gateway=%s clients=%s server=%s enabled=%s\n' \
+        "$_st" "${_si:-none}" "${_sg:-none}" "$(portal_client_count)" "$_srv" \
+        "$(portal_enabled && printf yes || printf no)"
+}
+
+# One supervisor cycle. The fail-open order is the whole point: if the
+# server is gone the gate comes down before anything is retried, so a dead
+# portal can never mean a closed hotspot.
+portal_note_failure() {
+    _nf=$(portal_state_field fails 2>/dev/null)
+    case "$_nf" in
+        '' | *[!0-9]*) _nf=0 ;;
+    esac
+    _nf=$((_nf + 1))
+    portal_write_state degraded "$(portal_iface 2>/dev/null)" "" "$_nf"
+    printf '%s\n' "$_nf"
+}
+
+portal_tick() {
+    IPT=$(portal_iptables_resolve) || IPT=""
+    if ! portal_enabled; then
+        if [ -f "$STATE_FILE" ]; then
+            portal_log "portal is disabled in settings.conf; taking the gate down"
+            portal_down
+        fi
+        return 0
+    fi
+    if portal_armed; then
+        # The hotspot going away takes the gate with it: rules left behind on
+        # an interface that no longer exists are the leftovers that make a
+        # later arm fail on `-X`.
+        _t_if=$(portal_state_field iface 2>/dev/null) || _t_if=""
+        _t_now=$(portal_iface 2>/dev/null) || _t_now=""
+        if [ -z "$_t_now" ] || { [ -n "$_t_if" ] && [ "$_t_if" != "$_t_now" ]; }; then
+            portal_log "the hotspot interface is gone or changed; taking the gate down"
+            portal_down
+            return 0
+        fi
+        portal_server_pid >/dev/null 2>&1 && return 0
+        portal_log "server is gone; removing the gate first, then retrying"
+        portal_down
+        _fails=$(portal_note_failure)
+        if [ "$_fails" -ge 2 ]; then
+            portal_log "two failed restarts; leaving the gate off until the next hotspot cycle"
+            return 1
+        fi
+        portal_arm && return 0
+        return 1
+    fi
+    portal_sweep >/dev/null 2>&1 || true
+    portal_iface >/dev/null 2>&1 || return 0
+    portal_arm && return 0
+    _fails=$(portal_note_failure)
+    if [ "$_fails" -ge 2 ]; then
+        portal_log "two failed restarts; leaving the gate off until the next hotspot cycle"
+    fi
+    return 1
+}
+
+portal_ensure() {
+    portal_enabled || return 0
+    portal_armed && return 0
+    portal_iface >/dev/null 2>&1 || return 0
+    portal_arm
+}
+
+# --- main -------------------------------------------------------------------
+
+if [ -z "${SCGKEG_NO_MAIN:-}" ]; then
+    scgkeg_init_state || { printf 'portal.sh: cannot create the state directory\n' >&2; exit 1; }
+    IPT=""
+    case "${1:-}" in
+        arm) shift; portal_arm ;;
+        down) shift; portal_down ;;
+        ensure) shift; portal_ensure ;;
+        tick) shift; portal_tick ;;
+        register) shift; portal_register "${1:-}" "${2:-}" ;;
+        unregister) shift; portal_unregister "${1:-}" ;;
+        list) shift; portal_list ;;
+        status) shift; portal_status ;;
+        resolve) shift; portal_httpd_resolve ;;
+        sweep) shift; IPT=$(portal_iptables_resolve) || IPT=""; portal_sweep ;;
+        mac-for-ip) shift; scgkeg_mac_for_ip "${1:-}" ;;
+        enable)
+            shift
+            scgkeg_set_config "$SETTINGS" portal 1 || exit 1
+            printf 'portal=1\n'
+            ;;
+        disable)
+            shift
+            scgkeg_set_config "$SETTINGS" portal 0 || exit 1
+            portal_down
+            printf 'portal=0\n'
+            ;;
+        '' | -h | --help | help) usage ;;
+        *) usage >&2; exit 2 ;;
+    esac
+fi

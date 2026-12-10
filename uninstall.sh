@@ -25,6 +25,7 @@ LOCK_DIR="$RUN_DIR/service.lock"
 PID_FILE="$RUN_DIR/service.pid"
 HEARTBEAT_FILE="$RUN_DIR/service.heartbeat"
 QOS="$SCRIPTDIR/qos_engine.sh"
+PORTAL="$SCRIPTDIR/portal.sh"
 
 KSU_BUSYBOX="/data/adb/ksu/bin/busybox"
 if [ -x "$KSU_BUSYBOX" ]; then
@@ -179,6 +180,20 @@ elif [ -d "$LOCK_DIR" ]; then
         else
         log "service supervisor stopped"
     fi
+fi
+
+# The captive portal gate first, while its state record still exists: the
+# record holds the interface the jump was installed on, and a gate left in
+# FORWARD after the state is gone is the case that leaves a hotspot unable to
+# pass traffic until the next reboot.
+if [ -f "$PORTAL" ]; then
+    if run_sh "$PORTAL" down >> "$LOG_FILE" 2>&1; then
+        log "captive portal gate removed"
+    else
+        log "WARNING: portal down returned non-zero; the gate may stay until reboot"
+    fi
+else
+    log "WARNING: portal.sh is missing; a captive portal gate would stay until reboot"
 fi
 
 CLEANUP_OK=0

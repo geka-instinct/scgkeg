@@ -12,7 +12,7 @@ FIXTURE="$TMP/fixture"
 NET="$TMP/net"
 
 mkdir -p "$BIN" "$FIXTURE" "$STATE" "$NET"
-for mock in ip tc iw id getprop uname logcat dmesg ksud magisk dumpsys settings ping; do
+for mock in ip tc iw id getprop uname logcat dmesg ksud magisk dumpsys settings ping iptables; do
     [ -f "$PROJECT_ROOT/tests/mocks/$mock" ] || continue
     cp "$PROJECT_ROOT/tests/mocks/$mock" "$BIN/"
     chmod 0755 "$BIN/$mock"
@@ -25,6 +25,9 @@ export SCGKEG_PING="$BIN/ping"
 
 export IP_FIXTURE="$FIXTURE"
 export TC_STATE="$TMP/tcstate"
+export IPT_STATE="$TMP/iptstate"
+mkdir -p "$IPT_STATE"
+export SCGKEG_IPTABLES="$BIN/iptables"
 export SCGKEG_STATE_DIR="$STATE"
 export SCGKEG_CONFIG_DIR="$STATE/config"
 export SCGKEG_DATA_DIR="$STATE/data"
@@ -132,7 +135,7 @@ EOF
 load_fixture() {
     fixture_dir="$PROJECT_ROOT/tests/fixtures/$1"
     [ -d "$fixture_dir" ] || { fail "unknown fixture: $1"; return 1; }
-    for mock in ip tc iw id getprop uname logcat dmesg ksud magisk; do
+    for mock in ip tc iw id getprop uname logcat dmesg ksud magisk iptables; do
         [ -f "$PROJECT_ROOT/tests/mocks/$mock" ] || continue
         cp "$PROJECT_ROOT/tests/mocks/$mock" "$BIN/"
         chmod 0755 "$BIN/$mock"

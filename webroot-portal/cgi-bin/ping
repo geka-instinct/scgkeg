@@ -1,0 +1,9 @@
+#!/system/bin/sh
+# SCGKEG — CGI self-test target
+#
+# The portal is only armed after a real CGI request succeeds, because CGI is a
+# compile-time option in busybox httpd: a build without it serves static pages
+# and silently ignores /cgi-bin/. A portal that cannot accept a form is not a
+# portal, so the arming step probes this file and refuses to install rules when
+# it does not answer.
+printf 'Content-Type: text/plain\r\n\r\npong\n'

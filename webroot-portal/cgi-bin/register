@@ -1,0 +1,60 @@
+#!/system/bin/sh
+# SCGKEG — portal registration entry point (CGI)
+# Author: GEKA (@GEKA_EP)
+#
+# One button, no fields. The device is identified by the MAC its address
+# resolves to in the neighbour table, never by the address itself: an address
+# is what changes, the MAC is what stays. Nothing the browser sends is echoed
+# back, so there is no page-side injection surface.
+#
+# Page copy is deliberately minimal: what the page collects is GEKA's call and
+# is not decided yet, so this page asks for nothing and says only what it does.
+
+PORTAL="${SCGKEG_ROOT:-}/scripts/portal.sh"
+MAC=""
+
+page_header() {
+    printf 'Content-Type: text/html; charset=utf-8\r\n'
+    printf 'Cache-Control: no-store\r\n'
+    printf '\r\n'
+    printf '%s\n' '<!DOCTYPE html><html lang="ar" dir="rtl"><head>'
+    printf '%s\n' '<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+    printf '%s\n' '<title>SCGKEG</title>'
+    printf '%s\n' '<style>body{margin:0;font-family:system-ui,-apple-system,Roboto,sans-serif;background:#0f172a;color:#e8eefc;display:flex;min-height:100vh;align-items:center;justify-content:center}main{max-width:22rem;padding:2rem;text-align:center}p{line-height:1.7;font-size:1.05rem}</style>'
+    printf '%s\n' '</head><body><main>'
+}
+
+page_footer() {
+    printf '%s\n' '</main></body></html>'
+}
+
+if [ -z "${SCGKEG_ROOT:-}" ] || [ ! -f "$PORTAL" ]; then
+    page_header
+    printf '%s\n' '<p>البوابة مش متظبطة على الموديول.</p>'
+    page_footer
+    exit 0
+fi
+
+REMOTE=${REMOTE_ADDR:-}
+if [ -n "$REMOTE" ]; then
+    MAC=$("$PORTAL" mac-for-ip "$REMOTE" 2>/dev/null)
+fi
+
+if [ -z "$MAC" ]; then
+    page_header
+    printf '%s\n' '<p>لسه مش شايفين جهازك. استنى ثانية وحاول تاني.</p>'
+    page_footer
+    exit 0
+fi
+
+if "$PORTAL" register "$MAC" >/dev/null 2>&1; then
+    page_header
+    printf '%s\n' '<p>تم التسجيل. اقفل الصفحة وكمل شغلك.</p>'
+    page_footer
+    exit 0
+fi
+
+page_header
+printf '%s\n' '<p>التسجيل ما تمش. جرّب تاني، ولو فضلت المشكلة قول لجيكا.</p>'
+page_footer
+exit 0

@@ -27,11 +27,19 @@ VERSION_CODE=$(sed -n 's/^versionCode=//p' module.prop | head -1)
 MODULE_ID=$(sed -n 's/^id=//p' module.prop | head -1)
 [ -n "$VERSION" ] && [ -n "$MODULE_ID" ] || { printf 'module.prop is incomplete\n' >&2; exit 1; }
 [ -f webroot/index.html ] || { printf 'webroot/index.html is missing\n' >&2; exit 1; }
+# The captive portal tree ships with the module: without the page the server
+# has nothing to serve and the arming self-test refuses, and without the CGI
+# the register button cannot work. Fail the build rather than ship either.
+for portal_file in webroot-portal/index.html webroot-portal/cgi-bin/register \
+    webroot-portal/cgi-bin/ping; do
+    [ -f "$portal_file" ] || { printf '%s is missing\n' "$portal_file" >&2; exit 1; }
+done
 for script in post-fs-data.sh service.sh uninstall.sh action.sh; do
     [ -f "$script" ] || { printf '%s is missing\n' "$script" >&2; exit 1; }
 done
 
-for script in post-fs-data.sh service.sh uninstall.sh action.sh scripts/*.sh tests/*.sh; do
+for script in post-fs-data.sh service.sh uninstall.sh action.sh scripts/*.sh tests/*.sh \
+    webroot-portal/cgi-bin/*; do
     sh -n "$script" || { printf 'syntax error in %s\n' "$script" >&2; exit 1; }
 done
 
@@ -41,7 +49,7 @@ rm -rf build
 mkdir -p "$STAGE" dist
 
 cp module.prop post-fs-data.sh service.sh uninstall.sh action.sh README.md CHANGELOG.md LICENSE "$STAGE"/
-cp -r scripts webroot docs bin "$STAGE"/
+cp -r scripts webroot webroot-portal docs bin "$STAGE"/
 
 if [ -n "$UPDATE_JSON" ]; then
     sed -i "/^updateJson=/d" "$STAGE/module.prop"

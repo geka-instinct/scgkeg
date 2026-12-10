@@ -218,6 +218,7 @@ TIMERS="$SCRIPTDIR/timers.sh"
 QUOTAS="$SCRIPTDIR/quotas.sh"
 OFFLOAD="$SCRIPTDIR/offload.sh"
 PROBE="$SCRIPTDIR/datapath_probe.sh"
+PORTAL="$SCRIPTDIR/portal.sh"
 
 log "service supervisor started; module=$ROOTDIR boot_wait=${boot_wait}s interval=${INTERVAL}s"
 
@@ -291,6 +292,13 @@ while [ ! -e "$STOP_FILE" ]; do
         fi
     else
         log "WARNING: hotspot.sh is missing from $SCRIPTDIR"
+    fi
+
+    # The captive portal is ticked every cycle, with or without a hotspot:
+    # with one it re-arms a dead server, without one it takes a leftover gate
+    # down instead of leaving the next hotspot half-broken.
+    if [ -f "$PORTAL" ]; then
+        run_sh "$PORTAL" tick >> "$LOG_FILE" 2>&1 || log "portal tick returned non-zero"
     fi
 
         # Sleep in 1 s slices so a stop request is noticed within ~1 s at

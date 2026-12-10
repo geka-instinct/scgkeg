@@ -39,7 +39,11 @@ cp "$PROJECT_ROOT"/post-fs-data.sh "$PROJECT_ROOT"/service.sh "$PROJECT_ROOT"/un
     "$PROJECT_ROOT"/action.sh "$PROJECT_ROOT"/build.sh "$PROJECT_ROOT"/module.prop "$STAGE"/
 cp "$PROJECT_ROOT"/scripts/*.sh "$STAGE/scripts"/
 cp "$PROJECT_ROOT"/tests/mocks/* "$STAGE/tests/mocks"/ 2>/dev/null || true
-chmod 0755 "$STAGE"/*.sh "$STAGE"/scripts/*.sh "$STAGE"/tests/mocks/*
+mkdir -p "$STAGE/webroot-portal/cgi-bin"
+cp "$PROJECT_ROOT"/webroot-portal/index.html "$STAGE/webroot-portal"/
+cp "$PROJECT_ROOT"/webroot-portal/cgi-bin/* "$STAGE/webroot-portal/cgi-bin"/
+chmod 0755 "$STAGE"/*.sh "$STAGE"/scripts/*.sh "$STAGE"/tests/mocks/* \
+    "$STAGE"/webroot-portal/cgi-bin/*
 mkdir -p "$MST/config" "$MST/data" "$MST/run" "$MST/log" "$MST/backup"
 chmod 0700 "$MST" "$MST/config" "$MST/data" "$MST/run" "$MST/log" "$MST/backup"
 printf '1\n' > "$MST/config/schema.version"
@@ -95,7 +99,20 @@ assert_not_contains "$doc" "OK   file-modes:" "no clean bill of health while a m
 # The boot repair puts it right again.
 staged_boot_ok
 assert_eq "$(stat -c %a "$STAGE/scripts/diag_export.sh")" "755" "boot repair restores 0755 on diag_export.sh"
-assert_contains "$(cat "$MST/log/boot.log" 2>/dev/null)" "permission repair: ensured 0755 on 35 executable(s), 0600 on 4 state file(s)" "boot repair logs what it ensured"
+# The count is derived from the staged tree with the same file lists the boot
+# repair walks, so adding a script does not turn this into a stale number, and
+# a repair that stops counting or chmodding a whole group still fails here.
+expected_exec=0
+for f in "$STAGE/post-fs-data.sh" "$STAGE/service.sh" "$STAGE/uninstall.sh" \
+    "$STAGE/action.sh" "$STAGE/build.sh" "$STAGE/bin/tc"; do
+    [ -f "$f" ] && expected_exec=$((expected_exec + 1))
+done
+for f in "$STAGE"/scripts/*.sh "$STAGE"/tests/mocks/* "$STAGE"/webroot-portal/cgi-bin/*; do
+    [ -f "$f" ] && expected_exec=$((expected_exec + 1))
+done
+assert_contains "$(cat "$MST/log/boot.log" 2>/dev/null)" "permission repair: ensured 0755 on $expected_exec executable(s), 0600 on 4 state file(s)" "boot repair logs what it ensured"
+assert_eq "$(stat -c %a "$STAGE/webroot-portal/cgi-bin/register" 2>/dev/null)" "755" "boot repair makes the portal CGI executable"
+assert_eq "$(stat -c %a "$STAGE/webroot-portal/cgi-bin/ping" 2>/dev/null)" "755" "boot repair makes the portal CGI self-test executable"
 doc=$(staged_doctor 2>&1); rc=$?
 assert_eq "$rc" "0" "doctor passes after the boot repair"
 

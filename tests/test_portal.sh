@@ -1,0 +1,258 @@
+#!/bin/sh
+# The captive portal: the gate, the arming order, registration, and the
+# fail-open path. Every rule assertion is made against the iptables mock's
+# recorded state, so a rule that is claimed but not installed fails here.
+#
+# The fail-open cases are the reason this suite exists: a portal that closes
+# the hotspot when its server dies is worse than no portal, so the order
+# (gate down, then retry) is asserted, not assumed.
+set -u
+. "$(dirname "$0")/lib.sh"
+write_fixtures
+
+PORTAL="$PROJECT_ROOT/scripts/portal.sh"
+RUN="$SCGKEG_RUN_DIR"
+DATA="$SCGKEG_DATA_DIR"
+SETTINGS="$SCGKEG_CONFIG_DIR/settings.conf"
+LOG="$IPT_STATE/log"
+IFACE=wlan1
+GW=192.168.43.1
+
+mkdir -p "$RUN" "$DATA" "$SCGKEG_CONFIG_DIR" "$SCGKEG_LOG_DIR" 2>/dev/null || true
+
+# A server stub that stays up until it is killed, and a fetcher stub the tests
+# script through files. The real ones are a busybox applet and a real HTTP
+# request; what is under test here is the engine's decisions around them.
+cat > "$BIN/portal-httpd-stub" <<'EOF'
+#!/bin/sh
+while :; do sleep 1; done
+EOF
+cat > "$BIN/portal-probe-stub" <<'EOF'
+#!/bin/sh
+[ -f "$PROBE_FAIL" ] && exit 1
+[ -f "$PROBE_NOFETCH" ] && exit 2
+exit 0
+EOF
+cat > "$BIN/fast-sleep" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+chmod 0755 "$BIN/portal-httpd-stub" "$BIN/portal-probe-stub" "$BIN/fast-sleep"
+
+export SCGKEG_HTTPD="$BIN/portal-httpd-stub"
+export SCGKEG_PORTAL_PROBE="$BIN/portal-probe-stub"
+export SCGKEG_SLEEP="$BIN/fast-sleep"
+export PROBE_FAIL="$TMP/probe-fail"
+export PROBE_NOFETCH="$TMP/probe-nofetch"
+
+reset_env() {
+    rm -f "$PROBE_FAIL" "$PROBE_NOFETCH"
+    rm -rf "$IPT_STATE"
+    mkdir -p "$IPT_STATE"
+    rm -f "$RUN/portal.state" "$RUN/portal.pid" "$DATA/portal.error"
+    rm -rf "$DATA/portal"
+    : > "$SETTINGS"
+    printf 'portal=1\n' >> "$SETTINGS"
+    printf '%s\n' "$IFACE" > "$RUN/active_iface"
+}
+
+ipt_show() {
+    # ipt_show [table] — the rules the mock currently holds
+    "$BIN/iptables" -t "${1:-filter}" -S 2>/dev/null
+}
+
+count_log() {
+    if [ -f "$LOG" ]; then
+        grep -c -e "$1" "$LOG" 2>/dev/null || true
+    else
+        printf '0\n'
+    fi
+}
+
+line_of() {
+    grep -n -e "$1" "$LOG" 2>/dev/null | head -n 1 | cut -d: -f1
+}
+
+# --- resolve ----------------------------------------------------------------
+
+reset_env
+out=$(SCGKEG_HTTPD="$BIN/nonexistent" run_script portal.sh resolve 2>/dev/null)
+assert_eq "$?" "1" "resolve refuses an override that is not executable"
+assert_eq "$out" "" "resolve prints nothing when there is no server"
+out=$(run_script portal.sh resolve 2>/dev/null)
+assert_eq "$out" "$SCGKEG_HTTPD" "resolve prints the configured server"
+
+# --- arming refuses, in order, and installs nothing -------------------------
+
+reset_env
+rm -f "$RUN/active_iface"
+run_script portal.sh arm >/dev/null 2>&1
+assert_eq "$?" "1" "arm refuses with no active hotspot interface"
+assert_contains "$(cat "$DATA/portal.error" 2>/dev/null)" "step=iface" "the failure names the interface step"
+assert_eq "$(count_log '-N SCGKEG_PORTAL')" "0" "no chain is created when there is no interface"
+
+reset_env
+SCGKEG_HTTPD="$BIN/nonexistent" run_script portal.sh arm >/dev/null 2>&1
+assert_eq "$?" "1" "arm refuses with no usable server"
+assert_contains "$(cat "$DATA/portal.error" 2>/dev/null)" "step=server" "the failure names the server step"
+assert_eq "$(count_log '-N SCGKEG_PORTAL')" "0" "no chain is created when there is no server"
+
+reset_env
+: > "$PROBE_FAIL"
+run_script portal.sh arm >/dev/null 2>&1
+assert_eq "$?" "1" "arm refuses when the page does not answer"
+assert_contains "$(cat "$DATA/portal.error" 2>/dev/null)" "step=selftest-index" "the failure names the page self-test"
+assert_eq "$(count_log '-N SCGKEG_PORTAL')" "0" "no chain is created when the page self-test fails"
+assert_eq "$(ls "$RUN/portal.pid" 2>/dev/null)" "" "the server is stopped when the page self-test fails"
+
+reset_env
+cat > "$BIN/portal-probe-cgi-fails" <<'EOF'
+#!/bin/sh
+case "$1" in
+    */cgi-bin/*) exit 1 ;;
+esac
+exit 0
+EOF
+chmod 0755 "$BIN/portal-probe-cgi-fails"
+SCGKEG_PORTAL_PROBE="$BIN/portal-probe-cgi-fails" run_script portal.sh arm >/dev/null 2>&1
+assert_eq "$?" "1" "arm refuses when CGI does not answer"
+assert_contains "$(cat "$DATA/portal.error" 2>/dev/null)" "step=selftest-cgi" "the failure names the CGI self-test, not the server"
+assert_eq "$(count_log '-N SCGKEG_PORTAL')" "0" "no chain is created when CGI does not answer"
+
+# --- the happy path ---------------------------------------------------------
+
+reset_env
+run_script portal.sh arm >/dev/null 2>&1
+assert_eq "$?" "0" "arm succeeds with a working server"
+filter_rules=$(ipt_show filter)
+nat_rules=$(ipt_show nat)
+assert_contains "$filter_rules" "-A SCGKEG_PORTAL -j DROP" "the gate ends in DROP"
+assert_contains "$filter_rules" "-A FORWARD -i $IFACE -j SCGKEG_PORTAL" "the gate is a jump from FORWARD"
+assert_contains "$nat_rules" "--to-destination $GW:80" "port 80 is redirected to the portal on the gateway"
+assert_contains "$nat_rules" "-A PREROUTING -i $IFACE -j SCGKEG_PORTAL_NAT" "the redirect is scoped to the hotspot interface"
+assert_contains "$(cat "$RUN/portal.state" 2>/dev/null)" "armed|$IFACE|$GW" "the state record names what was armed"
+assert_eq "$(cat "$DATA/portal.error" 2>/dev/null)" "" "a successful arm clears the error record"
+assert_contains "$(run_script portal.sh status 2>/dev/null)" "state=armed" "status reports armed"
+assert_contains "$(run_script portal.sh status 2>/dev/null)" "server=alive" "status reports a live server"
+
+# The gate must never be a policy. This is the defect every surveyed project
+# has: `-P FORWARD DROP` with no way back when the portal dies.
+assert_eq "$(count_log '-P ')" "0" "arm never writes a policy rule"
+
+# --- registration -----------------------------------------------------------
+
+cat > "$DATA/clients.snapshot" <<'EOF'
+192.168.43.5|aa:bb:cc:dd:ee:01|REACHABLE||ipv4
+192.168.43.6|aa:bb:cc:dd:ee:02|STALE||ipv4
+EOF
+assert_eq "$(run_script portal.sh mac-for-ip 192.168.43.5 2>/dev/null)" "aa:bb:cc:dd:ee:01" "an address resolves to its MAC, not the other way round"
+run_script portal.sh register aa:bb:cc:dd:ee:01 "phone" >/dev/null 2>&1
+assert_eq "$?" "0" "register accepts a valid MAC"
+assert_contains "$(cat "$DATA/portal/clients.tsv" 2>/dev/null)" "aa:bb:cc:dd:ee:01|phone|" "the device is recorded with its label"
+assert_contains "$(ipt_show filter)" "-A SCGKEG_PORTAL -m mac --mac-source aa:bb:cc:dd:ee:01 -j ACCEPT" "registration installs the per-MAC ACCEPT"
+order=$(ipt_show filter | grep -- '-A SCGKEG_PORTAL' | tr '\n' ' ')
+case "$order" in
+    *"$IFACE"*) : ;;
+esac
+assert_contains "$order" "-m mac --mac-source aa:bb:cc:dd:ee:01 -j ACCEPT -A SCGKEG_PORTAL -j DROP" "the per-MAC ACCEPT comes before the DROP"
+run_script portal.sh register aa:bb:cc:dd:ee:01 "phone" >/dev/null 2>&1
+assert_eq "$(grep -c 'aa:bb:cc:dd:ee:01' "$DATA/portal/clients.tsv" 2>/dev/null)" "1" "registering the same device twice keeps one row"
+assert_eq "$(grep -c -- '--mac-source aa:bb:cc:dd:ee:01' <<EOF
+$(ipt_show filter)
+EOF
+)" "1" "registering the same device twice keeps one rule"
+run_script portal.sh register "not-a-mac" >/dev/null 2>&1
+assert_eq "$?" "2" "register rejects an invalid MAC"
+run_script portal.sh unregister aa:bb:cc:dd:ee:01 >/dev/null 2>&1
+assert_contains "$(cat "$DATA/portal/clients.tsv" 2>/dev/null)" "|revoked" "unregister revokes the row rather than deleting the history"
+assert_not_contains "$(ipt_show filter)" "--mac-source aa:bb:cc:dd:ee:01" "unregister removes the rule"
+
+# --- fail open --------------------------------------------------------------
+
+reset_env
+run_script portal.sh arm >/dev/null 2>&1
+kill -KILL "$(cat "$RUN/portal.pid" 2>/dev/null)" 2>/dev/null || true
+rm -f "$RUN/portal.pid"
+: > "$LOG"
+run_script portal.sh tick >/dev/null 2>&1
+down_line=$(line_of '-D FORWARD -i')
+up_line=$(line_of '-I FORWARD 1')
+assert_contains "$(ipt_show filter)" "-j SCGKEG_PORTAL" "a successful restart re-arms the gate"
+[ -n "$down_line" ] && pass "the gate removal is recorded in the iptables log" || fail "the gate removal is not in the iptables log"
+[ -n "$up_line" ] && pass "a restart was attempted after the gate came down" || fail "no restart was attempted"
+if [ -n "$down_line" ] && [ -n "$up_line" ] && [ "$down_line" -lt "$up_line" ]; then
+    pass "the gate is removed before the restart is attempted (fail open)"
+else
+    fail "the restart was attempted before the gate came down"
+fi
+assert_contains "$(cat "$RUN/portal.state" 2>/dev/null)" "armed|$IFACE|$GW" "a successful restart leaves an armed record, not a degraded one"
+assert_contains "$(cat "$SCGKEG_LOG_FILE" 2>/dev/null)" "removing the gate first" "the log says the gate came down first"
+
+# A second consecutive failure gives up until the next hotspot cycle, and
+# still leaves the hotspot open.
+reset_env
+run_script portal.sh arm >/dev/null 2>&1
+kill -KILL "$(cat "$RUN/portal.pid" 2>/dev/null)" 2>/dev/null || true
+rm -f "$RUN/portal.pid"
+SCGKEG_HTTPD="$BIN/nonexistent" run_script portal.sh tick >/dev/null 2>&1
+assert_contains "$(cat "$RUN/portal.state" 2>/dev/null)" "degraded" "a failed restart leaves a degraded record, not a silent one"
+SCGKEG_HTTPD="$BIN/nonexistent" run_script portal.sh tick >/dev/null 2>&1
+assert_not_contains "$(ipt_show filter)" "-j SCGKEG_PORTAL" "two failed restarts leave the gate off"
+assert_contains "$(cat "$SCGKEG_LOG_FILE" 2>/dev/null)" "two failed restarts" "the log says it stopped retrying"
+assert_eq "$(count_log '-P ')" "0" "the fail-open path never writes a policy rule either"
+
+# --- the orphan sweep -------------------------------------------------------
+
+reset_env
+"$BIN/iptables" -N SCGKEG_PORTAL >/dev/null 2>&1
+"$BIN/iptables" -A SCGKEG_PORTAL -j DROP >/dev/null 2>&1
+"$BIN/iptables" -I FORWARD 1 -i "$IFACE" -j SCGKEG_PORTAL >/dev/null 2>&1
+run_script portal.sh tick >/dev/null 2>&1
+assert_contains "$(cat "$SCGKEG_LOG_FILE" 2>/dev/null)" "leftover SCGKEG_PORTAL" "a chain with no state record is recognised as our own crash"
+assert_contains "$(ipt_show filter)" "-A SCGKEG_PORTAL -j DROP" "the sweep is followed by a clean arm"
+assert_eq "$(count_log '-X SCGKEG_PORTAL$')" "1" "the leftover chain is deleted once, then re-created"
+
+# --- down is idempotent -----------------------------------------------------
+
+reset_env
+run_script portal.sh arm >/dev/null 2>&1
+run_script portal.sh down >/dev/null 2>&1
+assert_eq "$?" "0" "down succeeds on an armed portal"
+assert_not_contains "$(ipt_show filter)" "SCGKEG_PORTAL" "down removes the filter chain and the jump"
+assert_not_contains "$(ipt_show nat)" "SCGKEG_PORTAL_NAT" "down removes the nat chain and the jump"
+assert_eq "$(cat "$RUN/portal.state" 2>/dev/null)" "" "down clears the state record"
+run_script portal.sh down >/dev/null 2>&1
+assert_eq "$?" "0" "down succeeds again when nothing is armed"
+assert_eq "$(count_log '-P ')" "0" "down never writes a policy rule"
+
+# --- disabled in settings ---------------------------------------------------
+
+reset_env
+printf 'portal=0\n' > "$SETTINGS"
+run_script portal.sh tick >/dev/null 2>&1
+assert_eq "$(count_log '-N SCGKEG_PORTAL')" "0" "a disabled portal installs nothing"
+assert_eq "$(run_script portal.sh ensure 2>/dev/null; echo rc=$?)" "rc=0" "ensure is a no-op when disabled"
+printf 'portal=1\n' > "$SETTINGS"
+run_script portal.sh arm >/dev/null 2>&1
+printf 'portal=0\n' > "$SETTINGS"
+run_script portal.sh tick >/dev/null 2>&1
+assert_not_contains "$(ipt_show filter)" "-j SCGKEG_PORTAL" "disabling the portal takes an armed gate down"
+assert_contains "$(cat "$SCGKEG_LOG_FILE" 2>/dev/null)" "portal is disabled" "disabling is logged"
+
+# --- the webroot ------------------------------------------------------------
+
+for f in index.html cgi-bin/register cgi-bin/ping; do
+    if [ -f "$PROJECT_ROOT/webroot-portal/$f" ]; then
+        pass "webroot-portal/$f exists"
+    else
+        fail "webroot-portal/$f is missing"
+    fi
+done
+if [ -x "$PROJECT_ROOT/webroot-portal/cgi-bin/register" ]; then
+    pass "the CGI entry point is executable"
+else
+    fail "the CGI entry point is not executable"
+fi
+assert_not_contains "$(cat "$PROJECT_ROOT/webroot-portal/cgi-bin/register" 2>/dev/null)" 'REMOTE_ADDR}' "the CGI never trusts the address as the identity"
+
+finish

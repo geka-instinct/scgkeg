@@ -108,7 +108,8 @@ repair_modes() {
         chmod 0755 "$f" 2>/dev/null || continue
         repaired_exec=$((repaired_exec + 1))
     done
-    for f in "$ROOTDIR"/scripts/*.sh "$ROOTDIR"/tests/mocks/*; do
+    for f in "$ROOTDIR"/scripts/*.sh "$ROOTDIR"/tests/mocks/* \
+        "$ROOTDIR"/webroot-portal/cgi-bin/*; do
         [ -f "$f" ] || continue
         chmod 0755 "$f" 2>/dev/null || continue
         repaired_exec=$((repaired_exec + 1))
