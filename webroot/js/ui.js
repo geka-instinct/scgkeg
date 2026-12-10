@@ -7,7 +7,7 @@
  * script duplicated the whole controller in api.js/ui.js and drifted).
  */
 
-import api, { assertRate, assertDuration, parseJobStatus, setTranslator } from "./api.js";
+import api, { run as backendRun, assertRate, assertDuration, assertMAC, parseJobStatus, setTranslator } from "./api.js";
 import { parseDaily, formatBytes, bindResponsive, redrawLast } from "./charts.js";
 import { t, setLang, applyToDom, enumLabel } from "./i18n.js";
 
@@ -526,6 +526,7 @@ function activateTab(name) {
   document.querySelectorAll(".tab").forEach(tab => tab.classList.toggle("active", tab.dataset.tab === marked));
   document.querySelectorAll("section").forEach(section => section.classList.toggle("active", section.id === name));
   if (name === "devices") { refreshDevices({ fresh: true }); refreshClients(); }
+  if (name === "portal") refreshPortal();
   if (name === "analytics") { refreshAnalytics(); refreshTrafficDevices(); }
   if (name === "quotas") refreshQuotas();
   // Diagnostics now owns the raw output too, so opening it fills both halves.
@@ -686,6 +687,116 @@ async function refreshClients() {
     fillTable("clientRows", [], error.message || t("common.unknown"), 5, row => row);
     setAge("clientReadAt", 0);
   }
+}
+
+/* ---------- captive portal: who is through the gate, and who is waiting ---- */
+
+// portal.sh status answers one line of key=value pairs. Splitting on the first
+// "=" only keeps a value that itself contains one.
+function portalFields(text) {
+  const out = {};
+  String(text || "").trim().split(/\s+/).forEach(part => {
+    const at = part.indexOf("=");
+    if (at > 0) out[part.slice(0, at)] = part.slice(at + 1);
+  });
+  return out;
+}
+
+// A word the script prints, translated at render and never compared. An
+// unknown word is shown as it came, which is what the engine does too.
+function portalWord(value) {
+  return enumLabel("portal.enum", value);
+}
+
+async function revokePortalDevice(mac, button) {
+  try {
+    busy(button, true);
+    await runJob(t("job.revokingDevice"), "portal.sh", ["unregister", assertMAC(mac)]);
+    notice(t("portal.revoked", { mac }), "ok");
+    await refreshPortal();
+  } catch (error) {
+    noticeError(error);
+  } finally {
+    busy(button, false);
+  }
+}
+
+async function refreshPortal() {
+  const stateCell = $("portalState");
+  const serverCell = $("portalServer");
+  const v6Cell = $("portalV6");
+  const enabledCell = $("portalEnabled");
+  try {
+    const fields = portalFields(await backendRun("portal.sh", ["status"]));
+    if (stateCell) stateCell.textContent = portalWord(fields.state || "down");
+    if (serverCell) serverCell.textContent = portalWord(fields.server || "unknown");
+    if (v6Cell) v6Cell.textContent = portalWord(fields.v6 || "unavailable");
+    if (enabledCell) enabledCell.textContent = portalWord(fields.enabled || "no");
+  } catch (error) {
+    const detail = orUnknown(error.message || UNKNOWN);
+    // The banner already says why in full; the row stays a word so the table
+    // keeps its shape, with the reason one hover away.
+    if (stateCell) { stateCell.textContent = portalWord("unavailable"); stateCell.title = detail; }
+    if (serverCell) serverCell.textContent = UNKNOWN;
+    if (v6Cell) v6Cell.textContent = UNKNOWN;
+    if (enabledCell) enabledCell.textContent = UNKNOWN;
+  }
+
+  try {
+    const listed = await backendRun("portal.sh", ["list"]);
+    const rows = String(listed || "").trim().split(/\r?\n/).filter(Boolean).map(line => line.split("|")).filter(row => row.length >= 5);
+    const body = $("portalRows");
+    if (body) {
+      body.replaceChildren();
+      if (!rows.length) {
+        body.replaceChildren(tableMessage(t("portal.empty")));
+      } else {
+        const labels = tableLabels(body);
+        rows.forEach(row => {
+          const [mac, label, first, last, state] = row;
+          const tr = document.createElement("tr");
+          if (state === "revoked") tr.className = "offline";
+          [mac, label, ageText(Number(first) * 1000), ageText(Number(last) * 1000)].forEach((value, index) => {
+            const td = document.createElement("td");
+            td.dataset.label = labels[index] || "";
+            td.textContent = orUnknown(value);
+            tr.appendChild(td);
+          });
+          const stateTd = document.createElement("td");
+          stateTd.dataset.label = labels[4] || "";
+          stateTd.textContent = portalWord(state);
+          tr.appendChild(stateTd);
+          const actionTd = document.createElement("td");
+          actionTd.dataset.label = labels[5] || "";
+          if (state === "active") {
+            const button = document.createElement("button");
+            button.type = "button";
+            button.className = "danger";
+            button.textContent = t("portal.revoke");
+            button.setAttribute("aria-label", t("portal.revokeAria", { mac }));
+            button.addEventListener("click", () => revokePortalDevice(mac, button));
+            actionTd.appendChild(button);
+          }
+          tr.appendChild(actionTd);
+          body.appendChild(tr);
+        });
+      }
+    }
+  } catch (error) {
+    fillTable("portalRows", [], error.message || t("common.unknown"), 6, row => row);
+  }
+
+  // The state that matters when something looks wrong: a device on the hotspot
+  // that has not pressed the button. It is its own answer here rather than
+  // something the reader works out by comparing two tables.
+  try {
+    const pending = await backendRun("portal.sh", ["pending"]);
+    const rows = String(pending || "").trim().split(/\r?\n/).filter(Boolean).map(line => line.split("|"));
+    fillTable("portalPendingRows", rows, t("portal.pendingEmpty"), 3, row => [row[0], row[1], portalWord(row[2])]);
+  } catch (error) {
+    fillTable("portalPendingRows", [], error.message || t("common.unknown"), 3, row => row);
+  }
+  setAge("portalReadAt", Date.now());
 }
 
 /* ---------- quotas: the configured allowance, and the raw usage line ---------- */
@@ -1530,6 +1641,7 @@ function bind() {
       }
     });
   });
+  $("refreshPortal")?.addEventListener("click", () => refreshPortal());
   $("deviceBack")?.addEventListener("click", () => activateTab("devices"));
   document.querySelectorAll(".tab").forEach(tab => tab.addEventListener("click", () => activateTab(tab.dataset.tab)));
 

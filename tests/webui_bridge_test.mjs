@@ -582,6 +582,8 @@ const state = () => globalThis.__fakeApiState;
 const ok = stdout => ({ ok: true, stdout, code: 0 });
 export function assertRate(value) { return String(value); }
 export function assertDuration(value) { return String(value); }
+export function assertMAC(value) { return String(value); }
+export async function run() { return { ok: false, stdout: "", code: 1, stderr: "no device" }; }
 export function parseJobStatus(value) { return value; }
 export function setTranslator() {}
 const stubbed = async () => ({ ok: false, stdout: "", code: 1 });
