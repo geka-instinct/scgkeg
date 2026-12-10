@@ -330,33 +330,32 @@ run_script portal.sh tick >/dev/null 2>&1
 assert_not_contains "$(ipt_show filter)" "-j SCGKEG_PORTAL" "disabling the portal takes an armed gate down"
 assert_contains "$(cat "$SCGKEG_LOG_FILE" 2>/dev/null)" "portal is disabled" "disabling is logged"
 
-# --- liveness: a live pid is not a live page --------------------------------
-# A hung httpd is a live process with a dead page: the gate stays up, every
-# client is blocked, and nobody can register. The probe repeats the two requests
-# arming already makes, on a slow cadence, and two failures in a row take the
-# gate down first — the same order as a dead pid.
-
+# An orphan redirect must not survive the disabled path, even without
+# an IPv4 filter chain or a state record.
 reset_env
-SCGKEG_PORTAL_PROBE_EVERY=1 run_script portal.sh arm >/dev/null 2>&1
+printf 'portal=0\n' > "$SETTINGS"
+"$BIN/iptables" -t nat -N SCGKEG_PORTAL_NAT
+"$BIN/iptables" -t nat -A PREROUTING -i "$IFACE" -j SCGKEG_PORTAL_NAT
+run_script portal.sh tick >/dev/null 2>&1
+assert_not_contains "$(ipt_show nat)" '-j SCGKEG_PORTAL_NAT' 'disabled portal removes a standalone orphan NAT jump'
+
+# --- liveness: a live pid is not a live page --------------------------------
+# A hung httpd can have a live PID. The first failed page check must
+# drop the jumps before any restart, even while the old PID is alive.
+reset_env
+run_script portal.sh arm >/dev/null 2>&1
 assert_eq "$?" "0" "the portal arms before the liveness tests"
 assert_contains "$(run_script portal.sh status 2>"$TMP/read.err")" "probe=ok" "status reports a healthy probe"
-assert_contains "$(run_script portal.sh status 2>"$TMP/read.err")" "probe=" "status carries the probe at all"
-
-# One failed probe is not a dead server: the gate stays up and the count shows.
 : > "$PROBE_FAIL"
-SCGKEG_PORTAL_PROBE_EVERY=1 run_script portal.sh tick >/dev/null 2>&1
-assert_contains "$(ipt_show filter)" "-j SCGKEG_PORTAL" "one failed probe leaves the gate up"
-assert_contains "$(run_script portal.sh status 2>"$TMP/read.err")" "probe=failing" "status shows the failing probe, not only the log"
-assert_contains "$(cat "$SCGKEG_LOG_FILE" 2>/dev/null)" "1 of 2" "the log says it is one failure of two"
-
-# The second failure in a row takes the gate down before the restart attempt.
 : > "$LOG"
 : > "$SCGKEG_LOG_FILE"
-SCGKEG_PORTAL_PROBE_EVERY=1 run_script portal.sh tick >/dev/null 2>&1
-assert_not_contains "$(ipt_show filter)" "-j SCGKEG_PORTAL" "two failed probes take the gate down"
-assert_contains "$(cat "$SCGKEG_LOG_FILE" 2>/dev/null)" "stopped answering twice" "the log says the page stopped answering"
-probe_line=$(grep -n 'stopped answering twice' "$SCGKEG_LOG_FILE" 2>/dev/null | head -n 1 | cut -d: -f1)
-arm_line=$(grep -n "arm refused at step" "$SCGKEG_LOG_FILE" 2>/dev/null | head -n 1 | cut -d: -f1)
+run_script portal.sh tick >/dev/null 2>&1
+assert_not_contains "$(ipt_show filter)" "-j SCGKEG_PORTAL" "the first failed HTTP check removes the IPv4 gate"
+assert_not_contains "$(ipt_show nat)" "-j SCGKEG_PORTAL_NAT" "the first failed HTTP check removes interception"
+assert_not_contains "$(ipt6_show)" "-j SCGKEG_PORTAL6" "the first failed HTTP check removes the IPv6 gate"
+assert_contains "$(cat "$SCGKEG_LOG_FILE" 2>/dev/null)" "page health check failed" "the log explains why the gate came down"
+probe_line=$(grep -n 'page health check failed' "$SCGKEG_LOG_FILE" 2>/dev/null | head -n 1 | cut -d: -f1)
+arm_line=$(grep -n 'arm refused at step' "$SCGKEG_LOG_FILE" 2>/dev/null | head -n 1 | cut -d: -f1)
 if [ -n "$probe_line" ] && [ -n "$arm_line" ] && [ "$probe_line" -lt "$arm_line" ]; then
     pass "the restart is attempted only after the probe failure is recorded"
 else
@@ -372,9 +371,7 @@ assert_contains "$(run_script portal.sh status 2>"$TMP/read.err")" "probe=ok" "s
 
 # The restart after a probe failure succeeds here, so the order is observable:
 # the gate comes down before the arming attempts go out. The stub fails exactly
-# the two probe requests themselves (calls 3 and 4, because a probe stops at
-# the first failed request) and answers everything else, which is a page that
-# hangs once and then recovers.
+# the first runtime probe request (call 3), then recovers.
 reset_env
 cat > "$BIN/portal-probe-burst" <<'EOF2'
 #!/bin/sh
@@ -382,7 +379,7 @@ n=0
 [ -f "$PROBE_BURST" ] && n=$(cat "$PROBE_BURST")
 n=$((n + 1))
 printf '%s\n' "$n" > "$PROBE_BURST"
-if [ "$n" -ge 3 ] && [ "$n" -le 4 ]; then exit 1; fi
+if [ "$n" -eq 3 ]; then exit 1; fi
 exit 0
 EOF2
 chmod 0755 "$BIN/portal-probe-burst"
@@ -403,7 +400,7 @@ if [ -n "$p_down" ] && [ -n "$p_up" ] && [ "$p_down" -lt "$p_up" ]; then
 else
     fail "the probe path attempted the restart before the gate came down"
 fi
-assert_contains "$(cat "$SCGKEG_LOG_FILE" 2>/dev/null)" "the page stopped answering twice" "the probe path says why the gate came down"
+assert_contains "$(cat "$SCGKEG_LOG_FILE" 2>/dev/null)" "page health check failed" "the probe path says why the gate came down"
 unset PROBE_BURST
 export SCGKEG_PORTAL_PROBE="$BIN/portal-probe-stub"
 

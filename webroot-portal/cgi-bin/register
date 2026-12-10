@@ -37,6 +37,7 @@ fi
 
 REMOTE=${REMOTE_ADDR:-}
 if [ -n "$REMOTE" ]; then
+    "$PORTAL" client-request "$REMOTE" >/dev/null 2>&1 || true
     MAC=$("$PORTAL" mac-for-ip "$REMOTE" 2>/dev/null)
 fi
 

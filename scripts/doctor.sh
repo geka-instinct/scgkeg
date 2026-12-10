@@ -895,8 +895,9 @@ check_rollback() {
                 [ -n "$rb_entry" ] || continue
                 rb_partial_lines=$((rb_partial_lines + 1))
                 [ "$rb_partial_lines" -le 3 ] || continue
-                rb_ip=${rb_entry%%(*}
-                rb_why=${rb_entry#*(}; rb_why=${rb_why%)}
+                # mksh requires the literal parentheses escaped here.
+                rb_ip=${rb_entry%%\(*}
+                rb_why=${rb_entry#*\(}; rb_why=${rb_why%\)}
                 case "$rb_why" in
                     upload,iface-missing:*)
                         rb_if=${rb_why#upload,iface-missing:}

@@ -20,11 +20,15 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
-      - name: Syntax check
+      - name: Syntax check (dash and Android shell family)
         run: |
-          for f in post-fs-data.sh service.sh uninstall.sh action.sh scripts/*.sh tests/*.sh build.sh; do
+          sudo apt-get update -qq && sudo apt-get install -y mksh
+          for f in post-fs-data.sh service.sh uninstall.sh action.sh scripts/*.sh tests/*.sh build.sh webroot-portal/cgi-bin/*; do
             sh -n "$f" || exit 1
+            mksh -n "$f" || exit 1
           done
+      - name: Run diagnostics with mksh
+        run: TEST_SH=$(command -v mksh) mksh tests/test_diag.sh
       - name: ShellCheck
         run: |
           sudo apt-get update -qq && sudo apt-get install -y shellcheck

@@ -69,11 +69,11 @@ CHAIN6="SCGKEG_PORTAL6"
 V6_FILE="$SCGKEG_RUN_DIR/portal.v6"
 # Liveness is not the pid. A hung httpd is a live process with a dead page:
 # the gate stays up, clients are blocked and nobody can register. So the two
-# requests arming already makes are repeated on a slow cadence, and the count
-# of consecutive failures lives here. One slow answer is not a dead server.
+# requests arming already makes are repeated each supervisor cycle.
+# The first failed local probe takes interception down until a fresh arm.
 PROBE_FILE="$SCGKEG_RUN_DIR/portal.probe"
 PROBE_TICKS="$SCGKEG_RUN_DIR/portal.probe.ticks"
-PROBE_EVERY=${SCGKEG_PORTAL_PROBE_EVERY:-10}
+PROBE_EVERY=${SCGKEG_PORTAL_PROBE_EVERY:-1}
 RETRY_FILE="$SCGKEG_RUN_DIR/portal.retry"
 RETRY_PAUSE=${SCGKEG_PORTAL_RETRY_PAUSE:-300}
 SETTINGS="$SCGKEG_CONFIG_DIR/settings.conf"
@@ -548,8 +548,11 @@ portal_sweep() {
     IPT=$(portal_iptables_resolve) || IPT=""
     _sw_iface=$(portal_state_field iface 2>/dev/null) || _sw_iface=""
     [ -n "$_sw_iface" ] || _sw_iface=$(portal_iface 2>/dev/null) || _sw_iface=""
-    if [ -n "${IPT:-}" ] && $IPT -S "$CHAIN" >/dev/null 2>&1; then
-        portal_log "found a leftover $CHAIN with no state record; removing it"
+    IPT6=$(portal_ip6tables_resolve) || IPT6=""
+    # shellcheck disable=SC2086
+    if { [ -n "${IPT:-}" ] && { $IPT -S "$CHAIN" >/dev/null 2>&1 || $IPT -t nat -S "$NAT_CHAIN" >/dev/null 2>&1; }; } ||
+       { [ -n "$IPT6" ] && $IPT6 -S "$CHAIN6" >/dev/null 2>&1; }; then
+        portal_log "found leftover SCGKEG_PORTAL rules with no state record; removing them"
         portal_remove_rules "$_sw_iface"
         return 0
     fi
@@ -887,9 +890,11 @@ portal_note_failure() {
 portal_tick() {
     IPT=$(portal_iptables_resolve) || IPT=""
     if ! portal_enabled; then
-        if [ -f "$STATE_FILE" ]; then
+        if [ -f "$STATE_FILE" ] || [ -f "$PID_FILE" ]; then
             portal_log "portal is disabled in settings.conf; taking the gate down"
             portal_down
+        else
+            portal_sweep >/dev/null 2>&1 || true
         fi
         return 0
     fi
@@ -915,27 +920,21 @@ portal_tick() {
             portal_arm && return 0
             return 1
         fi
-        # The pid is alive. That is not the same as the page being alive: a hung
-        # httpd keeps the gate up and blocks every client with nothing to
-        # register against. On a slow cadence the same two requests arming makes
-        # are repeated, and two consecutive failures take the gate down first.
+        # A live PID cannot keep a blackout in place. On the first failed
+        # HTTP check remove the gate, then prove a fresh start before arming.
         if portal_probe_due; then
             if portal_probe_run; then
                 portal_probe_record ok >/dev/null
             else
-                _probe_fails=$(portal_probe_record fail)
-                if [ "$_probe_fails" -ge 2 ]; then
-                    portal_log "the page stopped answering twice in a row; removing the gate first, then retrying"
-                    portal_down
-                    _fails=$(portal_note_failure)
-                    if [ "$_fails" -ge 2 ]; then
-                        portal_retry_pause
-                        return 1
-                    fi
-                    portal_arm && return 0
+                portal_log "page health check failed; removing the gate before any restart"
+                portal_down
+                _fails=$(portal_note_failure)
+                if [ "$_fails" -ge 2 ]; then
+                    portal_retry_pause
                     return 1
                 fi
-                portal_log "the page did not answer the liveness probe (1 of 2); the gate stays up and the next probe decides"
+                portal_arm && return 0
+                return 1
             fi
         fi
         return 0
@@ -953,6 +952,55 @@ portal_tick() {
         portal_retry_pause
     fi
     return 1
+}
+
+# Numeric counters report packets/bytes without DNS, and do not change rules
+# or reset counters. A nonzero match is packet evidence, not proof of HTML.
+portal_diagnose() {
+    portal_status
+    _pdiag_iface=$(portal_state_field iface 2>/dev/null)
+    [ -n "$_pdiag_iface" ] || _pdiag_iface=$(portal_iface 2>/dev/null)
+    if scgkeg_valid_iface "$_pdiag_iface"; then
+        printf '\n-- hotspot neighbours on %s --\n' "$_pdiag_iface"
+        "$SCGKEG_IP" neigh show dev "$_pdiag_iface"
+    fi
+    _pdiag_ipt=$(portal_iptables_resolve) || _pdiag_ipt=""
+    if [ -z "$_pdiag_ipt" ]; then
+        printf '\n(iptables unavailable)\n'
+        return 0
+    fi
+    printf '\n-- IPv4 NAT PREROUTING: hotspot jump and prior rules --\n'
+    # shellcheck disable=SC2086
+    $_pdiag_ipt -t nat -L PREROUTING -vnx --line-numbers
+    printf '\n-- IPv4 portal NAT: REDIRECT matches --\n'
+    # shellcheck disable=SC2086
+    $_pdiag_ipt -t nat -L "$NAT_CHAIN" -vnx --line-numbers
+    printf '\n-- IPv4 INPUT: locally delivered packets after NAT --\n'
+    # shellcheck disable=SC2086
+    $_pdiag_ipt -L INPUT -vnx --line-numbers
+    printf '\n-- IPv4 FORWARD: traffic that was not delivered locally --\n'
+    # shellcheck disable=SC2086
+    $_pdiag_ipt -L FORWARD -vnx --line-numbers
+    printf '\n-- IPv4 portal filter: admitted and blocked traffic --\n'
+    # shellcheck disable=SC2086
+    $_pdiag_ipt -L "$CHAIN" -vnx --line-numbers
+    _pdiag_ip6=$(portal_ip6tables_resolve) || _pdiag_ip6=""
+    if [ -n "$_pdiag_ip6" ]; then
+        printf '\n-- IPv6 portal filter: admitted and blocked traffic --\n'
+        # shellcheck disable=SC2086
+        $_pdiag_ip6 -L "$CHAIN6" -vnx --line-numbers
+    fi
+    printf '\n-- TCP port 80 sockets (local, remote, state; hex) --\n'
+    if [ -r /proc/net/tcp ]; then
+        "$SCGKEG_AWK" 'NR > 1 && $2 ~ /:0050$/ { print $2, $3, $4 }' /proc/net/tcp
+    else
+        printf '(socket table unavailable)\n'
+    fi
+    printf '\n-- requests observed by portal CGI (client IP only) --\n'
+    if [ -f "$SCGKEG_LOG_FILE" ]; then
+        "$SCGKEG_GREP" -F 'portal: request reached CGI from ' "$SCGKEG_LOG_FILE" | "$SCGKEG_TAIL" -n 20
+    fi
+    printf 'No CGI entry is not proof that the socket never received a connection.\n'
 }
 
 portal_ensure() {
@@ -976,9 +1024,14 @@ if [ -z "${SCGKEG_NO_MAIN:-}" ]; then
         unregister) shift; portal_unregister "${1:-}" ;;
         list) shift; portal_list ;;
         status) shift; portal_status ;;
+        diagnose) shift; portal_diagnose ;;
         resolve) shift; portal_httpd_resolve ;;
         sweep) shift; IPT=$(portal_iptables_resolve) || IPT=""; portal_sweep ;;
         mac-for-ip) shift; scgkeg_mac_for_ip "${1:-}" ;;
+        client-request)
+            shift
+            scgkeg_valid_ipv4 "${1:-}" && portal_log "request reached CGI from $1"
+            ;;
         pending) shift; portal_pending ;;
         enable)
             shift

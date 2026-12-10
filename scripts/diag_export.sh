@@ -295,6 +295,13 @@ diag_section "Hotspot clients"
 printf 'Columns: ID|IP|MAC|STATE|INTERFACE|POLICY|QUOTA|LAST_SEEN|TIMER\n' >> "$DIAG_TMP"
 diag_run "device records" "$SCGKEG_SH" "$SCGKEG_ROOT/scripts/device_manager.sh" list
 
+# Portal counters are read-only and scoped to the request path. The raw
+# client store and HTTP logs are deliberately not exported.
+diag_section "Captive portal request path"
+if [ -f "$SCGKEG_ROOT/scripts/portal.sh" ]; then
+    diag_run "portal state, recent local probes and rule counters" "$SCGKEG_SH" "$SCGKEG_ROOT/scripts/portal.sh" diagnose
+fi
+
 # ---------------------------------------------------------------------------
 # 8. doctor
 # ---------------------------------------------------------------------------
