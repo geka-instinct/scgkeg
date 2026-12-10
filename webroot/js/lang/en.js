@@ -68,6 +68,7 @@ export default {
   "portal.enum.revoked": "Revoked",
   "portal.enum.alive": "Running",
   "portal.enum.dead": "Not running",
+  "portal.enum.unknown": "unknown",
   "portal.enum.yes": "Yes",
   "portal.enum.no": "No",
   "job.revokingDevice": "Revoking the device",

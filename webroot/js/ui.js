@@ -737,9 +737,11 @@ async function refreshPortal() {
     // The banner already says why in full; the row stays a word so the table
     // keeps its shape, with the reason one hover away.
     if (stateCell) { stateCell.textContent = portalWord("unavailable"); stateCell.title = detail; }
-    if (serverCell) serverCell.textContent = UNKNOWN;
-    if (v6Cell) v6Cell.textContent = UNKNOWN;
-    if (enabledCell) enabledCell.textContent = UNKNOWN;
+    // The fallback word comes from the dictionary too: "unknown" left raw
+    // turned the Arabic page half-English at the moment something was wrong.
+    if (serverCell) serverCell.textContent = portalWord("unknown");
+    if (v6Cell) v6Cell.textContent = portalWord("unknown");
+    if (enabledCell) enabledCell.textContent = portalWord("unknown");
   }
 
   try {
