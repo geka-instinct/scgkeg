@@ -833,13 +833,13 @@ portal_retry_paused() {
     [ -f "$RETRY_FILE" ] || return 1
     _rp_at=$(scgkeg_trim "$("$SCGKEG_CAT" "$RETRY_FILE" 2>/dev/null)")
     case "$_rp_at" in '' | *[!0-9]*) return 1 ;; esac
-    _rp_now=$(date +%s 2>/dev/null) || _rp_now=0
+    _rp_now=$(scgkeg_now) || _rp_now=0
     case "$_rp_now" in '' | *[!0-9]*) return 1 ;; esac
     [ "$_rp_now" -lt "$_rp_at" ]
 }
 
 portal_retry_pause() {
-    _rpp_now=$(date +%s 2>/dev/null) || _rpp_now=0
+    _rpp_now=$(scgkeg_now) || _rpp_now=0
     case "$_rpp_now" in '' | *[!0-9]*) _rpp_now=0 ;; esac
     printf '%s\n' "$((_rpp_now + RETRY_PAUSE))" > "$RETRY_FILE" 2>/dev/null || true
     portal_log "two failed restarts; the gate stays off and the next restart attempt is $((RETRY_PAUSE / 60)) minute(s) away"
