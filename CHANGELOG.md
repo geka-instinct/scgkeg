@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **A captive portal that serves a page and intercepts nothing in this build.** Switching it on from the Portal tab arms a preview: the module serves the registration page on the hotspot gateway address and leaves every client's traffic alone, so no device is blocked and no redirect is installed. The interception path (a registered device exempted from the redirect, DNS answered through the gate, TLS reset so a client falls back to plain HTTP) is in the tree and exercised by the suites, but no shipped path arms it until it has been proven on a device. A one-device trial against the documentation address `192.0.2.1` is that proof, and its counters are the evidence it produces.
+
 ## v1.5.0 (2026-12-09)
 
 ### Added
