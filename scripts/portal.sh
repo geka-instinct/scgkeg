@@ -55,6 +55,12 @@ STATE_FILE="$SCGKEG_RUN_DIR/portal.state"
 TRIAL_FILE="$SCGKEG_RUN_DIR/portal.trial"
 RECEIPT_FILE="$SCGKEG_RUN_DIR/portal.receipt"
 TRIAL_ADDRESS=192.0.2.1
+# The trial writes its own evidence before anything clears it: a failed
+# trial has three causes that look identical from the client, and the rule
+# and its counters are gone within a minute of the window closing.
+TRIAL_EVIDENCE="$SCGKEG_RUN_DIR/portal.trial.evidence"
+TRIAL_RAW_CHAIN="SCGKEG_TRIAL_RAW"
+TRIAL_PROBE_CHAIN="SCGKEG_TRIAL_PROBE"
 ERROR_FILE="$SCGKEG_DATA_DIR/portal.error"
 PID_FILE="$SCGKEG_RUN_DIR/portal.pid"
 SERVER_LOG="$SCGKEG_LOG_DIR/portal-httpd.log"
@@ -96,6 +102,9 @@ portal.sh — SCGKEG captive portal
   resolve               print the HTTP server that would be used
   sweep                 remove our chains when no state record exists
   mac-for-ip IP         print the MAC that address resolves to
+  trial-report          what the one-client trial armed against, and whether
+                        the rule, the counters and the log saw anything
+  trial-evidence        the snapshot the trial wrote before it was cleared
 EOF
 }
 
@@ -726,7 +735,15 @@ portal_trial_mac() {
 # The trial affects one MAC and one documentation-only address, never a
 # real site's traffic. This path never installs a FORWARD or IPv6 rule.
 portal_trial() {
-    [ "$(portal_state_field state)" = preview ] && portal_enabled || return 1
+    _ptr_state=$(portal_state_field state) || _ptr_state="none"
+    # The trial and the full portal share the nat chain, and the trial's own
+    # cleanup flushes it, so a trial started while the portal is armed would
+    # tear the portal down. Refuse rather than share.
+    if [ "$_ptr_state" != preview ]; then
+        portal_log "trial refused: state is $_ptr_state, and the trial only runs in preview (it flushes the nat chain the full portal uses)"
+        return 1
+    fi
+    portal_enabled || return 1
     scgkeg_valid_mac "$1" || return 2
     [ "$("$SCGKEG_CAT" "$RECEIPT_FILE" 2>/dev/null)" = "$1" ] || return 1
     _ptr_iface=$(portal_state_field iface)
@@ -739,18 +756,44 @@ portal_trial() {
     scgkeg_valid_uint "$_ptr_now" && [ "$_ptr_now" -gt 0 ] || return 1
     portal_trial_clear
     scgkeg_atomic_write "$TRIAL_FILE" "$((_ptr_now + 120))|$1" || return 1
+    # Three counters, one run. The nat jump counts packets that reach the nat
+    # PREROUTING hook and match this device and address; the raw jump counts
+    # the same packets one hook earlier; the redirect rule counts what it
+    # rewrote. Neither moving means the packet never entered the IP stack, raw
+    # silent with nat moving means a hook or table was skipped, and both moving
+    # means the path is fine and the fault is after the redirect. The probe
+    # chains hold only a RETURN, so they count without changing the path.
     # shellcheck disable=SC2086
-    if ! { $IPT -t nat -N "$NAT_CHAIN" &&
+    if ! { $IPT -t raw -N "$TRIAL_RAW_CHAIN" &&
+           $IPT -t raw -A "$TRIAL_RAW_CHAIN" -j RETURN &&
+           $IPT -t raw -I PREROUTING 1 -i "$_ptr_iface" -m mac --mac-source "$1" -d "$TRIAL_ADDRESS" -p tcp --dport 80 -j "$TRIAL_RAW_CHAIN" &&
+           $IPT -t nat -N "$TRIAL_PROBE_CHAIN" &&
+           $IPT -t nat -A "$TRIAL_PROBE_CHAIN" -j RETURN &&
+           $IPT -t nat -I PREROUTING 1 -i "$_ptr_iface" -m mac --mac-source "$1" -d "$TRIAL_ADDRESS" -p tcp --dport 80 -j "$TRIAL_PROBE_CHAIN" &&
+           $IPT -t nat -N "$NAT_CHAIN" &&
            $IPT -t nat -A "$NAT_CHAIN" -p tcp --dport 80 -j REDIRECT --to-ports 80 &&
-           $IPT -t nat -I PREROUTING 1 -i "$_ptr_iface" -m mac --mac-source "$1" -d "$TRIAL_ADDRESS" -p tcp --dport 80 -j "$NAT_CHAIN"; }; then
+           $IPT -t nat -I PREROUTING 2 -i "$_ptr_iface" -m mac --mac-source "$1" -d "$TRIAL_ADDRESS" -p tcp --dport 80 -j "$NAT_CHAIN"; }; then
         portal_trial_clear
         return 1
     fi
+    portal_trial_evidence "armed"
     portal_log "one-client trial activated for the documentation-only destination"
 }
 
 portal_trial_clear() {
+    # Snapshot before anything is removed: after this runs there is no rule, no
+    # counter and no deadline left to read.
+    if [ -f "$TRIAL_FILE" ]; then
+        portal_trial_evidence "cleared"
+    fi
     if [ -n "${IPT:-}" ]; then
+        portal_drop_jumps "$TRIAL_RAW_CHAIN" PREROUTING raw
+        portal_drop_jumps "$TRIAL_PROBE_CHAIN" PREROUTING nat
+        # shellcheck disable=SC2086
+        { $IPT -t raw -F "$TRIAL_RAW_CHAIN" 2>/dev/null
+          $IPT -t raw -X "$TRIAL_RAW_CHAIN" 2>/dev/null
+          $IPT -t nat -F "$TRIAL_PROBE_CHAIN" 2>/dev/null
+          $IPT -t nat -X "$TRIAL_PROBE_CHAIN" 2>/dev/null; } || true
         portal_drop_jumps "$NAT_CHAIN" PREROUTING nat
         # shellcheck disable=SC2086
         $IPT -t nat -F "$NAT_CHAIN" 2>/dev/null || true
@@ -758,6 +801,161 @@ portal_trial_clear() {
         $IPT -t nat -X "$NAT_CHAIN" 2>/dev/null || true
     fi
     "$SCGKEG_RM" -f "$TRIAL_FILE" 2>/dev/null || true
+}
+
+# --- the trial's own evidence -----------------------------------------------
+# A failed trial has three causes that look identical from the client: it was
+# never armed against this device, it was armed and the deadline passed before
+# the client opened the address, or it was armed and the packet never matched
+# the rule. This prints what tells them apart. Read only: it installs nothing
+# and removes nothing.
+portal_trial_log_count() {
+    _rtl_n=0
+    if [ -f "$SCGKEG_LOG_FILE" ]; then
+        _rtl_n=$("$SCGKEG_GREP" -c -F "$1" "$SCGKEG_LOG_FILE" 2>/dev/null)
+        [ -n "$_rtl_n" ] || _rtl_n=0
+    fi
+    printf '%s\n' "$_rtl_n"
+}
+
+# Packet and byte counters for one chain, optionally only the first rule that
+# matches a string. The test suite's mock prints no counters, so "unavailable"
+# is a real answer here and not a failure of the report.
+portal_rule_counters() {
+    _prc_table="$1"
+    _prc_chain="$2"
+    _prc_match="${3:-}"
+    [ -n "${IPT:-}" ] || { printf 'unavailable\n'; return 0; }
+    # shellcheck disable=SC2086
+    _prc_out=$($IPT -t "$_prc_table" -L "$_prc_chain" -v -n 2>/dev/null)
+    if [ -n "$_prc_match" ]; then
+        _prc_out=$(printf '%s\n' "$_prc_out" | "$SCGKEG_GREP" -F "$_prc_match")
+    fi
+    printf '%s\n' "$_prc_out" | "$SCGKEG_SED" -n '1p' | "$SCGKEG_AWK" '
+        NF >= 2 && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ { print $1 " " $2; found = 1 }
+        END { if (!found) print "unavailable" }
+    '
+}
+
+# Written on arming and again before anything is cleared. The rule, its
+# counters and the neighbour entry are gone within a minute of the window
+# closing, so without this the next failure is unreadable.
+portal_trial_evidence() {
+    _tev_phase="$1"
+    _tev_iface=$(portal_state_field iface) || _tev_iface=""
+    _tev_gw=$(portal_state_field gw) || _tev_gw=""
+    _tev_deadline=""
+    _tev_mac=""
+    if [ -f "$TRIAL_FILE" ]; then
+        IFS='|' read -r _tev_deadline _tev_mac < "$TRIAL_FILE" || true
+    fi
+    _tev_receipt=$("$SCGKEG_CAT" "$RECEIPT_FILE" 2>/dev/null)
+    _tev_now=$(scgkeg_now) || _tev_now=0
+    _tev_neigh="unknown"
+    if [ -n "${_tev_mac:-}" ] && [ -n "${SCGKEG_IP:-}" ]; then
+        _tev_n=$("$SCGKEG_IP" neigh show 2>/dev/null | "$SCGKEG_GREP" -i -F "$_tev_mac" | "$SCGKEG_SED" -n '1p')
+        [ -n "$_tev_n" ] && _tev_neigh="$_tev_n"
+    fi
+    _tev_tmp="$TRIAL_EVIDENCE.new"
+    {
+        printf 'phase=%s\n' "$_tev_phase"
+        printf 'when=%s\n' "$_tev_now"
+        printf 'iface=%s\n' "${_tev_iface:-none}"
+        printf 'gateway=%s\n' "${_tev_gw:-none}"
+        printf 'trial_address=%s\n' "$TRIAL_ADDRESS"
+        printf 'trial_mac=%s\n' "${_tev_mac:-none}"
+        printf 'receipt_mac=%s\n' "${_tev_receipt:-none}"
+        printf 'deadline=%s\n' "${_tev_deadline:-0}"
+        printf 'neighbour=%s\n' "$_tev_neigh"
+        for _tev_pair in "raw:PREROUTING" "nat:PREROUTING" "nat:$NAT_CHAIN"; do
+            _tev_table=${_tev_pair%%:*}
+            _tev_chain=${_tev_pair#*:}
+            printf '\n--- iptables -t %s -S %s\n' "$_tev_table" "$_tev_chain"
+            if [ -n "${IPT:-}" ]; then
+                # shellcheck disable=SC2086
+                $IPT -t "$_tev_table" -S "$_tev_chain" 2>&1 | "$SCGKEG_SED" -n '1,40p'
+                printf '%s\n' "--- iptables -t $_tev_table -L $_tev_chain -vnx"
+                # shellcheck disable=SC2086
+                $IPT -t "$_tev_table" -L "$_tev_chain" -v -n -x 2>&1 | "$SCGKEG_SED" -n '1,40p'
+            else
+                printf 'iptables unavailable\n'
+            fi
+        done
+    } > "$_tev_tmp" 2>/dev/null && mv "$_tev_tmp" "$TRIAL_EVIDENCE" 2>/dev/null
+    [ -f "$TRIAL_EVIDENCE" ] || portal_log "could not write the trial evidence snapshot"
+}
+
+portal_trial_evidence_show() {
+    if [ -f "$TRIAL_EVIDENCE" ]; then
+        "$SCGKEG_CAT" "$TRIAL_EVIDENCE"
+    else
+        printf 'no trial evidence recorded\n'
+    fi
+}
+
+portal_trial_report() {
+    _rtr_state=$(portal_state_field state) || _rtr_state="none"
+    _rtr_iface=$(portal_state_field iface) || _rtr_iface=""
+    _rtr_gw=$(portal_state_field gw) || _rtr_gw=""
+    _rtr_receipt=$("$SCGKEG_CAT" "$RECEIPT_FILE" 2>/dev/null)
+    printf 'state=%s\n' "$_rtr_state"
+    printf 'iface=%s\n' "${_rtr_iface:-none}"
+    printf 'gateway=%s\n' "${_rtr_gw:-none}"
+    printf 'receipt_mac=%s\n' "${_rtr_receipt:-none}"
+    printf 'trial_address=%s\n' "$TRIAL_ADDRESS"
+    _rtr_mac=""
+    if [ -f "$TRIAL_FILE" ]; then
+        _rtr_deadline=""
+        IFS='|' read -r _rtr_deadline _rtr_mac < "$TRIAL_FILE" || true
+        _rtr_now=$(scgkeg_now) || _rtr_now=0
+        printf 'trial_armed=yes\n'
+        printf 'trial_mac=%s\n' "${_rtr_mac:-none}"
+        printf 'trial_deadline=%s\n' "${_rtr_deadline:-0}"
+        if scgkeg_valid_uint "${_rtr_deadline:-}" && scgkeg_valid_uint "${_rtr_now:-}" && [ "$_rtr_now" -gt 0 ]; then
+            printf 'trial_seconds_left=%s\n' "$((_rtr_deadline - _rtr_now))"
+        else
+            printf 'trial_seconds_left=unknown\n'
+        fi
+        if [ -n "${_rtr_mac:-}" ] && [ "${_rtr_receipt:-}" = "$_rtr_mac" ]; then
+            printf 'trial_mac_matches_receipt=yes\n'
+        else
+            printf 'trial_mac_matches_receipt=no\n'
+        fi
+    else
+        printf 'trial_armed=no\n'
+        printf 'trial_mac=none\n'
+        printf 'trial_seconds_left=none\n'
+        printf 'trial_mac_matches_receipt=none\n'
+    fi
+    IPT=$(portal_iptables_resolve) || IPT=""
+    if [ -z "$IPT" ]; then
+        printf 'iptables=none\n'
+        printf 'trial_rule=unknown\n'
+        printf 'trial_counters=unavailable\n'
+    else
+        printf 'iptables=present\n'
+        if [ -n "${_rtr_mac:-}" ] && [ -n "${_rtr_iface:-}" ]; then
+            # shellcheck disable=SC2086
+            if $IPT -t nat -C PREROUTING -i "$_rtr_iface" -m mac --mac-source "$_rtr_mac" \
+                -d "$TRIAL_ADDRESS" -p tcp --dport 80 -j "$NAT_CHAIN" 2>/dev/null; then
+                printf 'trial_rule=present\n'
+            else
+                printf 'trial_rule=absent\n'
+            fi
+        else
+            printf 'trial_rule=absent\n'
+        fi
+        printf 'trial_raw=%s\n' "$(portal_rule_counters raw PREROUTING "$TRIAL_ADDRESS")"
+        printf 'trial_nat=%s\n' "$(portal_rule_counters nat PREROUTING "$TRIAL_ADDRESS")"
+        printf 'trial_redirect=%s\n' "$(portal_rule_counters nat "$NAT_CHAIN")"
+    fi
+    printf 'gateway_page_hits=%s\n' "$(portal_trial_log_count 'direct gateway page reached from client')"
+    printf 'trial_destination_hits=%s\n' "$(portal_trial_log_count 'trial destination reached CGI from client')"
+    if [ -f "$TRIAL_EVIDENCE" ]; then
+        printf 'trial_evidence=%s\n' "$TRIAL_EVIDENCE"
+    else
+        printf 'trial_evidence=none\n'
+    fi
 }
 
 portal_preview_tick() {
@@ -1194,6 +1392,8 @@ if [ -z "${SCGKEG_NO_MAIN:-}" ]; then
         mac-for-ip) shift; scgkeg_mac_for_ip "${1:-}" ;;
         client-request) shift; portal_client_receipt "${1:-}" "${2:-}" ;;
         trial) shift; portal_trial "${1:-}" ;;
+        trial-report) portal_trial_report ;;
+        trial-evidence) portal_trial_evidence_show ;;
         trial-stop) IPT=$(portal_iptables_resolve) || IPT=""; portal_trial_clear ;;
         pending) shift; portal_pending ;;
         enable)
