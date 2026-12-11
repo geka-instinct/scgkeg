@@ -264,6 +264,32 @@ out=$(run_script qos_engine.sh clear-global-up 2>&1) && pass "removal succeeds w
 assert_not_contains "$(cat "$TC_STATE/ingressfilters.wlan1" 2>/dev/null)" "pref 11" "both nodes at the pref are removed"
 rm -f "$TC_STATE/ipv6-del-strict"
 
+# --- the same guard on the catch-all, not only on per-device filters ------
+# The catch-all at the global prio is removed by the same function and used
+# to delete its IPv6 sibling blindly too, so the guard has to hold on that
+# path as well: absent means the removal still succeeds, present means the
+# node is still deleted.
+printf 'qdisc clsact ffff: parent ffff:fff1\n' > "$TC_STATE/ingress.wlan1"
+printf 'filter parent ffff: protocol ip pref 999 u32 match ip src 0.0.0.0/0 police rate 500Kbit burst 3000b drop flowid :1\n' > "$TC_STATE/ingressfilters.wlan1"
+printf 'iface=wlan1\n' > "$STATE/data/qos.owner.up"
+: > "$TC_STATE/ipv6-del-strict"
+out=$(run_script qos_engine.sh clear-global-up 2>&1) && pass "the catch-all removal succeeds when its IPv6 sibling was never installed" || fail "the catch-all removal failed on a missing IPv6 sibling: $out"
+assert_not_contains "$out" "Invalid argument" "the catch-all removal does not report the kernel's missing-filter error"
+assert_not_contains "$(cat "$TC_STATE/ingressfilters.wlan1" 2>/dev/null)" "pref 999" "the catch-all IPv4 node is still deleted"
+[ -f "$STATE/data/qos.owner.up" ] && fail "the upload ownership survived the catch-all removal" || pass "the upload ownership is gone after the catch-all removal"
+rm -f "$TC_STATE/ipv6-del-strict"
+
+# And with the catch-all's IPv6 sibling actually there, it must be deleted:
+# the guard above cannot be satisfied by never deleting that node at all.
+printf 'qdisc clsact ffff: parent ffff:fff1\n' > "$TC_STATE/ingress.wlan1"
+printf 'filter parent ffff: protocol ip pref 999 u32 match ip src 0.0.0.0/0 police rate 500Kbit burst 3000b drop flowid :1\n' > "$TC_STATE/ingressfilters.wlan1"
+printf 'filter parent ffff: protocol ipv6 pref 999 u32 match ip6 src ::/0 police rate 500Kbit burst 3000b drop flowid :1\n' >> "$TC_STATE/ingressfilters.wlan1"
+printf 'iface=wlan1\n' > "$STATE/data/qos.owner.up"
+: > "$TC_STATE/ipv6-del-strict"
+out=$(run_script qos_engine.sh clear-global-up 2>&1) && pass "the catch-all removal succeeds with both protocols present" || fail "the catch-all removal failed with both protocols present: $out"
+assert_not_contains "$(cat "$TC_STATE/ingressfilters.wlan1" 2>/dev/null)" "pref 999" "the catch-all IPv6 node is deleted too"
+rm -f "$TC_STATE/ipv6-del-strict"
+
 # --- a foreign filter at prio 999 is not replaced -------------------------
 # The install deletes the module's node at prio 999 before adding one, so
 # without this guard it would silently destroy whatever filter already
