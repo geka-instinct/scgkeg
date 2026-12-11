@@ -702,6 +702,22 @@ portal_down() {
 }
 
 # Record only actual CGI requests, without URLs, form values or cookies.
+# The clock starts at the page hit, not at the button press. A person who has
+# to read an address and type it on another device should not be racing a
+# timer that started while they were still reading: every hit from the device
+# the trial is armed for restarts the window.
+portal_trial_touch() {
+    [ -f "$TRIAL_FILE" ] || return 0
+    _ptt_deadline=""
+    _ptt_mac=""
+    IFS='|' read -r _ptt_deadline _ptt_mac < "$TRIAL_FILE" || return 0
+    [ "${_ptt_mac:-}" = "$1" ] || return 0
+    _ptt_now=$(scgkeg_now) || return 0
+    scgkeg_valid_uint "$_ptt_now" && [ "$_ptt_now" -gt 0 ] || return 0
+    scgkeg_atomic_write "$TRIAL_FILE" "$((_ptt_now + 120))|$1" || return 0
+    portal_log "trial clock restarted at the page hit from $1"
+}
+
 portal_client_receipt() {
     scgkeg_valid_ipv4 "$1" || return 1
     _pcr_gw=$(portal_state_field gw)
@@ -716,8 +732,13 @@ portal_client_receipt() {
             _pcr_mac=$(portal_trial_mac "$1") || return 0
             scgkeg_atomic_write "$RECEIPT_FILE" "$_pcr_mac" || return 1
             portal_log "direct gateway page reached from client $1"
+            portal_trial_touch "$_pcr_mac"
             ;;
-        "$TRIAL_ADDRESS" | "$TRIAL_ADDRESS:80") portal_log "trial destination reached CGI from client $1" ;;
+        "$TRIAL_ADDRESS" | "$TRIAL_ADDRESS:80")
+            portal_log "trial destination reached CGI from client $1"
+            _pcr_mac=$(portal_trial_mac "$1") || _pcr_mac=""
+            [ -n "$_pcr_mac" ] && portal_trial_touch "$_pcr_mac"
+            ;;
     esac
 }
 

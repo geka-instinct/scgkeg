@@ -503,6 +503,23 @@ assert_contains "$report" 'trial_nat=unavailable' 'the mock prints no nat counte
 assert_contains "$report" 'trial_redirect=unavailable' 'the mock prints no redirect counters and the report says so'
 assert_contains "$report" 'trial_evidence=' 'the report points at the evidence snapshot it wrote'
 assert_not_contains "$report" 'trial_evidence=none' 'arming wrote the snapshot, so it is not missing'
+# The window restarts when the device the trial is armed for hits the page, so
+# a person who has to read the address and type it is not racing the clock.
+deadline_before=$(cut -d'|' -f1 "$RUN/portal.trial")
+sleep 1
+run_script portal.sh client-request 192.168.43.5 "$GW"
+deadline_after=$(cut -d'|' -f1 "$RUN/portal.trial")
+if [ -n "$deadline_before" ] && [ -n "$deadline_after" ] && [ "$deadline_after" -gt "$deadline_before" ]; then
+    pass "the trial window restarts when the armed device hits the page"
+else
+    fail "the trial window did not restart on the page hit ($deadline_before -> $deadline_after)"
+fi
+# A hit from a different device must not extend it.
+deadline_armed=$(cut -d'|' -f1 "$RUN/portal.trial")
+sleep 1
+run_script portal.sh client-request 192.168.43.9 "$GW"
+assert_eq "$(cut -d'|' -f1 "$RUN/portal.trial")" "$deadline_armed" 'another device hitting the page does not extend the window'
+
 ev=$(run_script portal.sh trial-evidence)
 assert_contains "$ev" 'phase=armed' 'the snapshot records the arming phase'
 assert_contains "$ev" 'trial_mac=aa:bb:cc:dd:ee:01' 'the snapshot records the armed MAC'
