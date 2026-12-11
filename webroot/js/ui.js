@@ -521,6 +521,30 @@ export function tabForSection(name) {
   return name === "device" ? "devices" : name;
 }
 
+// A light refresh of whatever section is on screen. Five seconds, only while
+// the page is visible and no job is running, and it reuses the section's own
+// refresh instead of reloading: he asked for the page to keep itself current
+// without a manual refresh, and for it to stay light.
+const LIGHT_REFRESH_MS = 5000;
+let lightTimer = null;
+
+function lightRefresh() {
+  if (document.visibilityState !== "visible") return;
+  if (document.querySelector("button[disabled]")) return;
+  const tab = document.querySelector(".tab.active");
+  if (tab && tab.dataset.tab) activateTab(tab.dataset.tab);
+}
+
+function startLightRefresh() {
+  if (lightTimer) return;
+  if (typeof document === "undefined" || !document.addEventListener) return;
+  lightTimer = setInterval(lightRefresh, LIGHT_REFRESH_MS);
+  // The node harnesses import this module to test it. A live interval would
+  // hold their event loop open and the test would hang instead of finishing,
+  // so the timer never keeps a non-browser process alive.
+  if (lightTimer && typeof lightTimer.unref === "function") lightTimer.unref();
+}
+
 function activateTab(name) {
   const marked = tabForSection(name);
   document.querySelectorAll(".tab").forEach(tab => tab.classList.toggle("active", tab.dataset.tab === marked));
@@ -853,6 +877,53 @@ async function refreshPortal() {
     };
   }
   setAge("portalReadAt", Date.now());
+  if (preview && !preview.hidden) fillTrialReport();
+}
+
+// The trial report is the only thing that tells a failed interception apart
+// from a trial that never ran, so it is shown where the button is, in three
+// short lines rather than a wall of counters. It is read only when the preview
+// block is visible, so nothing polls it elsewhere.
+function parseReport(text) {
+  const out = {};
+  String(text || "").split("\n").forEach(line => {
+    const at = line.indexOf("=");
+    if (at > 0) out[line.slice(0, at)] = line.slice(at + 1);
+  });
+  return out;
+}
+
+async function fillTrialReport() {
+  const box = $("portalTrialReport");
+  const counters = $("portalTrialCounters");
+  const macs = $("portalTrialMacs");
+  if (!box || !counters || !macs) return;
+  let report;
+  try {
+    report = parseReport(await runJob(t("job.readingPortal"), "portal.sh", ["trial-report"]));
+  } catch (error) {
+    // Hiding the box on a failed read made a broken panel look like a quiet
+    // one. Say what happened instead.
+    box.hidden = false;
+    counters.textContent = t("portal.trialReadFailed", { detail: error.message });
+    macs.textContent = "";
+    return;
+  }
+  const measured = report.trial_raw || report.trial_nat || report.trial_redirect;
+  if (!measured && !report.trial_evidence) {
+    counters.textContent = t("portal.trialNoEvidence");
+    macs.textContent = "";
+    return;
+  }
+  counters.textContent = t("portal.trialCounters", {
+    raw: report.trial_raw || "-",
+    nat: report.trial_nat || "-",
+    redirect: report.trial_redirect || "-",
+  });
+  macs.textContent = t("portal.trialMacs", {
+    receipt: report.receipt_mac || "-",
+    trial: report.trial_mac || "-",
+  });
 }
 
 /* ---------- quotas: the configured allowance, and the raw usage line ---------- */
@@ -1943,3 +2014,4 @@ async function init() {
 }
 
 init();
+startLightRefresh();

@@ -300,6 +300,11 @@ diag_run "device records" "$SCGKEG_SH" "$SCGKEG_ROOT/scripts/device_manager.sh" 
 diag_section "Captive portal request path"
 if [ -f "$SCGKEG_ROOT/scripts/portal.sh" ]; then
     diag_run "portal state, recent local probes and rule counters" "$SCGKEG_SH" "$SCGKEG_ROOT/scripts/portal.sh" diagnose
+    # A failed one-client trial looks identical from the client whichever of
+    # its three causes it was. This prints the arm time, the deadline, the
+    # armed MAC against the receipt, the rule and its counters, and whether
+    # the CGI ever saw a request for the trial address.
+    diag_run "one-client trial: what it armed against and what it saw" "$SCGKEG_SH" "$SCGKEG_ROOT/scripts/portal.sh" trial-report
 fi
 
 # ---------------------------------------------------------------------------

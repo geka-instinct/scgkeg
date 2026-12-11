@@ -489,15 +489,105 @@ assert_eq "$?" 0 'trial starts after a real client opens the gateway'
 assert_contains "$(ipt_show nat)" '-m mac --mac-source aa:bb:cc:dd:ee:01 -d 192.0.2.1 -p tcp --dport 80 -j SCGKEG_PORTAL_NAT' 'only one MAC and the documentation address are intercepted'
 assert_not_contains "$(ipt_show filter)" '-j SCGKEG_PORTAL' 'even the active trial installs no forwarding DROP'
 assert_not_contains "$(ipt6_show)" '-j SCGKEG_PORTAL6' 'even the active trial installs no IPv6 DROP'
+# The report is the evidence a failed trial leaves behind: which device it
+# armed against, whether that is still the receipt, whether the rule is there,
+# and what the counters and log say. Without it a failure is unreadable.
+report=$(run_script portal.sh trial-report)
+assert_contains "$report" 'trial_armed=yes' 'the trial report says a trial is armed'
+assert_contains "$report" 'trial_mac=aa:bb:cc:dd:ee:01' 'the trial report names the armed MAC'
+assert_contains "$report" 'receipt_mac=aa:bb:cc:dd:ee:01' 'the trial report names the receipt MAC'
+assert_contains "$report" 'trial_mac_matches_receipt=yes' 'the report proves the trial armed against the device that hit the page'
+assert_contains "$report" 'trial_rule=present' 'the report finds the DNAT rule installed'
+assert_contains "$report" 'trial_raw=unavailable' 'the mock prints no raw counters and the report says so instead of inventing them'
+assert_contains "$report" 'trial_nat=unavailable' 'the mock prints no nat counters and the report says so'
+assert_contains "$report" 'trial_redirect=unavailable' 'the mock prints no redirect counters and the report says so'
+assert_contains "$report" 'trial_evidence=' 'the report points at the evidence snapshot it wrote'
+assert_not_contains "$report" 'trial_evidence=none' 'arming wrote the snapshot, so it is not missing'
+# The window restarts when the device the trial is armed for hits the page, so
+# a person who has to read the address and type it is not racing the clock.
+deadline_before=$(cut -d'|' -f1 "$RUN/portal.trial")
+sleep 1
+run_script portal.sh client-request 192.168.43.5 "$GW"
+deadline_after=$(cut -d'|' -f1 "$RUN/portal.trial")
+if [ -n "$deadline_before" ] && [ -n "$deadline_after" ] && [ "$deadline_after" -gt "$deadline_before" ]; then
+    pass "the trial window restarts when the armed device hits the page"
+else
+    fail "the trial window did not restart on the page hit ($deadline_before -> $deadline_after)"
+fi
+# A hit from a different device must not extend it.
+deadline_armed=$(cut -d'|' -f1 "$RUN/portal.trial")
+sleep 1
+run_script portal.sh client-request 192.168.43.9 "$GW"
+assert_eq "$(cut -d'|' -f1 "$RUN/portal.trial")" "$deadline_armed" 'another device hitting the page does not extend the window'
+
+ev=$(run_script portal.sh trial-evidence)
+assert_contains "$ev" 'phase=armed' 'the snapshot records the arming phase'
+assert_contains "$ev" 'trial_mac=aa:bb:cc:dd:ee:01' 'the snapshot records the armed MAC'
+assert_contains "$ev" 'receipt_mac=aa:bb:cc:dd:ee:01' 'the snapshot records the receipt it armed against'
+assert_contains "$ev" 'neighbour=' 'the snapshot records the neighbour state at arm time'
+assert_contains "$ev" 'PREROUTING' 'the snapshot keeps the rule listings'
+assert_contains "$report" 'trial_address=192.0.2.1' 'the report names the trial address it armed for'
+# A trial left armed against a MAC that is no longer the receipt is the case
+# that fails silently on a phone: the rule is installed and nothing matches.
+printf '%s|aa:bb:cc:dd:ee:09\n' "$(( $(date +%s) + 100 ))" > "$RUN/portal.trial"
+report=$(run_script portal.sh trial-report)
+assert_contains "$report" 'trial_mac_matches_receipt=no' 'the report catches a trial armed against a MAC that is not the receipt'
+assert_contains "$report" 'trial_rule=absent' 'and finds no rule for that MAC, which is why nothing would match'
+printf '1|aa:bb:cc:dd:ee:01\n' > "$RUN/portal.trial"
 # The next tick sweeps the trial when the deadline elapses.
 printf '1|aa:bb:cc:dd:ee:01\n' > "$RUN/portal.trial"
 SCGKEG_PORTAL_TEST_FULL_GATE=0 run_script portal.sh tick >/dev/null 2>&1
 assert_not_contains "$(ipt_show nat)" 'SCGKEG_PORTAL_NAT' 'trial expires and removes its NAT jump'
 assert_contains "$(run_script portal.sh status)" 'state=preview' 'the page keeps running without interception'
+report=$(run_script portal.sh trial-report)
+assert_contains "$report" 'trial_armed=no' 'after the deadline the report shows no armed trial'
+assert_contains "$report" 'trial_rule=absent' 'after the deadline the report finds no DNAT rule left behind'
+ev=$(run_script portal.sh trial-evidence)
+assert_contains "$ev" 'phase=cleared' 'the snapshot survives the clear and says the trial was cleared'
+assert_contains "$ev" 'trial_mac=aa:bb:cc:dd:ee:01' 'the cleared snapshot still names the MAC the trial armed against'
+# A trial must not run while the full portal is armed: the trial flushes the
+# nat chain the portal is using, so a trial there would tear the portal down.
+printf 'armed|%s|%s|0\n' "$IFACE" "$GW" > "$RUN/portal.state"
 run_script portal.sh trial aa:bb:cc:dd:ee:01 >/dev/null 2>&1
+assert_eq "$?" 1 'the trial refuses to start while the full portal is armed'
+assert_contains "$(cat "$SCGKEG_LOG_FILE" 2>/dev/null)" 'trial refused' 'and says why in the log'
+
+# --- a failed probe clears the trial, its chains and its story --------------
+# portal_down used to remove the trial file and leave both probe jumps
+# installed, so a failed probe left rules nobody knew about and evidence that
+# still claimed a live trial.
+reset_env
+SCGKEG_PORTAL_TEST_FULL_GATE=0 run_script portal.sh tick >/dev/null 2>&1
+run_script portal.sh client-request 192.168.43.5 "$GW"
+run_script portal.sh trial aa:bb:cc:dd:ee:01 >/dev/null 2>&1
+assert_eq "$?" 0 'the trial arms in a clean preview state'
+assert_contains "$(ipt_show nat)" 'SCGKEG_TRIAL_PROBE' 'arming installs the nat probe jump'
+assert_contains "$(ipt_show raw)" 'SCGKEG_TRIAL_RAW' 'arming installs the raw probe jump'
 : > "$PROBE_FAIL"
 SCGKEG_PORTAL_TEST_FULL_GATE=0 run_script portal.sh tick >/dev/null 2>&1
-assert_not_contains "$(ipt_show nat)" 'SCGKEG_PORTAL_NAT' 'the first preview health failure removes interception'
+assert_not_contains "$(ipt_show nat)" 'SCGKEG_TRIAL' 'a failed probe leaves no trial jump in the nat table'
+assert_not_contains "$(ipt_show raw)" 'SCGKEG_TRIAL' 'a failed probe leaves no trial jump in the raw table'
+assert_not_contains "$(ipt_show filter)" 'SCGKEG_TRIAL' 'a failed probe leaves no trial rule in the filter table'
+assert_contains "$(run_script portal.sh trial-evidence)" 'phase=cleared' 'the evidence says the failed trial was cleared'
+rm -f "$PROBE_FAIL"
+
+# --- a disable or an uninstall leaves no trial chain behind -----------------
+reset_env
+SCGKEG_PORTAL_TEST_FULL_GATE=0 run_script portal.sh tick >/dev/null 2>&1
+run_script portal.sh client-request 192.168.43.5 "$GW"
+run_script portal.sh trial aa:bb:cc:dd:ee:01 >/dev/null 2>&1
+run_script portal.sh disable >/dev/null 2>&1
+assert_not_contains "$(ipt_show nat)" 'SCGKEG_TRIAL' 'a disable leaves no trial jump in the nat table'
+assert_not_contains "$(ipt_show raw)" 'SCGKEG_TRIAL' 'a disable leaves no trial jump in the raw table'
+# And the sweep finds them when there is no state record at all.
+reset_env
+SCGKEG_PORTAL_TEST_FULL_GATE=0 run_script portal.sh tick >/dev/null 2>&1
+run_script portal.sh client-request 192.168.43.5 "$GW"
+run_script portal.sh trial aa:bb:cc:dd:ee:01 >/dev/null 2>&1
+rm -f "$RUN/portal.state" "$RUN/portal.trial"
+run_script portal.sh sweep >/dev/null 2>&1
+assert_not_contains "$(ipt_show nat)" 'SCGKEG_TRIAL' 'the sweep finds a trial jump with no state record'
+assert_not_contains "$(ipt_show raw)" 'SCGKEG_TRIAL' 'the sweep finds the raw trial jump too'
 
 # An armed record from an earlier build must not carry a gate into preview.
 reset_env

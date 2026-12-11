@@ -79,7 +79,7 @@ args_allowed() {
     case "$_aa_script" in
         portal.sh)
             case "${1:-}" in
-                list | status | pending) [ "$#" -eq 1 ] ;;
+                list | status | pending | trial-report | trial-evidence) [ "$#" -eq 1 ] ;;
                 enable | disable) [ "$#" -eq 1 ] ;;
                 unregister | trial) [ "$#" -eq 2 ] && scgkeg_valid_mac "${2:-}" ;;
                 trial-stop) [ "$#" -eq 1 ] ;;
