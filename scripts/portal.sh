@@ -1318,6 +1318,20 @@ portal_tick() {
             portal_down
             return 0
         fi
+        # The server binds to the address it read at arm time and the redirect
+        # rewrites to whatever address the interface carries at packet time, so
+        # a gateway that changed under an armed gate leaves the page bound to an
+        # address that no longer exists. The probe would eventually notice, as a
+        # failed health check on the wrong address; re-arming on the change says
+        # what happened instead of blaming the page.
+        _t_gw=$(portal_state_field gw 2>/dev/null) || _t_gw=""
+        _t_gw_now=$(portal_gateway "$_t_now" 2>/dev/null) || _t_gw_now=""
+        if [ -n "$_t_gw" ] && [ -n "$_t_gw_now" ] && [ "$_t_gw" != "$_t_gw_now" ]; then
+            portal_log "the hotspot gateway address changed from $_t_gw to $_t_gw_now; re-arming on the new address"
+            portal_down
+            portal_arm && return 0
+            return 1
+        fi
         if ! portal_server_pid >/dev/null 2>&1; then
             portal_log "server is gone; removing the gate first, then retrying"
             portal_down

@@ -632,6 +632,22 @@ assert_contains "$(cat "$DATA/portal.error" 2>/dev/null)" 'does not parse' 'and 
 assert_not_contains "$(ipt_show nat)" 'SCGKEG_PORTAL_NAT' 'nothing was installed by a tree that will not parse'
 assert_not_contains "$(ipt_show filter)" 'SCGKEG_PORTAL' 'no gate was armed by a tree that will not parse'
 
+# --- the gateway address changing under an armed gate ----------------------
+# The server binds to the address read at arm time, and the redirect rewrites
+# to whatever the interface carries at packet time: a changed gateway leaves
+# the page bound to an address that no longer exists, and the gate has to come
+# back on the new one instead of waiting for a failed health check to say so.
+reset_env
+run_script portal.sh arm >/dev/null 2>&1
+assert_eq "$?" "0" "the gate arms before the gateway change"
+sed -i 's/192\.168\.43\.1/192.168.44.1/' "$FIXTURE/addrs"
+: > "$SCGKEG_LOG_FILE"
+run_script portal.sh tick >/dev/null 2>&1
+assert_contains "$(cat "$SCGKEG_LOG_FILE" 2>/dev/null)" "gateway address changed" "the tick notices a changed gateway address"
+assert_contains "$(run_script portal.sh status 2>"$TMP/read.err")" "gateway=192.168.44.1" "the gate re-arms on the new gateway address"
+assert_contains "$(ipt_show nat)" "-j SCGKEG_PORTAL_NAT" "interception is back on the new address"
+sed -i 's/192\.168\.44\.1/192.168.43.1/' "$FIXTURE/addrs"
+
 # --- the webroot ------------------------------------------------------------
 
 for f in index.html cgi-bin/register cgi-bin/ping; do
