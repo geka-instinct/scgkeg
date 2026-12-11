@@ -201,6 +201,22 @@ if (activeTab) {
 const prefsIndex = html.indexOf("js/prefs.js");
 const styleIndex = html.indexOf("css/style.css");
 check(prefsIndex !== -1, "index.html loads the preference bootstrap");
+
+// The channel logo is bundled with the page, not fetched: a hotspot panel is
+// exactly where the network is down, and an image the page has to reach
+// Telegram for would be a blank box at the moment it matters.
+const logoMatch = html.match(/<img[^>]*class="channel-logo"[^>]*>/);
+check(Boolean(logoMatch), "the channel link carries a logo");
+if (logoMatch) {
+  const tag = logoMatch[0];
+  check(!/src="https?:/.test(tag), "the channel logo is not fetched over the network");
+  check(/src="\.\/img\/telegram\.svg"/.test(tag), "the channel logo points at the bundled asset");
+  check(/alt="[^"]+"/.test(tag), "the channel logo has alt text for when it does not render");
+  check(/width="18"/.test(tag) && /height="18"/.test(tag), "the channel logo is sized for a phone width");
+}
+let logoBytes = 0;
+try { logoBytes = readFileSync(join(webroot, "img/telegram.svg")).length; } catch { logoBytes = 0; }
+check(logoBytes > 0 && logoBytes < 20000, "the bundled logo exists and is small", `${logoBytes} bytes`);
 check(prefsIndex !== -1 && styleIndex !== -1 && prefsIndex < styleIndex,
   "the preference bootstrap runs before the stylesheet");
 check(/setAttribute\("dir"/.test(prefs) && /setAttribute\("data-theme"/.test(prefs),
