@@ -130,6 +130,33 @@ jobs:
           fetch-depth: 0
         # The build also writes update.json for this tag's download URL, so
         # the updater can offer the release as soon as it exists.
+      # Warning only, and deliberately so: a legitimate release can carry a code
+      # above the formula (see docs/RELEASING.md step 3, when a main artifact was
+      # built after the bump and the code had to be raised), so this must never
+      # fail the release. It exists because a mis-typed bump is otherwise
+      # invisible until a phone silently stops seeing updates.
+      - name: Check the release versionCode
+        run: |
+          set -eu
+          TAG="${{ github.ref_name }}"
+          VER=$(sed -n 's/^version=v//p' module.prop)
+          HAVE=$(sed -n 's/^versionCode=//p' module.prop)
+          case "$HAVE" in
+            '' | *[!0-9]*)
+              echo "::warning title=versionCode is not a number::module.prop on $TAG has versionCode='$HAVE'. Set it to the code scripts/versioncode.sh release $VER prints, commit that on main, and tag that commit."
+              exit 0
+              ;;
+          esac
+          WANT=$(sh scripts/versioncode.sh release "$VER" 2>/tmp/vc.err) || {
+            echo "::warning title=could not compute this version's release code::scripts/versioncode.sh could not read version=v$VER: $(tr -d '\n' </tmp/vc.err). Fix version=vX.Y.Z in module.prop, commit on main, and tag that commit. This release is still being built."
+            exit 0
+          }
+          echo "$TAG: version=v$VER versionCode=$HAVE, release code for this version is $WANT"
+          if [ "$HAVE" -lt "$WANT" ]; then
+            echo "::warning title=versionCode below this version's release code::module.prop says versionCode=$HAVE but v$VER's release code is $WANT. Phones already running a higher code will not be offered this release. Do not tag again as-is: set versionCode=$WANT (or the next free number, using scripts/versioncode.sh main $VER <counter+1> from .github/artifact-counter if a main artifact already took $WANT), commit that on main, and tag that commit. This release is still being built with $HAVE."
+          elif [ "$HAVE" -gt "$WANT" ]; then
+            echo "versionCode=$HAVE is above the formula's $WANT: a main artifact was built after the bump and the code was raised, which docs/RELEASING.md step 3 allows. Nothing to do."
+          fi
       - run: sh build.sh --zip-url "https://github.com/geka-instinct/scgkeg/releases/download/${{ github.ref_name }}/scgkeg-${{ github.ref_name }}.zip"
       - uses: softprops/action-gh-release@v2
         with:
