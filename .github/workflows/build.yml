@@ -61,13 +61,15 @@ jobs:
       # e.g. 150268) put every branch build above every release the counter
       # could ever produce, which would have hidden official updates from
       # any phone left running a test build.
+      # The arithmetic itself lives in scripts/versioncode.sh, with cases in
+      # tests/test_versioncode.sh (release, main build, branch build, counter at
+      # the 899 ceiling and one past it). It is not inlined here so that a wrong
+      # code fails a test instead of shipping: the previous inline version put
+      # every branch build above every release the counter could produce.
       - name: Stamp artifact versionCode
         run: |
+          set -eu
           VER=$(sed -n 's/^version=v//p' build/scgkeg/module.prop)
-          MAJOR=$(echo "$VER" | cut -d. -f1)
-          MINOR=$(echo "$VER" | cut -d. -f2)
-          PATCH=$(echo "$VER" | cut -d. -f3)
-          VERNUM=$((MAJOR * 100 + MINOR * 10 + PATCH))
           if [ "${{ github.ref }}" = "refs/heads/main" ]; then
             COUNTER_FILE=.github/artifact-counter
             COUNT=0
@@ -76,17 +78,14 @@ jobs:
               if [ "$FILE_VER" = "$VER" ]; then COUNT=$FILE_COUNT; fi
             fi
             COUNT=$((COUNT + 1))
-            if [ "$COUNT" -gt 899 ]; then
-              echo "artifact counter $COUNT exceeds 899: the 900-999 band is reserved for non-main builds" >&2
-              exit 1
-            fi
-            CODE=$((VERNUM * 1000 + COUNT))
+            # Refuses a counter past 899 (the 900-999 band is the branch band).
+            CODE=$(sh scripts/versioncode.sh main "$VER" "$COUNT")
             echo "$VER $COUNT" > "$COUNTER_FILE"
           else
             # Branch and PR builds: a code inside this version's 900-999 band,
             # above its release and below the next version's first release.
             # Never advances the persistent counter.
-            CODE=$((VERNUM * 1000 + 900 + (${{ github.run_number }} % 100)))
+            CODE=$(sh scripts/versioncode.sh branch "$VER" "${{ github.run_number }}")
           fi
           sed -i "s/^versionCode=.*/versionCode=$CODE/" build/scgkeg/module.prop
           grep '^versionCode=' build/scgkeg/module.prop
