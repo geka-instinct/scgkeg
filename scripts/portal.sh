@@ -91,10 +91,15 @@ usage() {
     "$SCGKEG_CAT" <<'EOF'
 portal.sh — SCGKEG captive portal
 
-  arm                   start the server, verify it, install the gate
-  down                  remove the gate, stop the server
+  arm [preview]         start the server and verify it; install the gate only
+                        with the preview argument absent AND
+                        SCGKEG_PORTAL_TEST_FULL_GATE=1, which no shipped path
+                        sets - an enabled build arms into preview and
+                        intercepts nothing
+  down                  remove whatever was installed, stop the server
   ensure                arm when the hotspot is up and the portal is enabled
   tick                  one supervisor cycle
+  preview-mode          print the recorded state word (preview, armed, down)
   register MAC [LABEL]  let one device through
   unregister MAC        take one device out
   list                  print the registered devices
@@ -102,9 +107,16 @@ portal.sh — SCGKEG captive portal
   resolve               print the HTTP server that would be used
   sweep                 remove our chains when no state record exists
   mac-for-ip IP         print the MAC that address resolves to
-  trial-report          what the one-client trial armed against, and whether
-                        the rule, the counters and the log saw anything
+  client-request IP HOST
+                        record a CGI request: the receipt a trial needs
+  trial MAC             arm the one-device trial against the documentation
+                        address, for two minutes from the last page hit
+  trial-stop            remove the trial and its chains
+  trial-report          what the trial armed against, and whether the rule,
+                        the counters and the log saw anything
   trial-evidence        the snapshot the trial wrote before it was cleared
+  diagnose              the portal's rules, counters, neighbours and CGI log
+  enable | disable      write the portal setting and let the tick apply it
 EOF
 }
 

@@ -23,7 +23,10 @@ away from changing.
    nothing else does.
 2. **The portal is off by default.** It does nothing to the hotspot until it is
    switched on from the WebUI Portal tab (`portal.switchOn`, which writes
-   `portal=1` into `config/settings.conf`; the supervisor's next cycle arms the
+   `portal=1` into `config/settings.conf`; the supervisor's next cycle arms it
+   in preview: the page is served and nothing is intercepted, because the
+   interception path has not been proven on a device yet (see the trial below).
+   A preview build never installs a forwarding or redirect rule.
    gate). This is what makes landing it safe: on `main` the module behaves
    exactly as it did before until someone turns it on.
 3. **Registrations do not expire in this version.** No timer, no duration, no
