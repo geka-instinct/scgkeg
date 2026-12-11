@@ -537,7 +537,12 @@ function lightRefresh() {
 
 function startLightRefresh() {
   if (lightTimer) return;
+  if (typeof document === "undefined" || !document.addEventListener) return;
   lightTimer = setInterval(lightRefresh, LIGHT_REFRESH_MS);
+  // The node harnesses import this module to test it. A live interval would
+  // hold their event loop open and the test would hang instead of finishing,
+  // so the timer never keeps a non-browser process alive.
+  if (lightTimer && typeof lightTimer.unref === "function") lightTimer.unref();
 }
 
 function activateTab(name) {
