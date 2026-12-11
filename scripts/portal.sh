@@ -619,7 +619,26 @@ portal_sweep() {
 
 # --- the operations ---------------------------------------------------------
 
+# A script that will not parse must never be able to arm a gate: an arming that
+# half-runs leaves rules installed by code nobody can read, and the phone ends
+# up with a portal nobody can explain. Four files, one parse each.
+portal_syntax_check() {
+    for _psc_f in "$ROOTDIR/scripts/portal.sh" "$ROOTDIR/scripts/common.sh" \
+        "$ROOTDIR/webroot-portal/cgi-bin/register" "$ROOTDIR/webroot-portal/cgi-bin/ping"; do
+        [ -f "$_psc_f" ] || {
+            portal_fail syntax "missing file: ${_psc_f#$ROOTDIR/}"
+            return 1
+        }
+        if ! "$SCGKEG_SH" -n "$_psc_f" 2>/dev/null; then
+            portal_fail syntax "${_psc_f#$ROOTDIR/} does not parse under $SCGKEG_SH"
+            return 1
+        fi
+    done
+    return 0
+}
+
 portal_arm() {
+    portal_syntax_check || return 1
     _arm_iface=$(portal_iface) || {
         portal_fail iface "no active hotspot interface ($IFACE_FILE)"
         return 1

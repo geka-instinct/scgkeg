@@ -605,6 +605,24 @@ assert_contains "$(run_script portal.sh status)" 'state=preview' 'a legacy armed
 assert_not_contains "$(ipt_show filter)" '-j SCGKEG_PORTAL' 'legacy IPv4 forwarding gate is removed during migration'
 assert_not_contains "$(ipt6_show)" '-j SCGKEG_PORTAL6' 'legacy IPv6 forwarding gate is removed during migration'
 
+# --- a script that will not parse cannot arm a gate ------------------------
+# An arming that half-runs leaves rules installed by code nobody can read, so
+# the parse check runs before anything is started or installed.
+reset_env
+modcopy="$TMP/modbroken"
+rm -rf "$modcopy"
+mkdir -p "$modcopy"
+cp -r "$PROJECT_ROOT/scripts" "$PROJECT_ROOT/webroot-portal" "$modcopy/" 2>/dev/null || true
+printf 'if then fi\n' >> "$modcopy/scripts/common.sh"
+out=$(SCGKEG_ROOT="$modcopy" "$TEST_SH" "$modcopy/scripts/portal.sh" arm 2>&1)
+assert_eq "$?" 1 'arming is refused when a script does not parse'
+# portal_fail writes to the log and to portal.error, not to stdout: the refusal
+# has to be readable on a phone with no shell.
+assert_contains "$(cat "$DATA/portal.error" 2>/dev/null)" 'syntax' 'the error file names the syntax step'
+assert_contains "$(cat "$DATA/portal.error" 2>/dev/null)" 'does not parse' 'and says which file will not parse'
+assert_not_contains "$(ipt_show nat)" 'SCGKEG_PORTAL_NAT' 'nothing was installed by a tree that will not parse'
+assert_not_contains "$(ipt_show filter)" 'SCGKEG_PORTAL' 'no gate was armed by a tree that will not parse'
+
 # --- the webroot ------------------------------------------------------------
 
 for f in index.html cgi-bin/register cgi-bin/ping; do
