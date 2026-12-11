@@ -199,6 +199,11 @@ assert_eq "$(cat "$DATA/portal.error" 2>/dev/null)" "" "a successful arm clears 
 assert_contains "$(run_script portal.sh status 2>"$TMP/read.err")" "state=armed" "status reports armed"
 assert_contains "$(run_script portal.sh status 2>"$TMP/read.err")" "server=alive" "status reports a live server"
 
+# The doctor is what a user runs when the phone says "no internet". It has to
+# report the gate itself, not only the module around it.
+doc=$(run_script doctor.sh 2>&1 || true)
+assert_contains "$doc" "OK   portal: state is armed, the server is running" "doctor reports the armed gate as healthy"
+
 # The gate must never be a policy. This is the defect every surveyed project
 # has: `-P FORWARD DROP` with no way back when the portal dies.
 assert_eq "$(count_log '-P ')" "0" "arm never writes a policy rule"
@@ -304,6 +309,10 @@ reset_env
 run_script portal.sh arm >/dev/null 2>&1
 kill -KILL "$(cat "$RUN/portal.pid" 2>/dev/null)" 2>/dev/null || true
 rm -f "$RUN/portal.pid"
+# The one state that blocks every device while every other check passes: the
+# record says armed and nothing is listening. The doctor must fail on it.
+doc=$(run_script doctor.sh 2>&1 || true)
+assert_contains "$doc" "FAIL portal: state is armed but the local portal server is not running" "doctor fails when the gate says armed and its server is gone"
 : > "$LOG"
 run_script portal.sh tick >/dev/null 2>&1
 down_line=$(line_of '-D FORWARD -i')
