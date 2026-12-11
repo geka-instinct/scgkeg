@@ -41,6 +41,7 @@ STAMP="${SCGKEG_DIAG_STAMP:-$("$SCGKEG_DATE" -u '+%Y%m%d-%H%M%S' 2>/dev/null)}"
 [ -n "$STAMP" ] || STAMP=unknown
 
 SCGKEG_TC="${SCGKEG_TC:-$(find_cmd tc /system/bin/tc)}"
+SCGKEG_IPTABLES="${SCGKEG_IPTABLES:-$(find_cmd iptables /system/bin/iptables)}"
 SCGKEG_KSUD="${SCGKEG_KSUD:-$(find_cmd ksud /data/adb/ksu/bin/ksud)}"
 SCGKEG_MAGISK="${SCGKEG_MAGISK:-$(find_cmd magisk /system/bin/magisk)}"
 # getprop, uname, dmesg, logcat and ls are resolved by common.sh (above);
@@ -305,6 +306,33 @@ if [ -f "$SCGKEG_ROOT/scripts/portal.sh" ]; then
     # armed MAC against the receipt, the rule and its counters, and whether
     # the CGI ever saw a request for the trial address.
     diag_run "one-client trial: what it armed against and what it saw" "$SCGKEG_SH" "$SCGKEG_ROOT/scripts/portal.sh" trial-report
+    # The live report above is empty once the trial has been cleared, which is
+    # the usual case by the time a bundle is exported: the window is two
+    # minutes. The snapshot the trial writes on its way out is the only record
+    # left of what it armed against and what the counters said.
+    diag_run "one-client trial: the snapshot written before it was cleared" "$SCGKEG_SH" "$SCGKEG_ROOT/scripts/portal.sh" trial-evidence
+fi
+
+# The kernel's own view of the redirect, kept next to the module's report:
+# when the two disagree, these tables are the truth. Read-only (-S and -L
+# never change a rule), and every command is skipped by name when the device
+# has no such binary instead of failing the bundle.
+#
+# DNS rides here because a device that cannot resolve looks exactly like a
+# device the gate is blocking, and the two need different answers.
+diag_section "Firewall and DNS"
+diag_ipt="$SCGKEG_IPTABLES"
+for diag_tbl in nat filter raw; do
+    diag_try "iptables -t $diag_tbl -S (rules as the kernel lists them)" "$diag_ipt" -t "$diag_tbl" -S
+done
+diag_try "iptables -t nat -L -vnx (nat packet and byte counters)" "$diag_ipt" -t nat -L -vnx
+for diag_key in net.dns1 net.dns2 net.dns3 net.dns4; do
+    diag_try "getprop $diag_key (resolver this device was given)" "$SCGKEG_GETPROP" "$diag_key"
+done
+if [ -r /etc/resolv.conf ]; then
+    diag_run "/etc/resolv.conf" "$SCGKEG_CAT" /etc/resolv.conf
+else
+    printf '\n--- /etc/resolv.conf ---\n(absent on this device)\n' >> "$DIAG_TMP"
 fi
 
 # ---------------------------------------------------------------------------

@@ -91,10 +91,15 @@ usage() {
     "$SCGKEG_CAT" <<'EOF'
 portal.sh — SCGKEG captive portal
 
-  arm                   start the server, verify it, install the gate
-  down                  remove the gate, stop the server
+  arm [preview]         start the server and verify it; install the gate only
+                        with the preview argument absent AND
+                        SCGKEG_PORTAL_TEST_FULL_GATE=1, which no shipped path
+                        sets - an enabled build arms into preview and
+                        intercepts nothing
+  down                  remove whatever was installed, stop the server
   ensure                arm when the hotspot is up and the portal is enabled
   tick                  one supervisor cycle
+  preview-mode          print the recorded state word (preview, armed, down)
   register MAC [LABEL]  let one device through
   unregister MAC        take one device out
   list                  print the registered devices
@@ -102,9 +107,16 @@ portal.sh — SCGKEG captive portal
   resolve               print the HTTP server that would be used
   sweep                 remove our chains when no state record exists
   mac-for-ip IP         print the MAC that address resolves to
-  trial-report          what the one-client trial armed against, and whether
-                        the rule, the counters and the log saw anything
+  client-request IP HOST
+                        record a CGI request: the receipt a trial needs
+  trial MAC             arm the one-device trial against the documentation
+                        address, for two minutes from the last page hit
+  trial-stop            remove the trial and its chains
+  trial-report          what the trial armed against, and whether the rule,
+                        the counters and the log saw anything
   trial-evidence        the snapshot the trial wrote before it was cleared
+  diagnose              the portal's rules, counters, neighbours and CGI log
+  enable | disable      write the portal setting and let the tick apply it
 EOF
 }
 
@@ -619,7 +631,26 @@ portal_sweep() {
 
 # --- the operations ---------------------------------------------------------
 
+# A script that will not parse must never be able to arm a gate: an arming that
+# half-runs leaves rules installed by code nobody can read, and the phone ends
+# up with a portal nobody can explain. Four files, one parse each.
+portal_syntax_check() {
+    for _psc_f in "$ROOTDIR/scripts/portal.sh" "$ROOTDIR/scripts/common.sh" \
+        "$ROOTDIR/webroot-portal/cgi-bin/register" "$ROOTDIR/webroot-portal/cgi-bin/ping"; do
+        [ -f "$_psc_f" ] || {
+            portal_fail syntax "missing file: ${_psc_f#$ROOTDIR/}"
+            return 1
+        }
+        if ! "$SCGKEG_SH" -n "$_psc_f" 2>/dev/null; then
+            portal_fail syntax "${_psc_f#$ROOTDIR/} does not parse under $SCGKEG_SH"
+            return 1
+        fi
+    done
+    return 0
+}
+
 portal_arm() {
+    portal_syntax_check || return 1
     _arm_iface=$(portal_iface) || {
         portal_fail iface "no active hotspot interface ($IFACE_FILE)"
         return 1
@@ -1298,6 +1329,20 @@ portal_tick() {
             portal_log "the hotspot interface is gone or changed; taking the gate down"
             portal_down
             return 0
+        fi
+        # The server binds to the address it read at arm time and the redirect
+        # rewrites to whatever address the interface carries at packet time, so
+        # a gateway that changed under an armed gate leaves the page bound to an
+        # address that no longer exists. The probe would eventually notice, as a
+        # failed health check on the wrong address; re-arming on the change says
+        # what happened instead of blaming the page.
+        _t_gw=$(portal_state_field gw 2>/dev/null) || _t_gw=""
+        _t_gw_now=$(portal_gateway "$_t_now" 2>/dev/null) || _t_gw_now=""
+        if [ -n "$_t_gw" ] && [ -n "$_t_gw_now" ] && [ "$_t_gw" != "$_t_gw_now" ]; then
+            portal_log "the hotspot gateway address changed from $_t_gw to $_t_gw_now; re-arming on the new address"
+            portal_down
+            portal_arm && return 0
+            return 1
         fi
         if ! portal_server_pid >/dev/null 2>&1; then
             portal_log "server is gone; removing the gate first, then retrying"

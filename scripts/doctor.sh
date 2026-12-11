@@ -1006,6 +1006,72 @@ check_snapshot() {
     fi
 }
 
+# The portal is the one part of the module that can be "installed and fine"
+# while every device that joins is blocked, so the doctor reports what the
+# gate actually is: the state it recorded, whether its server is still up,
+# and whether a one-client trial it armed can still admit anyone.
+check_portal() {
+    if [ "$(scgkeg_get_config "$SCGKEG_CONFIG_DIR/settings.conf" portal 2>/dev/null)" != "1" ]; then
+        ok portal-off "off in settings.conf: nothing is intercepted and the hotspot is unchanged"
+        return 0
+    fi
+    pv_line=$("$SCGKEG_SH" "$ROOTDIR/scripts/portal.sh" status 2>/dev/null || true)
+    pv_pad=" $pv_line"
+    pv_word() {
+        printf '%s\n' "$pv_pad" | "$SCGKEG_SED" -n "s/.* $1=\([^ ]*\).*/\1/p"
+    }
+    pv_state=$(pv_word state)
+    pv_err=$("$SCGKEG_CAT" "$SCGKEG_DATA_DIR/portal.error" 2>/dev/null || true)
+    case "$pv_state" in
+        armed | degraded | preview) ;;
+        *)
+            # A portal that has never armed is normal; one that refused to arm
+            # is not, and the step it refused at is the whole diagnosis.
+            if [ -n "$pv_err" ]; then
+                warn portal "not armed (state=${pv_state:-unknown}); the last arming attempt failed at $pv_err"
+            else
+                ok portal "not armed (state=${pv_state:-unknown})"
+            fi
+            return 0
+            ;;
+    esac
+    pv_srv=$(pv_word server)
+    pv_probe=$(pv_word probe)
+    pv_clients=$(pv_word clients)
+    if [ "$pv_srv" = dead ]; then
+        bad portal "state is $pv_state but the local portal server is not running: no device can complete the portal"
+        return 0
+    fi
+    # A trial is the one arming that admits a single device. A trial whose
+    # rule is gone, or that was armed against a MAC that is no longer the
+    # receipt, fails silently from the client's side, so it is checked here.
+    pv_trial=$("$SCGKEG_SH" "$ROOTDIR/scripts/portal.sh" trial-report 2>/dev/null || true)
+    pv_tfield() {
+        printf '%s\n' "$pv_trial" | "$SCGKEG_SED" -n "s/^$1=//p"
+    }
+    if [ "$(pv_tfield trial_armed)" = yes ]; then
+        if [ "$(pv_tfield trial_rule)" = absent ]; then
+            bad portal "a one-client trial is armed but its rule is not in the kernel: the device it was armed for cannot be admitted (state $pv_state)"
+            return 0
+        fi
+        if [ "$(pv_tfield trial_mac_matches_receipt)" = no ]; then
+            warn portal "a one-client trial is armed against a MAC that is not the current receipt: the device opening the portal now will not be admitted (state $pv_state)"
+            return 0
+        fi
+    fi
+    if [ "$pv_probe" = failing ]; then
+        warn portal "state is $pv_state and the server is running, but its local probe is failing: the gate may be blocking devices"
+        return 0
+    fi
+    if [ "$pv_state" = preview ]; then
+        # The shipped build arms into preview, so this is the line that says a
+        # switched-on portal is not enforcing anything yet.
+        ok portal "preview only: the page is served on $(pv_word gateway) and nothing is intercepted, so no device is blocked by this build; $pv_clients client(s) on record"
+        return 0
+    fi
+    ok portal "state is $pv_state, the server is running, the probe is ${pv_probe:-unknown}, $pv_clients client(s) on record"
+}
+
 # One recorded environment value (C-C1), or empty when there is no record.
 env_value() { scgkeg_get_config "$SCGKEG_ENVIRONMENT_FILE" "$1" 2>/dev/null; }
 
@@ -1036,6 +1102,7 @@ check_connectivity
 check_kernel_rules
 check_rollback
 check_snapshot
+check_portal
 check_env
 
 printf '\nResult: %s failure(s), %s warning(s)\n' "$FAILS" "$WARNS"

@@ -199,6 +199,11 @@ assert_eq "$(cat "$DATA/portal.error" 2>/dev/null)" "" "a successful arm clears 
 assert_contains "$(run_script portal.sh status 2>"$TMP/read.err")" "state=armed" "status reports armed"
 assert_contains "$(run_script portal.sh status 2>"$TMP/read.err")" "server=alive" "status reports a live server"
 
+# The doctor is what a user runs when the phone says "no internet". It has to
+# report the gate itself, not only the module around it.
+doc=$(run_script doctor.sh 2>&1 || true)
+assert_contains "$doc" "OK   portal: state is armed, the server is running" "doctor reports the armed gate as healthy"
+
 # The gate must never be a policy. This is the defect every surveyed project
 # has: `-P FORWARD DROP` with no way back when the portal dies.
 assert_eq "$(count_log '-P ')" "0" "arm never writes a policy rule"
@@ -304,6 +309,10 @@ reset_env
 run_script portal.sh arm >/dev/null 2>&1
 kill -KILL "$(cat "$RUN/portal.pid" 2>/dev/null)" 2>/dev/null || true
 rm -f "$RUN/portal.pid"
+# The one state that blocks every device while every other check passes: the
+# record says armed and nothing is listening. The doctor must fail on it.
+doc=$(run_script doctor.sh 2>&1 || true)
+assert_contains "$doc" "FAIL portal: state is armed but the local portal server is not running" "doctor fails when the gate says armed and its server is gone"
 : > "$LOG"
 run_script portal.sh tick >/dev/null 2>&1
 down_line=$(line_of '-D FORWARD -i')
@@ -604,6 +613,40 @@ SCGKEG_PORTAL_TEST_FULL_GATE=0 run_script portal.sh tick >/dev/null 2>&1
 assert_contains "$(run_script portal.sh status)" 'state=preview' 'a legacy armed state migrates to preview without needing a reboot'
 assert_not_contains "$(ipt_show filter)" '-j SCGKEG_PORTAL' 'legacy IPv4 forwarding gate is removed during migration'
 assert_not_contains "$(ipt6_show)" '-j SCGKEG_PORTAL6' 'legacy IPv6 forwarding gate is removed during migration'
+
+# --- a script that will not parse cannot arm a gate ------------------------
+# An arming that half-runs leaves rules installed by code nobody can read, so
+# the parse check runs before anything is started or installed.
+reset_env
+modcopy="$TMP/modbroken"
+rm -rf "$modcopy"
+mkdir -p "$modcopy"
+cp -r "$PROJECT_ROOT/scripts" "$PROJECT_ROOT/webroot-portal" "$modcopy/" 2>/dev/null || true
+printf 'if then fi\n' >> "$modcopy/scripts/common.sh"
+out=$(SCGKEG_ROOT="$modcopy" "$TEST_SH" "$modcopy/scripts/portal.sh" arm 2>&1)
+assert_eq "$?" 1 'arming is refused when a script does not parse'
+# portal_fail writes to the log and to portal.error, not to stdout: the refusal
+# has to be readable on a phone with no shell.
+assert_contains "$(cat "$DATA/portal.error" 2>/dev/null)" 'syntax' 'the error file names the syntax step'
+assert_contains "$(cat "$DATA/portal.error" 2>/dev/null)" 'does not parse' 'and says which file will not parse'
+assert_not_contains "$(ipt_show nat)" 'SCGKEG_PORTAL_NAT' 'nothing was installed by a tree that will not parse'
+assert_not_contains "$(ipt_show filter)" 'SCGKEG_PORTAL' 'no gate was armed by a tree that will not parse'
+
+# --- the gateway address changing under an armed gate ----------------------
+# The server binds to the address read at arm time, and the redirect rewrites
+# to whatever the interface carries at packet time: a changed gateway leaves
+# the page bound to an address that no longer exists, and the gate has to come
+# back on the new one instead of waiting for a failed health check to say so.
+reset_env
+run_script portal.sh arm >/dev/null 2>&1
+assert_eq "$?" "0" "the gate arms before the gateway change"
+sed -i 's/192\.168\.43\.1/192.168.44.1/' "$FIXTURE/addrs"
+: > "$SCGKEG_LOG_FILE"
+run_script portal.sh tick >/dev/null 2>&1
+assert_contains "$(cat "$SCGKEG_LOG_FILE" 2>/dev/null)" "gateway address changed" "the tick notices a changed gateway address"
+assert_contains "$(run_script portal.sh status 2>"$TMP/read.err")" "gateway=192.168.44.1" "the gate re-arms on the new gateway address"
+assert_contains "$(ipt_show nat)" "-j SCGKEG_PORTAL_NAT" "interception is back on the new address"
+sed -i 's/192\.168\.44\.1/192.168.43.1/' "$FIXTURE/addrs"
 
 # --- the webroot ------------------------------------------------------------
 

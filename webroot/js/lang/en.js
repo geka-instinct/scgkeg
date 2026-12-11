@@ -45,7 +45,7 @@ export default {
   "portal.switchOn": "Switch on",
   "portal.switchOff": "Switch off",
   "portal.switchedOn": "Preview is on. Ordinary hotspot traffic is unchanged.",
-  "portal.switchedOff": "The portal is off; the next supervisor cycle takes the gate down.",
+  "portal.switchedOff": "The portal is off; the next supervisor cycle stops the page and removes anything it installed.",
   "portal.hint": "A registered device stays known when its address changes. A device that forgets the network comes back as a new one.",
   "portal.registered": "Registered devices",
   "portal.pendingTitle": "Connected, not registered",
