@@ -157,6 +157,32 @@ assert_not_contains "$line" "NOT enforced (bypassed)" "per-device-only: a verdic
 doc=$(run_script doctor.sh 2>&1 || true)
 assert_contains "$doc" "per-device caps only — not measured yet" "doctor per-device: reachable with no offload.probe (defect a)"
 
+# --- doctor: the portal's own state, in this build's words ------------------
+# A switched-off portal leaves the hotspot alone; a preview serves the page and
+# intercepts nothing, which is the state the shipped build arms into and the one
+# a reader must not mistake for an enforced gate.
+CP_SET() { sed -i '/^portal=/d' "$SCGKEG_CONFIG_DIR/settings.conf"; printf 'portal=%s\n' "$1" >> "$SCGKEG_CONFIG_DIR/settings.conf"; }
+mkdir -p "$SCGKEG_RUN_DIR"
+CP_SET 0
+doc=$(run_script doctor.sh 2>&1 || true)
+assert_contains "$doc" "OK   portal-off: off in settings.conf" "doctor portal: switched off says the hotspot is unchanged"
+CP_SET 1
+doc=$(run_script doctor.sh 2>&1 || true)
+assert_contains "$doc" "OK   portal: not armed (state=down)" "doctor portal: switched on but never armed is a plain state line"
+printf 'failed to bind 192.168.43.1:80\n' > "$D/portal.error"
+doc=$(run_script doctor.sh 2>&1 || true)
+assert_contains "$doc" "WARN portal: not armed (state=down); the last arming attempt failed at failed to bind 192.168.43.1:80" "doctor portal: a refused arming quotes the step it failed at"
+rm -f "$D/portal.error"
+printf 'preview|wlan1|192.168.43.1|0\n' > "$SCGKEG_RUN_DIR/portal.state"
+sleep 60 & CP_PID=$!
+printf '%s\n' "$CP_PID" > "$SCGKEG_RUN_DIR/portal.pid"
+doc=$(run_script doctor.sh 2>&1 || true)
+assert_contains "$doc" "OK   portal: preview only" "doctor portal: preview says nothing is intercepted"
+assert_contains "$doc" "served on 192.168.43.1" "doctor portal: preview names the address a device opens"
+kill "$CP_PID" 2>/dev/null || true
+rm -f "$SCGKEG_RUN_DIR/portal.state" "$SCGKEG_RUN_DIR/portal.pid"
+CP_SET 0
+
 # --- per-device state lines (audit 3.2) ------------------------------------
 # A per-device cap is read from its own police as a state: node, rate, whether
 # traffic moved and whether it dropped. Only a missing node is a fault.

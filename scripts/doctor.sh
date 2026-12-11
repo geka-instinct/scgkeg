@@ -1011,6 +1011,10 @@ check_snapshot() {
 # gate actually is: the state it recorded, whether its server is still up,
 # and whether a one-client trial it armed can still admit anyone.
 check_portal() {
+    if [ "$(scgkeg_get_config "$SCGKEG_CONFIG_DIR/settings.conf" portal 2>/dev/null)" != "1" ]; then
+        ok portal-off "off in settings.conf: nothing is intercepted and the hotspot is unchanged"
+        return 0
+    fi
     pv_line=$("$SCGKEG_SH" "$ROOTDIR/scripts/portal.sh" status 2>/dev/null || true)
     pv_pad=" $pv_line"
     pv_word() {
@@ -1057,6 +1061,12 @@ check_portal() {
     fi
     if [ "$pv_probe" = failing ]; then
         warn portal "state is $pv_state and the server is running, but its local probe is failing: the gate may be blocking devices"
+        return 0
+    fi
+    if [ "$pv_state" = preview ]; then
+        # The shipped build arms into preview, so this is the line that says a
+        # switched-on portal is not enforcing anything yet.
+        ok portal "preview only: the page is served on $(pv_word gateway) and nothing is intercepted, so no device is blocked by this build; $pv_clients client(s) on record"
         return 0
     fi
     ok portal "state is $pv_state, the server is running, the probe is ${pv_probe:-unknown}, $pv_clients client(s) on record"
