@@ -306,6 +306,11 @@ if [ -f "$SCGKEG_ROOT/scripts/portal.sh" ]; then
     # armed MAC against the receipt, the rule and its counters, and whether
     # the CGI ever saw a request for the trial address.
     diag_run "one-client trial: what it armed against and what it saw" "$SCGKEG_SH" "$SCGKEG_ROOT/scripts/portal.sh" trial-report
+    # The live report above is empty once the trial has been cleared, which is
+    # the usual case by the time a bundle is exported: the window is two
+    # minutes. The snapshot the trial writes on its way out is the only record
+    # left of what it armed against and what the counters said.
+    diag_run "one-client trial: the snapshot written before it was cleared" "$SCGKEG_SH" "$SCGKEG_ROOT/scripts/portal.sh" trial-evidence
 fi
 
 # The kernel's own view of the redirect, kept next to the module's report:
