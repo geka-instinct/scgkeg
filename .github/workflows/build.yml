@@ -42,15 +42,25 @@ jobs:
       - name: Build module zip
         run: sh build.sh
       # Stamp a versionCode derived from the version plus a per-version
-      # counter: code = version_number * 100 + counter, where
+      # counter: code = version_number * 1000 + counter, where
       # version_number is major*100 + minor*10 + patch (v1.3.5 -> 135)
       # and counter starts at 1 per version and increments by 1 per
-      # successful artifact upload only (v1.3.5 -> 13501, 13502, ...
-      # 13510, 13512, ...; v1.3.6 -> 13601, ... +100; v2.0.0 -> 20001,
-      # ...). The counter lives in .github/artifact-counter
-      # (<version> <count>) and is committed back to main on main-branch
-      # runs only, so PR runs and failed runs never advance it. The
-      # version string stays as-is (v1.3.5).
+      # successful artifact upload only (v1.3.5 -> 135001, 135002, ...;
+      # v1.3.6 -> 136001, ... +1000; v2.0.0 -> 200001, ...). The counter
+      # lives in .github/artifact-counter (<version> <count>) and is
+      # committed back to main on main-branch runs only, so PR runs and
+      # failed runs never advance it. The version string stays as-is.
+      #
+      # A non-main build (branch or PR) is stamped in the 900-999 band of
+      # its own version instead: code = version_number * 1000 + 900 +
+      # (run_number % 100). The band sits ABOVE that version's own release
+      # and BELOW the next version's first release, so a test build can
+      # never outrank an official one. This is not cosmetic: KernelSU only
+      # offers an update whose code is higher than the installed one, and
+      # the old scheme (version_number concatenated with the run number,
+      # e.g. 150268) put every branch build above every release the counter
+      # could ever produce, which would have hidden official updates from
+      # any phone left running a test build.
       - name: Stamp artifact versionCode
         run: |
           VER=$(sed -n 's/^version=v//p' build/scgkeg/module.prop)
@@ -66,12 +76,17 @@ jobs:
               if [ "$FILE_VER" = "$VER" ]; then COUNT=$FILE_COUNT; fi
             fi
             COUNT=$((COUNT + 1))
-            CODE=$((VERNUM * 100 + COUNT))
+            if [ "$COUNT" -gt 899 ]; then
+              echo "artifact counter $COUNT exceeds 899: the 900-999 band is reserved for non-main builds" >&2
+              exit 1
+            fi
+            CODE=$((VERNUM * 1000 + COUNT))
             echo "$VER $COUNT" > "$COUNTER_FILE"
           else
-            # PR runs: unique code from the run number; never advances the
-            # persistent counter.
-            CODE="${VERNUM}${{ github.run_number }}"
+            # Branch and PR builds: a code inside this version's 900-999 band,
+            # above its release and below the next version's first release.
+            # Never advances the persistent counter.
+            CODE=$((VERNUM * 1000 + 900 + (${{ github.run_number }} % 100)))
           fi
           sed -i "s/^versionCode=.*/versionCode=$CODE/" build/scgkeg/module.prop
           grep '^versionCode=' build/scgkeg/module.prop

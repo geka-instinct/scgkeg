@@ -4,9 +4,19 @@ The order below is not a preference: it is what the workflow in
 `.github/workflows/build.yml` requires. Follow it as written.
 
 1. **Bump on a branch, through a PR.** In `module.prop` set `version=vX.Y.Z` and
-   `versionCode` to `major*100 + minor*10 + patch`, then `01` (v1.4.4 → 14401;
-   the artifact counter on main advances it by one per uploaded artifact after
-   that). Add the CHANGELOG section in the same commit. Open the PR.
+   `versionCode` to `(major*100 + minor*10 + patch) * 1000 + 01` (v1.4.4 →
+   144001, v1.5.1 → 151001; the artifact counter on main advances it by one per
+   uploaded artifact after that). Add the CHANGELOG section in the same commit.
+   Open the PR.
+
+   **The numbering rule that keeps updates arriving:** a release code is
+   `version_number * 1000 + counter`, and any non-main build (branch or PR) is
+   stamped in that version's 900-999 band. That band is above the version's own
+   release and below the next version's first release, so a test build can
+   never outrank an official one. Never stamp a branch build by concatenating
+   the version with the run number: a code like 150268 outranks every release
+   the counter can produce, and a phone left running that build is never
+   offered an official update again.
 
 2. **Merge the bump PR first, then tag.** The `release` job runs on a `v*` tag
    and builds from the tag's tree, so the version inside the zip is whatever
