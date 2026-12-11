@@ -185,8 +185,12 @@ code { background: var(--code-bg); padding: 1px 5px; border-radius: 5px; }
 }
 .app-header h1 { margin: 0; font-size: 22px; letter-spacing: .02em; }
 .app-header p { margin: 5px 0 0; color: var(--muted); }
+/* The header meta wraps as whole items rather than mid-link: the gap replaces
+   the separators, so nothing dangles at the end of a line on a phone width. */
+.header-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
 .channel { display: inline-flex; align-items: center; gap: 6px; }
 .channel-logo { width: 18px; height: 18px; flex: none; }
+.handle { white-space: nowrap; }
 .refresh-bar { display: flex; align-items: center; gap: 10px; margin-top: 10px; flex-wrap: wrap; }
 .refresh-bar .stamp { color: var(--muted); font-size: 12px; }
 

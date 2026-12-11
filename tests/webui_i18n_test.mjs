@@ -214,6 +214,16 @@ if (logoMatch) {
   check(/alt="[^"]+"/.test(tag), "the channel logo has alt text for when it does not render");
   check(/width="18"/.test(tag) && /height="18"/.test(tag), "the channel logo is sized for a phone width");
 }
+// The channel handle sits next to the logo and the channel link: a reader who
+// wants the person, not the channel, should not have to guess the address.
+const handleMatch = html.match(/<a[^>]*class="handle"[^>]*>([^<]*)<\/a>/);
+check(Boolean(handleMatch), "the header carries the channel handle");
+if (handleMatch) {
+  check(handleMatch[1].trim() === "@GEKA_EP", "the handle reads @GEKA_EP", handleMatch[1]);
+  check(/href="https:\/\/t\.me\/GEKA_EP"/.test(handleMatch[0]), "the handle links to its Telegram profile");
+  check(/rel="noreferrer"/.test(handleMatch[0]), "the handle link does not leak the referrer");
+}
+
 let logoBytes = 0;
 try { logoBytes = readFileSync(join(webroot, "img/telegram.svg")).length; } catch { logoBytes = 0; }
 check(logoBytes > 0 && logoBytes < 20000, "the bundled logo exists and is small", `${logoBytes} bytes`);
