@@ -568,7 +568,15 @@ SCGKEG_PORTAL_TEST_FULL_GATE=0 run_script portal.sh tick >/dev/null 2>&1
 assert_not_contains "$(ipt_show nat)" 'SCGKEG_TRIAL' 'a failed probe leaves no trial jump in the nat table'
 assert_not_contains "$(ipt_show raw)" 'SCGKEG_TRIAL' 'a failed probe leaves no trial jump in the raw table'
 assert_not_contains "$(ipt_show filter)" 'SCGKEG_TRIAL' 'a failed probe leaves no trial rule in the filter table'
-assert_contains "$(run_script portal.sh trial-evidence)" 'phase=cleared' 'the evidence says the failed trial was cleared'
+ev=$(run_script portal.sh trial-evidence)
+assert_contains "$ev" 'phase=cleared' 'the evidence says the failed trial was cleared'
+# The snapshot has to hold the trial itself, not just the word "cleared": the
+# failed probe is the case most likely to run on his phone, and a snapshot
+# written after the rules were removed is a snapshot of nothing.
+assert_contains "$ev" 'trial_mac=aa:bb:cc:dd:ee:01' 'the failed-probe snapshot still names the armed MAC'
+assert_contains "$ev" 'SCGKEG_TRIAL_RAW' 'the failed-probe snapshot keeps the raw probe rule text'
+assert_contains "$ev" 'SCGKEG_TRIAL_PROBE' 'the failed-probe snapshot keeps the nat probe rule text'
+assert_contains "$ev" 'PREROUTING' 'the failed-probe snapshot keeps the hook it armed on'
 rm -f "$PROBE_FAIL"
 
 # --- a disable or an uninstall leaves no trial chain behind -----------------

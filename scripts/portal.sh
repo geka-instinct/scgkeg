@@ -706,11 +706,12 @@ portal_down() {
     IPT=$(portal_iptables_resolve) || IPT=""
     _down_iface=$(portal_state_field iface 2>/dev/null) || _down_iface=""
     [ -n "$_down_iface" ] || _down_iface=$(portal_iface) || _down_iface=""
-    portal_remove_rules "$_down_iface"
-    # The trial is cleared through its own path so the snapshot is written and
-    # its two probe chains go with it. Removing the trial file here instead
-    # left the jumps installed and the evidence claiming a live trial.
+    # The trial is cleared first, through its own path: it snapshots the rules
+    # and the counters before they are removed. Doing this after remove_rules
+    # wrote a snapshot of nothing, which is the one thing the next failed test
+    # needs to read.
     portal_trial_clear
+    portal_remove_rules "$_down_iface"
     portal_stop_server
     "$SCGKEG_RM" -f "$V6_FILE" "$RECEIPT_FILE" 2>/dev/null || true
     portal_clear_state
