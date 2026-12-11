@@ -100,6 +100,24 @@ if run_script webui_job.sh start j7 portal.sh list >/dev/null 2>&1; then
 else
     fail "portal.sh list was refused"
 fi
+# The panel reads the trial report through this bridge. When the verb was not
+# in the validator the call exited 2, the panel hid its box, and the feature
+# silently showed nothing.
+for verb in trial-report trial-evidence; do
+    if run_script webui_job.sh start "j8-$verb" portal.sh "$verb" >/dev/null 2>&1; then
+        pass "portal.sh $verb is allowed through the bridge"
+    else
+        fail "portal.sh $verb was refused by the bridge, so the panel cannot read it"
+    fi
+done
+for bad in "trial-report extra" "trial-evidence extra"; do
+    # shellcheck disable=SC2086 # the verbs are split on purpose
+    if run_script webui_job.sh start j9 portal.sh $bad >/dev/null 2>&1; then
+        fail "portal.sh $bad was accepted by the bridge"
+    else
+        pass "portal.sh $bad is refused by the bridge"
+    fi
+done
 
 # --- the two allowlists ------------------------------------------------------
 # api.js guards the direct bridge call and webui_job.sh guards a detached job.

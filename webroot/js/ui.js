@@ -902,7 +902,11 @@ async function fillTrialReport() {
   try {
     report = parseReport(await runJob(t("job.readingPortal"), "portal.sh", ["trial-report"]));
   } catch (error) {
-    box.hidden = true;
+    // Hiding the box on a failed read made a broken panel look like a quiet
+    // one. Say what happened instead.
+    box.hidden = false;
+    counters.textContent = t("portal.trialReadFailed", { detail: error.message });
+    macs.textContent = "";
     return;
   }
   const measured = report.trial_raw || report.trial_nat || report.trial_redirect;

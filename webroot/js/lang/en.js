@@ -72,6 +72,7 @@ export default {
   "portal.trialCounters": "raw {raw} · nat {nat} · redirect {redirect}",
   "portal.trialMacs": "receipt {receipt} · armed {trial}",
   "portal.trialNoEvidence": "No trial has been measured yet",
+  "portal.trialReadFailed": "Could not read the trial report: {detail}",
   "portal.enum.armed": "Armed",
   "portal.enum.degraded": "Degraded",
   "portal.enum.down": "Off",

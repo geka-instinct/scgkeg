@@ -541,6 +541,10 @@ portal_remove_rules() {
         # interface it was installed on.
         portal_drop_jumps "$CHAIN" FORWARD
         portal_drop_jumps "$NAT_CHAIN" PREROUTING nat
+        # The trial's own chains are ours too: a disable or an uninstall must
+        # not leave a jump nobody knows about sitting on the phone.
+        portal_drop_jumps "$TRIAL_RAW_CHAIN" PREROUTING raw
+        portal_drop_jumps "$TRIAL_PROBE_CHAIN" PREROUTING nat
         # shellcheck disable=SC2086
         $IPT -F "$CHAIN" 2>/dev/null || true
         # shellcheck disable=SC2086
@@ -549,6 +553,14 @@ portal_remove_rules() {
         $IPT -t nat -F "$NAT_CHAIN" 2>/dev/null || true
         # shellcheck disable=SC2086
         $IPT -t nat -X "$NAT_CHAIN" 2>/dev/null || true
+        # shellcheck disable=SC2086
+        $IPT -t raw -F "$TRIAL_RAW_CHAIN" 2>/dev/null || true
+        # shellcheck disable=SC2086
+        $IPT -t raw -X "$TRIAL_RAW_CHAIN" 2>/dev/null || true
+        # shellcheck disable=SC2086
+        $IPT -t nat -F "$TRIAL_PROBE_CHAIN" 2>/dev/null || true
+        # shellcheck disable=SC2086
+        $IPT -t nat -X "$TRIAL_PROBE_CHAIN" 2>/dev/null || true
     fi
     IPT6=$(portal_ip6tables_resolve) || IPT6=""
     if [ -n "${IPT6:-}" ]; then
@@ -596,7 +608,7 @@ portal_sweep() {
     [ -n "$_sw_iface" ] || _sw_iface=$(portal_iface 2>/dev/null) || _sw_iface=""
     IPT6=$(portal_ip6tables_resolve) || IPT6=""
     # shellcheck disable=SC2086
-    if { [ -n "${IPT:-}" ] && { $IPT -S "$CHAIN" >/dev/null 2>&1 || $IPT -t nat -S "$NAT_CHAIN" >/dev/null 2>&1; }; } ||
+    if { [ -n "${IPT:-}" ] && { $IPT -S "$CHAIN" >/dev/null 2>&1 || $IPT -t nat -S "$NAT_CHAIN" >/dev/null 2>&1 || $IPT -t raw -S "$TRIAL_RAW_CHAIN" >/dev/null 2>&1 || $IPT -t nat -S "$TRIAL_PROBE_CHAIN" >/dev/null 2>&1; }; } ||
        { [ -n "$IPT6" ] && $IPT6 -S "$CHAIN6" >/dev/null 2>&1; }; then
         portal_log "found leftover SCGKEG_PORTAL rules with no state record; removing them"
         portal_remove_rules "$_sw_iface"
@@ -695,8 +707,12 @@ portal_down() {
     _down_iface=$(portal_state_field iface 2>/dev/null) || _down_iface=""
     [ -n "$_down_iface" ] || _down_iface=$(portal_iface) || _down_iface=""
     portal_remove_rules "$_down_iface"
+    # The trial is cleared through its own path so the snapshot is written and
+    # its two probe chains go with it. Removing the trial file here instead
+    # left the jumps installed and the evidence claiming a live trial.
+    portal_trial_clear
     portal_stop_server
-    "$SCGKEG_RM" -f "$V6_FILE" "$TRIAL_FILE" "$RECEIPT_FILE" 2>/dev/null || true
+    "$SCGKEG_RM" -f "$V6_FILE" "$RECEIPT_FILE" 2>/dev/null || true
     portal_clear_state
     return 0
 }

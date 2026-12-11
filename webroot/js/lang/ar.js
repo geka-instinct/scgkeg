@@ -74,6 +74,7 @@ export default {
   "portal.trialCounters": "خام {raw} · نات {nat} · تحويل {redirect}",
   "portal.trialMacs": "المتحقق {receipt} · المحجوز {trial}",
   "portal.trialNoEvidence": "مفيش قياس متسجل من تجربة لسه",
+  "portal.trialReadFailed": "مش قادر أقرا تقرير التجربة: {detail}",
   "portal.enum.armed": "شغالة",
   "portal.enum.degraded": "متعطلة",
   "portal.enum.down": "مقفولة",

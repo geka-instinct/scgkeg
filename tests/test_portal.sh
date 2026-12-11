@@ -551,10 +551,43 @@ printf 'armed|%s|%s|0\n' "$IFACE" "$GW" > "$RUN/portal.state"
 run_script portal.sh trial aa:bb:cc:dd:ee:01 >/dev/null 2>&1
 assert_eq "$?" 1 'the trial refuses to start while the full portal is armed'
 assert_contains "$(cat "$SCGKEG_LOG_FILE" 2>/dev/null)" 'trial refused' 'and says why in the log'
+
+# --- a failed probe clears the trial, its chains and its story --------------
+# portal_down used to remove the trial file and leave both probe jumps
+# installed, so a failed probe left rules nobody knew about and evidence that
+# still claimed a live trial.
+reset_env
+SCGKEG_PORTAL_TEST_FULL_GATE=0 run_script portal.sh tick >/dev/null 2>&1
+run_script portal.sh client-request 192.168.43.5 "$GW"
 run_script portal.sh trial aa:bb:cc:dd:ee:01 >/dev/null 2>&1
+assert_eq "$?" 0 'the trial arms in a clean preview state'
+assert_contains "$(ipt_show nat)" 'SCGKEG_TRIAL_PROBE' 'arming installs the nat probe jump'
+assert_contains "$(ipt_show raw)" 'SCGKEG_TRIAL_RAW' 'arming installs the raw probe jump'
 : > "$PROBE_FAIL"
 SCGKEG_PORTAL_TEST_FULL_GATE=0 run_script portal.sh tick >/dev/null 2>&1
-assert_not_contains "$(ipt_show nat)" 'SCGKEG_PORTAL_NAT' 'the first preview health failure removes interception'
+assert_not_contains "$(ipt_show nat)" 'SCGKEG_TRIAL' 'a failed probe leaves no trial jump in the nat table'
+assert_not_contains "$(ipt_show raw)" 'SCGKEG_TRIAL' 'a failed probe leaves no trial jump in the raw table'
+assert_not_contains "$(ipt_show filter)" 'SCGKEG_TRIAL' 'a failed probe leaves no trial rule in the filter table'
+assert_contains "$(run_script portal.sh trial-evidence)" 'phase=cleared' 'the evidence says the failed trial was cleared'
+rm -f "$PROBE_FAIL"
+
+# --- a disable or an uninstall leaves no trial chain behind -----------------
+reset_env
+SCGKEG_PORTAL_TEST_FULL_GATE=0 run_script portal.sh tick >/dev/null 2>&1
+run_script portal.sh client-request 192.168.43.5 "$GW"
+run_script portal.sh trial aa:bb:cc:dd:ee:01 >/dev/null 2>&1
+run_script portal.sh disable >/dev/null 2>&1
+assert_not_contains "$(ipt_show nat)" 'SCGKEG_TRIAL' 'a disable leaves no trial jump in the nat table'
+assert_not_contains "$(ipt_show raw)" 'SCGKEG_TRIAL' 'a disable leaves no trial jump in the raw table'
+# And the sweep finds them when there is no state record at all.
+reset_env
+SCGKEG_PORTAL_TEST_FULL_GATE=0 run_script portal.sh tick >/dev/null 2>&1
+run_script portal.sh client-request 192.168.43.5 "$GW"
+run_script portal.sh trial aa:bb:cc:dd:ee:01 >/dev/null 2>&1
+rm -f "$RUN/portal.state" "$RUN/portal.trial"
+run_script portal.sh sweep >/dev/null 2>&1
+assert_not_contains "$(ipt_show nat)" 'SCGKEG_TRIAL' 'the sweep finds a trial jump with no state record'
+assert_not_contains "$(ipt_show raw)" 'SCGKEG_TRIAL' 'the sweep finds the raw trial jump too'
 
 # An armed record from an earlier build must not carry a gate into preview.
 reset_env
