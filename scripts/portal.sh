@@ -801,6 +801,18 @@ portal_trial_mac() {
     printf '%s\n' "$_ptm_mac"
 }
 
+# A trial that fails silently is worse than no trial: on the device the
+# trial simply never armed (trial_armed=no, no rule) and nothing anywhere
+# said which guard refused it, so the interception looked broken when it
+# had never been switched on. Every refusal below goes through here, so
+# the log and the caller both carry the exact reason and the values that
+# caused it.
+portal_trial_refuse() {
+    portal_log "trial refused: $2"
+    printf 'portal.sh: trial refused: %s\n' "$2" >&2
+    return "$1"
+}
+
 # The trial affects one MAC and one documentation-only address, never a
 # real site's traffic. This path never installs a FORWARD or IPv6 rule.
 portal_trial() {
@@ -809,22 +821,54 @@ portal_trial() {
     # cleanup flushes it, so a trial started while the portal is armed would
     # tear the portal down. Refuse rather than share.
     if [ "$_ptr_state" != preview ]; then
-        portal_log "trial refused: state is $_ptr_state, and the trial only runs in preview (it flushes the nat chain the full portal uses)"
+        portal_trial_refuse 1 "state is $_ptr_state, and the trial only runs in preview (it flushes the nat chain the full portal uses)"
         return 1
     fi
-    portal_enabled || return 1
-    scgkeg_valid_mac "$1" || return 2
-    [ "$("$SCGKEG_CAT" "$RECEIPT_FILE" 2>/dev/null)" = "$1" ] || return 1
+    if ! portal_enabled; then
+        portal_trial_refuse 1 "the portal is switched off in settings; switch it on first"
+        return 1
+    fi
+    if ! scgkeg_valid_mac "$1"; then
+        portal_trial_refuse 2 "invalid MAC: $1"
+        return 2
+    fi
+    _ptr_receipt=$("$SCGKEG_CAT" "$RECEIPT_FILE" 2>/dev/null)
+    if [ "$_ptr_receipt" != "$1" ]; then
+        portal_trial_refuse 1 "no page receipt for $1 (receipt is ${_ptr_receipt:-none}); open the register page on that device first"
+        return 1
+    fi
     _ptr_iface=$(portal_state_field iface)
     _ptr_gw=$(portal_state_field gw)
-    scgkeg_valid_iface "$_ptr_iface" && scgkeg_valid_ipv4 "$_ptr_gw" || return 1
-    [ "$_ptr_iface" = "$(portal_iface)" ] && [ "$_ptr_gw" = "$(portal_gateway "$_ptr_iface")" ] || return 1
-    portal_probe_run || { portal_down; return 1; }
-    IPT=$(portal_iptables_resolve) || return 1
-    _ptr_now=$(scgkeg_now) || return 1
-    scgkeg_valid_uint "$_ptr_now" && [ "$_ptr_now" -gt 0 ] || return 1
+    if ! scgkeg_valid_iface "$_ptr_iface" || ! scgkeg_valid_ipv4 "$_ptr_gw"; then
+        portal_trial_refuse 1 "the preview state has no valid interface or gateway (iface=${_ptr_iface:-none} gw=${_ptr_gw:-none})"
+        return 1
+    fi
+    _ptr_live_iface=$(portal_iface)
+    _ptr_live_gw=$(portal_gateway "$_ptr_iface")
+    if [ "$_ptr_iface" != "$_ptr_live_iface" ] || [ "$_ptr_gw" != "$_ptr_live_gw" ]; then
+        portal_trial_refuse 1 "the hotspot moved since the preview started (preview $_ptr_iface/$_ptr_gw, live ${_ptr_live_iface:-none}/${_ptr_live_gw:-none}); refresh the portal preview first"
+        return 1
+    fi
+    if ! portal_probe_run; then
+        portal_down
+        portal_trial_refuse 1 "the portal page did not answer the probe; the preview was taken down"
+        return 1
+    fi
+    IPT=$(portal_iptables_resolve)
+    if [ -z "${IPT:-}" ]; then
+        portal_trial_refuse 1 "no iptables binary could be resolved"
+        return 1
+    fi
+    _ptr_now=$(scgkeg_now)
+    if ! scgkeg_valid_uint "${_ptr_now:-}" || [ "$_ptr_now" -le 0 ]; then
+        portal_trial_refuse 1 "the clock could not be read (now=${_ptr_now:-none})"
+        return 1
+    fi
     portal_trial_clear
-    scgkeg_atomic_write "$TRIAL_FILE" "$((_ptr_now + 120))|$1" || return 1
+    if ! scgkeg_atomic_write "$TRIAL_FILE" "$((_ptr_now + 120))|$1"; then
+        portal_trial_refuse 1 "the trial file could not be written"
+        return 1
+    fi
     # Three counters, one run. The nat jump counts packets that reach the nat
     # PREROUTING hook and match this device and address; the raw jump counts
     # the same packets one hook earlier; the redirect rule counts what it
@@ -843,10 +887,23 @@ portal_trial() {
            $IPT -t nat -A "$NAT_CHAIN" -p tcp --dport 80 -j REDIRECT --to-ports 80 &&
            $IPT -t nat -I PREROUTING 2 -i "$_ptr_iface" -m mac --mac-source "$1" -d "$TRIAL_ADDRESS" -p tcp --dport 80 -j "$NAT_CHAIN"; }; then
         portal_trial_clear
+        portal_trial_refuse 1 "the interception rules could not be installed"
+        return 1
+    fi
+    # Installed is not the same as present. trial_armed=yes must mean the
+    # redirect jump is really in the kernel, so read it back before
+    # declaring success; a rule that vanished between install and check
+    # is a failed trial, and it is cleared rather than left half-armed.
+    # shellcheck disable=SC2086
+    if ! $IPT -t nat -C PREROUTING -i "$_ptr_iface" -m mac --mac-source "$1" \
+            -d "$TRIAL_ADDRESS" -p tcp --dport 80 -j "$NAT_CHAIN" 2>/dev/null; then
+        portal_trial_clear
+        portal_trial_refuse 1 "the rules were installed but the redirect rule is not present; the trial was removed"
         return 1
     fi
     portal_trial_evidence "armed"
     portal_log "one-client trial activated for the documentation-only destination"
+    printf 'trial armed for %s until %s; the redirect rule is present\n' "$1" "$((_ptr_now + 120))"
 }
 
 portal_trial_clear() {

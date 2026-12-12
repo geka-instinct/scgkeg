@@ -561,6 +561,27 @@ run_script portal.sh trial aa:bb:cc:dd:ee:01 >/dev/null 2>&1
 assert_eq "$?" 1 'the trial refuses to start while the full portal is armed'
 assert_contains "$(cat "$SCGKEG_LOG_FILE" 2>/dev/null)" 'trial refused' 'and says why in the log'
 
+# --- a refused trial says why, and an armed trial proves its rule ----------
+# On the device the trial simply never armed (trial_armed=no, no rule) and
+# every guard refused silently, so the interception looked broken when it
+# had never been switched on. Each refusal must now name its reason on
+# stderr, and a successful arm must confirm the rule is present.
+reset_env
+SCGKEG_PORTAL_TEST_FULL_GATE=0 run_script portal.sh tick >/dev/null 2>&1
+out=$(run_script portal.sh trial aa:bb:cc:dd:ee:01 2>"$TMP/trial.err")
+assert_eq "$?" 1 'a trial with no page receipt still refuses'
+assert_contains "$(cat "$TMP/trial.err")" 'trial refused: no page receipt for aa:bb:cc:dd:ee:01' 'and names the missing receipt on stderr instead of failing silently'
+run_script portal.sh client-request 192.168.43.5 "$GW"
+printf 'portal=0\n' > "$SETTINGS"
+out=$(run_script portal.sh trial aa:bb:cc:dd:ee:01 2>"$TMP/trial.err")
+assert_eq "$?" 1 'a trial while the portal is switched off refuses'
+assert_contains "$(cat "$TMP/trial.err")" 'trial refused: the portal is switched off' 'and says the portal is off instead of failing silently'
+printf 'portal=1\n' > "$SETTINGS"
+out=$(run_script portal.sh trial aa:bb:cc:dd:ee:01 2>/dev/null)
+assert_eq "$?" 0 'the trial arms once the receipt and the switch are right'
+assert_contains "$out" 'trial armed for aa:bb:cc:dd:ee:01' 'and confirms the arm to the caller'
+assert_contains "$out" 'the redirect rule is present' 'after reading the rule back from the kernel'
+
 # --- a failed probe clears the trial, its chains and its story --------------
 # portal_down used to remove the trial file and leave both probe jumps
 # installed, so a failed probe left rules nobody knew about and evidence that
