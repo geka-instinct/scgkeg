@@ -580,7 +580,7 @@ printf 'portal=1\n' > "$SETTINGS"
 out=$(run_script portal.sh trial aa:bb:cc:dd:ee:01 2>/dev/null)
 assert_eq "$?" 0 'the trial arms once the receipt and the switch are right'
 assert_contains "$out" 'trial armed for aa:bb:cc:dd:ee:01' 'and confirms the arm to the caller'
-assert_contains "$out" 'the redirect rule is present' 'after reading the rule back from the kernel'
+assert_contains "$out" 'method redirect; the interception rule is present' 'after reading the rule back from the kernel'
 
 # --- a failed probe clears the trial, its chains and its story --------------
 # portal_down used to remove the trial file and leave both probe jumps
@@ -668,6 +668,76 @@ assert_contains "$(cat "$SCGKEG_LOG_FILE" 2>/dev/null)" "gateway address changed
 assert_contains "$(run_script portal.sh status 2>"$TMP/read.err")" "gateway=192.168.44.1" "the gate re-arms on the new gateway address"
 assert_contains "$(ipt_show nat)" "-j SCGKEG_PORTAL_NAT" "interception is back on the new address"
 sed -i 's/192\.168\.44\.1/192.168.43.1/' "$FIXTURE/addrs"
+
+# --- the trial switches interception methods, loudly and one device only ---
+# Each method is the same trial (one MAC, two minutes, no FORWARD DROP, full
+# gate off) with a different terminal rule, so the device test can prove
+# which mechanism this ROM honours. An unknown method refuses by name and
+# installs nothing; the armed method is recorded in the trial file, so
+# flipping the setting mid-trial cannot rewrite what the report says.
+export SCGKEG_PORTAL_PROBE_IPS='203.0.113.7'
+for _m in redirect dnat-gateway dnat-loopback redirect-altport redirect-all probe probe-ips; do
+    reset_env
+    SCGKEG_PORTAL_TEST_FULL_GATE=0 run_script portal.sh tick >/dev/null 2>&1
+    run_script portal.sh client-request 192.168.43.5 "$GW"
+    out=$(run_script portal.sh trial aa:bb:cc:dd:ee:01 "$_m" 2>/dev/null)
+    assert_eq "$?" 0 "the $_m trial arms"
+    assert_contains "$out" "method $_m; the interception rule is present" "the $_m trial confirms its own rule"
+    assert_not_contains "$(ipt_show filter)" '-j SCGKEG_PORTAL ' "the $_m trial installs no forwarding gate"
+    assert_not_contains "$(ipt6_show)" '-j SCGKEG_PORTAL6' "the $_m trial installs no IPv6 gate"
+    report=$(run_script portal.sh trial-report)
+    assert_contains "$report" "trial_method=$_m" "the report names the armed $_m method"
+    assert_contains "$report" 'trial_rule=present' "the report finds the $_m rule"
+    case "$_m" in
+        redirect) assert_contains "$(ipt_show nat)" '-j REDIRECT --to-ports 80' 'redirect rewrites to the local page' ;;
+        dnat-gateway) assert_contains "$(ipt_show nat)" "-j DNAT --to-destination $GW:80" 'dnat-gateway names the gateway' ;;
+        dnat-loopback) assert_contains "$(ipt_show nat)" '-j DNAT --to-destination 127.0.0.1:80' 'dnat-loopback names loopback' ;;
+        redirect-altport) assert_contains "$(ipt_show nat)" '-j REDIRECT --to-ports 8080' 'redirect-altport names the second server port' ;;
+        probe-ips) assert_contains "$(ipt_show nat)" '-d 203.0.113.7' 'probe-ips narrows to the resolved probe address' ;;
+        redirect-all) assert_not_contains "$(ipt_show nat)" '192.0.2.1' 'redirect-all matches every destination' ;;
+        probe)
+            assert_contains "$(ipt_show filter)" 'SCGKEG_TRIAL_FWD' 'probe installs its one-device forward chain'
+            assert_contains "$(ipt_show filter)" '--dport 443 -j REJECT --reject-with tcp-reset' 'probe resets HTTPS at once'
+            ;;
+    esac
+    run_script portal.sh trial-stop >/dev/null 2>&1
+    assert_not_contains "$(ipt_show nat)" 'SCGKEG_TRIAL' "stopping the $_m trial leaves no nat jump"
+    assert_not_contains "$(ipt_show raw)" 'SCGKEG_TRIAL' "stopping the $_m trial leaves no raw jump"
+    assert_not_contains "$(ipt_show filter)" 'SCGKEG_TRIAL' "stopping the $_m trial leaves no filter jump"
+done
+
+# The saved setting is the default, an explicit argument wins over it, and an
+# unknown method is a loud refusal that installs nothing.
+reset_env
+SCGKEG_PORTAL_TEST_FULL_GATE=0 run_script portal.sh tick >/dev/null 2>&1
+run_script portal.sh client-request 192.168.43.5 "$GW"
+run_script portal.sh method-set dnat-gateway >/dev/null 2>&1
+assert_eq "$?" 0 'method-set saves a known method'
+assert_eq "$(run_script portal.sh method)" 'dnat-gateway' 'method prints the saved method'
+assert_contains "$(run_script portal.sh status)" 'method=dnat-gateway' 'status shows the selected method'
+out=$(run_script portal.sh trial aa:bb:cc:dd:ee:01 2>/dev/null)
+assert_contains "$out" 'method dnat-gateway' 'a trial with no method argument uses the saved one'
+run_script portal.sh method-set probe >/dev/null 2>&1
+report=$(run_script portal.sh trial-report)
+assert_contains "$report" 'trial_method=dnat-gateway' 'flipping the setting mid-trial does not rewrite the armed method'
+assert_contains "$report" 'selected_method=probe' 'and the report shows the new selection separately'
+run_script portal.sh trial-stop >/dev/null 2>&1
+out=$(run_script portal.sh trial aa:bb:cc:dd:ee:01 bogus-method 2>"$TMP/trial.err")
+assert_eq "$?" 2 'an unknown method refuses'
+assert_contains "$(cat "$TMP/trial.err")" 'trial refused: unknown interception method: bogus-method' 'and names the unknown method on stderr'
+assert_not_contains "$(ipt_show nat)" 'SCGKEG_TRIAL' 'an unknown method installs nothing'
+out=$(run_script portal.sh method-set bogus-method 2>"$TMP/trial.err")
+assert_eq "$?" 2 'method-set refuses an unknown method'
+assert_contains "$(cat "$TMP/trial.err")" 'unknown interception method: bogus-method' 'and says so instead of saving it'
+
+# arm preview must stay preview: the dispatch used to discard the argument,
+# so the documented preview command armed the full gate.
+reset_env
+run_script portal.sh arm preview >/dev/null 2>&1
+assert_eq "$?" 0 'arm preview runs'
+assert_contains "$(run_script portal.sh status)" 'state=preview' 'arm preview arms preview, not the gate'
+assert_not_contains "$(ipt_show filter)" '-j SCGKEG_PORTAL ' 'arm preview installs no forwarding gate'
+
 
 # --- the webroot ------------------------------------------------------------
 
