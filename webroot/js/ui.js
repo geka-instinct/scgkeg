@@ -868,12 +868,21 @@ async function refreshPortal() {
       if (methods.includes(status.method)) method.value = status.method;
       method.disabled = status.trial === "yes";
       const methodHint = $("portalMethodHint");
-      if (methodHint) methodHint.textContent = t("portal.methodHint." + method.value);
+      const methodHints = {
+        "redirect": "portal.methodHint.redirect",
+        "dnat-gateway": "portal.methodHint.dnat-gateway",
+        "dnat-loopback": "portal.methodHint.dnat-loopback",
+        "redirect-altport": "portal.methodHint.redirect-altport",
+        "redirect-all": "portal.methodHint.redirect-all",
+        "probe": "portal.methodHint.probe",
+        "probe-ips": "portal.methodHint.probe-ips",
+      };
+      if (methodHint) methodHint.textContent = t(methodHints[method.value] || methodHints.redirect);
       if (!method.dataset.wired) {
         method.addEventListener("change", async () => {
           try {
             await api.setSetting("portal_method", method.value);
-            if (methodHint) methodHint.textContent = t("portal.methodHint." + method.value);
+            if (methodHint) methodHint.textContent = t(methodHints[method.value] || methodHints.redirect);
             notice(t("portal.methodSaved", { method: method.value }), "ok");
           } catch (error) {
             noticeError(error);
