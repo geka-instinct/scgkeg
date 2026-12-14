@@ -79,9 +79,23 @@ args_allowed() {
     case "$_aa_script" in
         portal.sh)
             case "${1:-}" in
-                list | status | pending | trial-report | trial-evidence) [ "$#" -eq 1 ] ;;
+                list | status | pending | trial-report | trial-evidence | method) [ "$#" -eq 1 ] ;;
                 enable | disable) [ "$#" -eq 1 ] ;;
-                unregister | trial) [ "$#" -eq 2 ] && scgkeg_valid_mac "${2:-}" ;;
+                unregister) [ "$#" -eq 2 ] && scgkeg_valid_mac "${2:-}" ;;
+                trial)
+                    [ "$#" -ge 2 ] && [ "$#" -le 3 ] && scgkeg_valid_mac "${2:-}" &&
+                    case "${3:-redirect}" in
+                        redirect | dnat-gateway | dnat-loopback | redirect-altport | redirect-all | probe | probe-ips) true ;;
+                        *) false ;;
+                    esac
+                    ;;
+                method-set)
+                    [ "$#" -eq 2 ] &&
+                    case "${2:-}" in
+                        redirect | dnat-gateway | dnat-loopback | redirect-altport | redirect-all | probe | probe-ips) true ;;
+                        *) false ;;
+                    esac
+                    ;;
                 trial-stop) [ "$#" -eq 1 ] ;;
                 *) return 1 ;;
             esac

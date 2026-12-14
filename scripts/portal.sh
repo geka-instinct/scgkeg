@@ -61,6 +61,7 @@ TRIAL_ADDRESS=192.0.2.1
 TRIAL_EVIDENCE="$SCGKEG_RUN_DIR/portal.trial.evidence"
 TRIAL_RAW_CHAIN="SCGKEG_TRIAL_RAW"
 TRIAL_PROBE_CHAIN="SCGKEG_TRIAL_PROBE"
+TRIAL_FWD_CHAIN="SCGKEG_TRIAL_FWD"
 ERROR_FILE="$SCGKEG_DATA_DIR/portal.error"
 PID_FILE="$SCGKEG_RUN_DIR/portal.pid"
 SERVER_LOG="$SCGKEG_LOG_DIR/portal-httpd.log"
@@ -109,8 +110,13 @@ portal.sh — SCGKEG captive portal
   mac-for-ip IP         print the MAC that address resolves to
   client-request IP HOST
                         record a CGI request: the receipt a trial needs
-  trial MAC             arm the one-device trial against the documentation
-                        address, for two minutes from the last page hit
+  trial MAC [METHOD]    arm the one-device trial for two minutes from the
+                        last page hit; METHOD is one of redirect (default),
+                        dnat-gateway, dnat-loopback, redirect-altport,
+                        redirect-all, probe, probe-ips. Without METHOD the saved
+                        portal_method setting is used
+  method                print the saved trial interception method
+  method-set METHOD     save the trial interception method (validated)
   trial-stop            remove the trial and its chains
   trial-report          what the trial armed against, and whether the rule,
                         the counters and the log saw anything
@@ -124,6 +130,42 @@ EOF
 
 portal_enabled() {
     [ "$(scgkeg_get_config "$SETTINGS" portal 2>/dev/null)" = "1" ]
+}
+
+# The interception methods the one-device trial can switch between, so a
+# device test can tell which mechanism this ROM actually honours instead of
+# guessing. Every method is trial-scoped: one MAC, two minutes, no FORWARD
+# DROP, and the full gate stays off. redirect is the shipped default and the
+# only method the full gate uses; the others exist to be proven or ruled out
+# on the device, one at a time, from the WebUI selector.
+#   redirect         documentation address -> REDIRECT to local :80
+#   dnat-gateway     documentation address -> DNAT to <gateway>:80
+#   dnat-loopback    documentation address -> DNAT to 127.0.0.1:80
+#   redirect-altport documentation address -> REDIRECT to a second page
+#                    server on :8080 (is port 80 itself the problem?)
+#   probe-ips        only Android's own probe addresses, plus the :443 reset
+#   redirect-all     every plain-HTTP request from the device -> local :80
+#   probe            redirect-all plus an immediate TCP reset on :443, the
+#                    shape that makes Android raise its sign-in prompt
+portal_trial_method_valid() {
+    case "${1:-}" in
+        redirect | dnat-gateway | dnat-loopback | redirect-altport | redirect-all | probe | probe-ips) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+portal_trial_method() {
+    _ptm_method=$(scgkeg_get_config "$SETTINGS" portal_method 2>/dev/null)
+    [ -n "${_ptm_method:-}" ] || _ptm_method=redirect
+    printf '%s\n' "$_ptm_method"
+}
+
+# Methods that match every destination, not only the documentation address.
+portal_trial_method_all() {
+    case "${1:-}" in
+        redirect-all | probe | probe-ips) return 0 ;;
+        *) return 1 ;;
+    esac
 }
 
 portal_log() {
@@ -557,6 +599,7 @@ portal_remove_rules() {
         # not leave a jump nobody knows about sitting on the phone.
         portal_drop_jumps "$TRIAL_RAW_CHAIN" PREROUTING raw
         portal_drop_jumps "$TRIAL_PROBE_CHAIN" PREROUTING nat
+        portal_drop_jumps "$TRIAL_FWD_CHAIN" FORWARD
         # shellcheck disable=SC2086
         $IPT -F "$CHAIN" 2>/dev/null || true
         # shellcheck disable=SC2086
@@ -573,6 +616,10 @@ portal_remove_rules() {
         $IPT -t nat -F "$TRIAL_PROBE_CHAIN" 2>/dev/null || true
         # shellcheck disable=SC2086
         $IPT -t nat -X "$TRIAL_PROBE_CHAIN" 2>/dev/null || true
+        # shellcheck disable=SC2086
+        $IPT -F "$TRIAL_FWD_CHAIN" 2>/dev/null || true
+        # shellcheck disable=SC2086
+        $IPT -X "$TRIAL_FWD_CHAIN" 2>/dev/null || true
     fi
     IPT6=$(portal_ip6tables_resolve) || IPT6=""
     if [ -n "${IPT6:-}" ]; then
@@ -620,7 +667,7 @@ portal_sweep() {
     [ -n "$_sw_iface" ] || _sw_iface=$(portal_iface 2>/dev/null) || _sw_iface=""
     IPT6=$(portal_ip6tables_resolve) || IPT6=""
     # shellcheck disable=SC2086
-    if { [ -n "${IPT:-}" ] && { $IPT -S "$CHAIN" >/dev/null 2>&1 || $IPT -t nat -S "$NAT_CHAIN" >/dev/null 2>&1 || $IPT -t raw -S "$TRIAL_RAW_CHAIN" >/dev/null 2>&1 || $IPT -t nat -S "$TRIAL_PROBE_CHAIN" >/dev/null 2>&1; }; } ||
+    if { [ -n "${IPT:-}" ] && { $IPT -S "$CHAIN" >/dev/null 2>&1 || $IPT -t nat -S "$NAT_CHAIN" >/dev/null 2>&1 || $IPT -t raw -S "$TRIAL_RAW_CHAIN" >/dev/null 2>&1 || $IPT -t nat -S "$TRIAL_PROBE_CHAIN" >/dev/null 2>&1 || $IPT -S "$TRIAL_FWD_CHAIN" >/dev/null 2>&1; }; } ||
        { [ -n "$IPT6" ] && $IPT6 -S "$CHAIN6" >/dev/null 2>&1; }; then
         portal_log "found leftover SCGKEG_PORTAL rules with no state record; removing them"
         portal_remove_rules "$_sw_iface"
@@ -758,11 +805,13 @@ portal_trial_touch() {
     [ -f "$TRIAL_FILE" ] || return 0
     _ptt_deadline=""
     _ptt_mac=""
-    IFS='|' read -r _ptt_deadline _ptt_mac < "$TRIAL_FILE" || return 0
+    _ptt_method=""
+    IFS='|' read -r _ptt_deadline _ptt_mac _ptt_method < "$TRIAL_FILE" || return 0
     [ "${_ptt_mac:-}" = "$1" ] || return 0
     _ptt_now=$(scgkeg_now) || return 0
     scgkeg_valid_uint "$_ptt_now" && [ "$_ptt_now" -gt 0 ] || return 0
-    scgkeg_atomic_write "$TRIAL_FILE" "$((_ptt_now + 120))|$1" || return 0
+    portal_trial_method_valid "${_ptt_method:-}" || _ptt_method=redirect
+    scgkeg_atomic_write "$TRIAL_FILE" "$((_ptt_now + 120))|$1|$_ptt_method" || return 0
     portal_log "trial clock restarted at the page hit from $1"
 }
 
@@ -832,6 +881,12 @@ portal_trial() {
         portal_trial_refuse 2 "invalid MAC: $1"
         return 2
     fi
+    _ptr_method="${2:-}"
+    [ -n "$_ptr_method" ] || _ptr_method=$(portal_trial_method)
+    if ! portal_trial_method_valid "$_ptr_method"; then
+        portal_trial_refuse 2 "unknown interception method: $_ptr_method (valid: redirect dnat-gateway dnat-loopback redirect-altport redirect-all probe probe-ips)"
+        return 2
+    fi
     _ptr_receipt=$("$SCGKEG_CAT" "$RECEIPT_FILE" 2>/dev/null)
     if [ "$_ptr_receipt" != "$1" ]; then
         portal_trial_refuse 1 "no page receipt for $1 (receipt is ${_ptr_receipt:-none}); open the register page on that device first"
@@ -865,7 +920,7 @@ portal_trial() {
         return 1
     fi
     portal_trial_clear
-    if ! scgkeg_atomic_write "$TRIAL_FILE" "$((_ptr_now + 120))|$1"; then
+    if ! scgkeg_atomic_write "$TRIAL_FILE" "$((_ptr_now + 120))|$1|$_ptr_method"; then
         portal_trial_refuse 1 "the trial file could not be written"
         return 1
     fi
@@ -876,18 +931,24 @@ portal_trial() {
     # silent with nat moving means a hook or table was skipped, and both moving
     # means the path is fine and the fault is after the redirect. The probe
     # chains hold only a RETURN, so they count without changing the path.
+    # The destination match is the method's scope: documentation-address
+    # methods name it, redirect-all and probe match every plain-HTTP
+    # destination from this one device. The target rule is the method itself.
+    _ptr_dst=""
+    portal_trial_method_all "$_ptr_method" || _ptr_dst="-d $TRIAL_ADDRESS"
     # shellcheck disable=SC2086
     if ! { $IPT -t raw -N "$TRIAL_RAW_CHAIN" &&
            $IPT -t raw -A "$TRIAL_RAW_CHAIN" -j RETURN &&
-           $IPT -t raw -I PREROUTING 1 -i "$_ptr_iface" -m mac --mac-source "$1" -d "$TRIAL_ADDRESS" -p tcp --dport 80 -j "$TRIAL_RAW_CHAIN" &&
+           $IPT -t raw -I PREROUTING 1 -i "$_ptr_iface" -m mac --mac-source "$1" $_ptr_dst -p tcp --dport 80 -j "$TRIAL_RAW_CHAIN" &&
            $IPT -t nat -N "$TRIAL_PROBE_CHAIN" &&
            $IPT -t nat -A "$TRIAL_PROBE_CHAIN" -j RETURN &&
-           $IPT -t nat -I PREROUTING 1 -i "$_ptr_iface" -m mac --mac-source "$1" -d "$TRIAL_ADDRESS" -p tcp --dport 80 -j "$TRIAL_PROBE_CHAIN" &&
+           $IPT -t nat -I PREROUTING 1 -i "$_ptr_iface" -m mac --mac-source "$1" $_ptr_dst -p tcp --dport 80 -j "$TRIAL_PROBE_CHAIN" &&
            $IPT -t nat -N "$NAT_CHAIN" &&
-           $IPT -t nat -A "$NAT_CHAIN" -p tcp --dport 80 -j REDIRECT --to-ports 80 &&
-           $IPT -t nat -I PREROUTING 2 -i "$_ptr_iface" -m mac --mac-source "$1" -d "$TRIAL_ADDRESS" -p tcp --dport 80 -j "$NAT_CHAIN"; }; then
+           portal_trial_append_target "$_ptr_method" "$_ptr_gw" &&
+           $IPT -t nat -I PREROUTING 2 -i "$_ptr_iface" -m mac --mac-source "$1" $_ptr_dst -p tcp --dport 80 -j "$NAT_CHAIN" &&
+           portal_trial_install_extra "$_ptr_method" "$_ptr_iface" "$1"; }; then
         portal_trial_clear
-        portal_trial_refuse 1 "the interception rules could not be installed"
+        portal_trial_refuse 1 "the interception rules could not be installed (method $_ptr_method)"
         return 1
     fi
     # Installed is not the same as present. trial_armed=yes must mean the
@@ -896,14 +957,126 @@ portal_trial() {
     # is a failed trial, and it is cleared rather than left half-armed.
     # shellcheck disable=SC2086
     if ! $IPT -t nat -C PREROUTING -i "$_ptr_iface" -m mac --mac-source "$1" \
-            -d "$TRIAL_ADDRESS" -p tcp --dport 80 -j "$NAT_CHAIN" 2>/dev/null; then
+            $_ptr_dst -p tcp --dport 80 -j "$NAT_CHAIN" 2>/dev/null ||
+       ! portal_trial_target_present "$_ptr_method" "$_ptr_gw"; then
         portal_trial_clear
-        portal_trial_refuse 1 "the rules were installed but the redirect rule is not present; the trial was removed"
+        portal_trial_refuse 1 "the rules were installed but the $_ptr_method rule is not present; the trial was removed"
         return 1
     fi
     portal_trial_evidence "armed"
-    portal_log "one-client trial activated for the documentation-only destination"
-    printf 'trial armed for %s until %s; the redirect rule is present\n' "$1" "$((_ptr_now + 120))"
+    portal_log "one-client trial activated (method $_ptr_method)"
+    printf 'trial armed for %s until %s; method %s; the interception rule is present\n' "$1" "$((_ptr_now + 120))" "$_ptr_method"
+}
+
+# The method's terminal rule inside the nat chain. REDIRECT names no address;
+# the DNAT methods name one on purpose, so the device test can prove whether
+# this ROM honours a rewritten destination that is the gateway, or loopback.
+portal_trial_append_target() {
+    # shellcheck disable=SC2086
+    case "$1" in
+        dnat-gateway) $IPT -t nat -A "$NAT_CHAIN" -p tcp --dport 80 -j DNAT --to-destination "$2:80" ;;
+        dnat-loopback) $IPT -t nat -A "$NAT_CHAIN" -p tcp --dport 80 -j DNAT --to-destination 127.0.0.1:80 ;;
+        redirect-altport) $IPT -t nat -A "$NAT_CHAIN" -p tcp --dport 80 -j REDIRECT --to-ports 8080 ;;
+        probe-ips)
+            _pta_ips=$(portal_trial_probe_ips) || return 1
+            [ -n "$_pta_ips" ] || return 1
+            for _pta_ip in $_pta_ips; do
+                # shellcheck disable=SC2086
+                $IPT -t nat -A "$NAT_CHAIN" -p tcp -d "$_pta_ip" --dport 80 -j REDIRECT --to-ports 80 || return 1
+            done
+            ;;
+        *) $IPT -t nat -A "$NAT_CHAIN" -p tcp --dport 80 -j REDIRECT --to-ports 80 ;;
+    esac
+}
+
+portal_trial_target_present() {
+    # shellcheck disable=SC2086
+    case "$1" in
+        dnat-gateway) $IPT -t nat -C "$NAT_CHAIN" -p tcp --dport 80 -j DNAT --to-destination "$2:80" 2>/dev/null ;;
+        dnat-loopback) $IPT -t nat -C "$NAT_CHAIN" -p tcp --dport 80 -j DNAT --to-destination 127.0.0.1:80 2>/dev/null ;;
+        redirect-altport) $IPT -t nat -C "$NAT_CHAIN" -p tcp --dport 80 -j REDIRECT --to-ports 8080 2>/dev/null ;;
+        probe-ips) $IPT -t nat -S "$NAT_CHAIN" 2>/dev/null | "$SCGKEG_GREP" -q -- "-j REDIRECT --to-ports 80" ;;
+        *) $IPT -t nat -C "$NAT_CHAIN" -p tcp --dport 80 -j REDIRECT --to-ports 80 2>/dev/null ;;
+    esac
+}
+
+# Android's own probe names, resolved on this phone at arm time. The list
+# moves, which is exactly why probe-ips is a trial and not the product: a
+# name that resolves to nothing here is skipped, and no addresses at all is
+# a loud refusal, never an empty chain declared armed.
+portal_trial_probe_ips() {
+    if [ -n "${SCGKEG_PORTAL_PROBE_IPS:-}" ]; then
+        printf '%s\n' "$SCGKEG_PORTAL_PROBE_IPS"
+        return 0
+    fi
+    _ptp_out=""
+    for _ptp_name in connectivitycheck.gstatic.com connectivitycheck.android.com www.google.com play.googleapis.com; do
+        _ptp_ips=$(portal_resolve_name "$_ptp_name" 2>/dev/null)
+        for _ptp_ip in $_ptp_ips; do
+            scgkeg_valid_ipv4 "$_ptp_ip" && _ptp_out="$_ptp_out $_ptp_ip"
+        done
+    done
+    [ -n "$_ptp_out" ] || return 1
+    printf '%s\n' "$_ptp_out"
+}
+
+portal_resolve_name() {
+    if [ -x "$KSU_BUSYBOX" ] && "$KSU_BUSYBOX" --list 2>/dev/null | "$SCGKEG_GREP" -qx 'nslookup'; then
+        "$KSU_BUSYBOX" nslookup "$1" 2>/dev/null | "$SCGKEG_AWK" '/^Address[^:]*: / { print $NF }' | "$SCGKEG_SED" -n '2,$p'
+        return 0
+    fi
+    if command -v nslookup >/dev/null 2>&1; then
+        nslookup "$1" 2>/dev/null | "$SCGKEG_AWK" '/^Address: / { print $2 }'
+        return 0
+    fi
+    return 1
+}
+
+# A second copy of the page on :8080, for the altport trial only. It is
+# probed before any rule names it, and stopped by every clear, so a leftover
+# listener on 8080 cannot outlive the trial that started it.
+TRIAL_PID_FILE="$SCGKEG_RUN_DIR/portal.trial.pid"
+portal_trial_altport_start() {
+    _pts_httpd=$(portal_httpd_resolve) || return 1
+    portal_write_conf || return 1
+    # shellcheck disable=SC2086
+    SCGKEG_ROOT="$ROOTDIR" SCGKEG_STATE_DIR="$SCGKEG_STATE_DIR" \
+        $_pts_httpd -f -p "$1:8080" -h "$WEBROOT" -c "$HTTPD_CONF" \
+        >> "$SERVER_LOG" 2>&1 &
+    _pts_pid=$!
+    printf '%s\n' "$_pts_pid" > "$TRIAL_PID_FILE" 2>/dev/null || true
+    scgkeg_sleep 1
+    kill -0 "$_pts_pid" 2>/dev/null || return 1
+    portal_fetch "http://$1:8080/cgi-bin/ping"
+}
+
+portal_trial_altport_stop() {
+    [ -f "$TRIAL_PID_FILE" ] || return 0
+    _pts_pid=$(scgkeg_trim "$("$SCGKEG_CAT" "$TRIAL_PID_FILE" 2>/dev/null)")
+    case "${_pts_pid:-}" in
+        '' | *[!0-9]*) ;;
+        *) kill "$_pts_pid" 2>/dev/null || true ;;
+    esac
+    "$SCGKEG_RM" -f "$TRIAL_PID_FILE" 2>/dev/null || true
+}
+
+# What a method adds beyond the nat chain. probe and probe-ips reset :443
+# for this one device so the client falls back to plain HTTP and meets the
+# page; it is a reset, not a drop, and it touches no other device and no
+# other port. redirect-altport needs its second server proven first.
+portal_trial_install_extra() {
+    case "$1" in
+        redirect-altport)
+            portal_trial_altport_start "$(portal_state_field gw)"
+            ;;
+        probe | probe-ips)
+            # shellcheck disable=SC2086
+            $IPT -N "$TRIAL_FWD_CHAIN" &&
+            $IPT -A "$TRIAL_FWD_CHAIN" -p tcp --dport 443 -j REJECT --reject-with tcp-reset &&
+            $IPT -I FORWARD 1 -i "$2" -m mac --mac-source "$3" -j "$TRIAL_FWD_CHAIN"
+            ;;
+        *) return 0 ;;
+    esac
 }
 
 portal_trial_clear() {
@@ -915,17 +1088,21 @@ portal_trial_clear() {
     if [ -n "${IPT:-}" ]; then
         portal_drop_jumps "$TRIAL_RAW_CHAIN" PREROUTING raw
         portal_drop_jumps "$TRIAL_PROBE_CHAIN" PREROUTING nat
+        portal_drop_jumps "$TRIAL_FWD_CHAIN" FORWARD
         # shellcheck disable=SC2086
         { $IPT -t raw -F "$TRIAL_RAW_CHAIN" 2>/dev/null
           $IPT -t raw -X "$TRIAL_RAW_CHAIN" 2>/dev/null
           $IPT -t nat -F "$TRIAL_PROBE_CHAIN" 2>/dev/null
-          $IPT -t nat -X "$TRIAL_PROBE_CHAIN" 2>/dev/null; } || true
+          $IPT -t nat -X "$TRIAL_PROBE_CHAIN" 2>/dev/null
+          $IPT -F "$TRIAL_FWD_CHAIN" 2>/dev/null
+          $IPT -X "$TRIAL_FWD_CHAIN" 2>/dev/null; } || true
         portal_drop_jumps "$NAT_CHAIN" PREROUTING nat
         # shellcheck disable=SC2086
         $IPT -t nat -F "$NAT_CHAIN" 2>/dev/null || true
         # shellcheck disable=SC2086
         $IPT -t nat -X "$NAT_CHAIN" 2>/dev/null || true
     fi
+    portal_trial_altport_stop
     "$SCGKEG_RM" -f "$TRIAL_FILE" 2>/dev/null || true
 }
 
@@ -972,9 +1149,11 @@ portal_trial_evidence() {
     _tev_gw=$(portal_state_field gw) || _tev_gw=""
     _tev_deadline=""
     _tev_mac=""
+    _tev_method=""
     if [ -f "$TRIAL_FILE" ]; then
-        IFS='|' read -r _tev_deadline _tev_mac < "$TRIAL_FILE" || true
+        IFS='|' read -r _tev_deadline _tev_mac _tev_method < "$TRIAL_FILE" || true
     fi
+    portal_trial_method_valid "${_tev_method:-}" || _tev_method=redirect
     _tev_receipt=$("$SCGKEG_CAT" "$RECEIPT_FILE" 2>/dev/null)
     _tev_now=$(scgkeg_now) || _tev_now=0
     _tev_neigh="unknown"
@@ -990,10 +1169,11 @@ portal_trial_evidence() {
         printf 'gateway=%s\n' "${_tev_gw:-none}"
         printf 'trial_address=%s\n' "$TRIAL_ADDRESS"
         printf 'trial_mac=%s\n' "${_tev_mac:-none}"
+        printf 'trial_method=%s\n' "$_tev_method"
         printf 'receipt_mac=%s\n' "${_tev_receipt:-none}"
         printf 'deadline=%s\n' "${_tev_deadline:-0}"
         printf 'neighbour=%s\n' "$_tev_neigh"
-        for _tev_pair in "raw:PREROUTING" "nat:PREROUTING" "nat:$NAT_CHAIN"; do
+        for _tev_pair in "raw:PREROUTING" "nat:PREROUTING" "nat:$NAT_CHAIN" "filter:FORWARD" "filter:$TRIAL_FWD_CHAIN"; do
             _tev_table=${_tev_pair%%:*}
             _tev_chain=${_tev_pair#*:}
             printf '\n--- iptables -t %s -S %s\n' "$_tev_table" "$_tev_chain"
@@ -1029,12 +1209,16 @@ portal_trial_report() {
     printf 'gateway=%s\n' "${_rtr_gw:-none}"
     printf 'receipt_mac=%s\n' "${_rtr_receipt:-none}"
     printf 'trial_address=%s\n' "$TRIAL_ADDRESS"
+    printf 'selected_method=%s\n' "$(portal_trial_method)"
     _rtr_mac=""
+    _rtr_method=redirect
     if [ -f "$TRIAL_FILE" ]; then
         _rtr_deadline=""
-        IFS='|' read -r _rtr_deadline _rtr_mac < "$TRIAL_FILE" || true
+        IFS='|' read -r _rtr_deadline _rtr_mac _rtr_method < "$TRIAL_FILE" || true
+        portal_trial_method_valid "${_rtr_method:-}" || _rtr_method=redirect
         _rtr_now=$(scgkeg_now) || _rtr_now=0
         printf 'trial_armed=yes\n'
+        printf 'trial_method=%s\n' "$_rtr_method"
         printf 'trial_mac=%s\n' "${_rtr_mac:-none}"
         printf 'trial_deadline=%s\n' "${_rtr_deadline:-0}"
         if scgkeg_valid_uint "${_rtr_deadline:-}" && scgkeg_valid_uint "${_rtr_now:-}" && [ "$_rtr_now" -gt 0 ]; then
@@ -1049,6 +1233,7 @@ portal_trial_report() {
         fi
     else
         printf 'trial_armed=no\n'
+        printf 'trial_method=none\n'
         printf 'trial_mac=none\n'
         printf 'trial_seconds_left=none\n'
         printf 'trial_mac_matches_receipt=none\n'
@@ -1060,10 +1245,13 @@ portal_trial_report() {
         printf 'trial_counters=unavailable\n'
     else
         printf 'iptables=present\n'
+        _rtr_dst="-d $TRIAL_ADDRESS"
+        portal_trial_method_all "$_rtr_method" && _rtr_dst=""
         if [ -n "${_rtr_mac:-}" ] && [ -n "${_rtr_iface:-}" ]; then
             # shellcheck disable=SC2086
             if $IPT -t nat -C PREROUTING -i "$_rtr_iface" -m mac --mac-source "$_rtr_mac" \
-                -d "$TRIAL_ADDRESS" -p tcp --dport 80 -j "$NAT_CHAIN" 2>/dev/null; then
+                $_rtr_dst -p tcp --dport 80 -j "$NAT_CHAIN" 2>/dev/null &&
+               portal_trial_target_present "$_rtr_method" "$_rtr_gw"; then
                 printf 'trial_rule=present\n'
             else
                 printf 'trial_rule=absent\n'
@@ -1071,8 +1259,10 @@ portal_trial_report() {
         else
             printf 'trial_rule=absent\n'
         fi
-        printf 'trial_raw=%s\n' "$(portal_rule_counters raw PREROUTING "$TRIAL_ADDRESS")"
-        printf 'trial_nat=%s\n' "$(portal_rule_counters nat PREROUTING "$TRIAL_ADDRESS")"
+        _rtr_count_match="$TRIAL_ADDRESS"
+        portal_trial_method_all "$_rtr_method" && _rtr_count_match="$NAT_CHAIN"
+        printf 'trial_raw=%s\n' "$(portal_rule_counters raw PREROUTING "$_rtr_count_match")"
+        printf 'trial_nat=%s\n' "$(portal_rule_counters nat PREROUTING "$_rtr_count_match")"
         printf 'trial_redirect=%s\n' "$(portal_rule_counters nat "$NAT_CHAIN")"
     fi
     printf 'gateway_page_hits=%s\n' "$(portal_trial_log_count 'direct gateway page reached from client')"
@@ -1094,7 +1284,7 @@ portal_preview_tick() {
         return 1
     fi
     if [ -f "$TRIAL_FILE" ]; then
-        IFS='|' read -r _ppt_deadline _ppt_mac < "$TRIAL_FILE" || _ppt_deadline=0
+        IFS='|' read -r _ppt_deadline _ppt_mac _ppt_method < "$TRIAL_FILE" || _ppt_deadline=0
         _ppt_now=$(scgkeg_now) || _ppt_now=0
         if ! scgkeg_valid_uint "$_ppt_deadline" || ! scgkeg_valid_uint "$_ppt_now" ||
            [ "$_ppt_now" -le 0 ] || [ "$_ppt_now" -ge "$_ppt_deadline" ]; then
@@ -1337,9 +1527,9 @@ portal_status() {
     fi
     _st_receipt=$("$SCGKEG_CAT" "$RECEIPT_FILE" 2>/dev/null) || _st_receipt=none
     scgkeg_valid_mac "$_st_receipt" || _st_receipt=none
-    printf 'state=%s iface=%s gateway=%s clients=%s server=%s enabled=%s v6=%s probe=%s receipt=%s trial=%s\n'  \
+    printf 'state=%s iface=%s gateway=%s clients=%s server=%s enabled=%s v6=%s probe=%s receipt=%s trial=%s method=%s\n'  \
         "$_st" "${_si:-none}" "${_sg:-none}" "$(portal_client_count)" "$_srv" \
-        "$(portal_enabled && printf yes || printf no)" "$_sv6" "$_sprobe" "$_st_receipt" "$( [ -f "$TRIAL_FILE" ] && printf yes || printf no )"
+        "$(portal_enabled && printf yes || printf no)" "$_sv6" "$_sprobe" "$_st_receipt" "$( [ -f "$TRIAL_FILE" ] && printf yes || printf no )" "$(portal_trial_method)"
 }
 
 # One supervisor cycle. The fail-open order is the whole point: if the
@@ -1517,7 +1707,7 @@ if [ -z "${SCGKEG_NO_MAIN:-}" ]; then
     scgkeg_init_state || { printf 'portal.sh: cannot create the state directory\n' >&2; exit 1; }
     IPT=""
     case "${1:-}" in
-        arm) shift; portal_arm ;;
+        arm) shift; portal_arm "${1:-}" ;;
         down) shift; portal_down ;;
         ensure) shift; portal_ensure ;;
         tick) shift; portal_tick ;;
@@ -1531,7 +1721,18 @@ if [ -z "${SCGKEG_NO_MAIN:-}" ]; then
         sweep) shift; IPT=$(portal_iptables_resolve) || IPT=""; portal_sweep ;;
         mac-for-ip) shift; scgkeg_mac_for_ip "${1:-}" ;;
         client-request) shift; portal_client_receipt "${1:-}" "${2:-}" ;;
-        trial) shift; portal_trial "${1:-}" ;;
+        trial) shift; portal_trial "${1:-}" "${2:-}" ;;
+        method) portal_trial_method ;;
+        method-set)
+            shift
+            if portal_trial_method_valid "${1:-}"; then
+                scgkeg_set_config "$SETTINGS" portal_method "$1" || exit 1
+                printf 'portal_method=%s\n' "$1"
+            else
+                printf 'portal.sh: unknown interception method: %s (valid: redirect dnat-gateway dnat-loopback redirect-altport redirect-all probe probe-ips)\n' "${1:-}" >&2
+                exit 2
+            fi
+            ;;
         trial-report) portal_trial_report ;;
         trial-evidence) portal_trial_evidence_show ;;
         trial-stop) IPT=$(portal_iptables_resolve) || IPT=""; portal_trial_clear ;;

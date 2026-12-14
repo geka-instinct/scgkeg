@@ -862,12 +862,33 @@ async function refreshPortal() {
     if (url) url.textContent = status.gateway && status.gateway !== "none" ? `http://${status.gateway}/cgi-bin/register` : "";
     const hint = $("portalTrialHint");
     if (hint) hint.hidden = status.trial !== "yes";
+    const method = $("portalMethod");
+    if (method) {
+      const methods = ["redirect", "dnat-gateway", "dnat-loopback", "redirect-altport", "redirect-all", "probe", "probe-ips"];
+      if (methods.includes(status.method)) method.value = status.method;
+      method.disabled = status.trial === "yes";
+      const methodHint = $("portalMethodHint");
+      if (methodHint) methodHint.textContent = t("portal.methodHint." + method.value);
+      if (!method.dataset.wired) {
+        method.addEventListener("change", async () => {
+          try {
+            await api.setSetting("portal_method", method.value);
+            if (methodHint) methodHint.textContent = t("portal.methodHint." + method.value);
+            notice(t("portal.methodSaved", { method: method.value }), "ok");
+          } catch (error) {
+            noticeError(error);
+          }
+        });
+        method.dataset.wired = "1";
+      }
+    }
     trial.textContent = t(status.trial === "yes" ? "portal.previewStop" : "portal.previewStart");
     trial.disabled = status.trial !== "yes" && (!status.receipt || status.receipt === "none");
     trial.onclick = async () => {
       try {
         busy(trial, true);
-        const args = status.trial === "yes" ? ["trial-stop"] : ["trial", assertMAC(status.receipt)];
+        const picked = $("portalMethod");
+        const args = status.trial === "yes" ? ["trial-stop"] : ["trial", assertMAC(status.receipt), picked ? picked.value : "redirect"];
         await runJob(t(status.trial === "yes" ? "portal.previewStop" : "portal.previewStart"), "portal.sh", args);
         await refreshPortal();
       } catch (error) {
@@ -923,7 +944,7 @@ async function fillTrialReport() {
   macs.textContent = t("portal.trialMacs", {
     receipt: report.receipt_mac || "-",
     trial: report.trial_mac || "-",
-  });
+  }) + (report.trial_method && report.trial_method !== "none" ? " · " + report.trial_method : "");
 }
 
 /* ---------- quotas: the configured allowance, and the raw usage line ---------- */
