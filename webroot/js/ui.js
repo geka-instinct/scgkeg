@@ -749,11 +749,11 @@ async function togglePortal(button) {
   }
 }
 
-async function revokePortalDevice(mac, button) {
+async function deletePortalDevice(mac, button) {
   try {
     busy(button, true);
-    await runJob(t("job.revokingDevice"), "portal.sh", ["unregister", assertMAC(mac)]);
-    notice(t("portal.revoked", { mac }), "ok");
+    await runJob(t("job.deletingDevice"), "portal.sh", ["delete", assertMAC(mac)]);
+    notice(t("portal.deleted", { mac }), "ok");
     await refreshPortal();
   } catch (error) {
     noticeError(error);
@@ -820,15 +820,16 @@ async function refreshPortal() {
         tr.appendChild(stateTd);
         const actionTd = document.createElement("td");
         actionTd.dataset.label = labels[5] || "";
-        if (state === "active") {
-          const button = document.createElement("button");
-          button.type = "button";
-          button.className = "danger";
-          button.textContent = t("portal.revoke");
-          button.setAttribute("aria-label", t("portal.revokeAria", { mac }));
-          button.addEventListener("click", () => revokePortalDevice(mac, button));
-          actionTd.appendChild(button);
-        }
+        // Delete removes the record outright, so it is offered on every
+        // row, revoked ones included: those are exactly the rows a delete
+        // exists to clear away.
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "danger";
+        button.textContent = t("portal.delete");
+        button.setAttribute("aria-label", t("portal.deleteAria", { mac }));
+        button.addEventListener("click", () => deletePortalDevice(mac, button));
+        actionTd.appendChild(button);
         tr.appendChild(actionTd);
         body.appendChild(tr);
       });
@@ -864,7 +865,7 @@ async function refreshPortal() {
     if (hint) hint.hidden = status.trial !== "yes";
     const method = $("portalMethod");
     if (method) {
-      const methods = ["redirect", "dnat-gateway", "dnat-loopback", "redirect-altport", "redirect-all", "probe", "probe-ips"];
+      const methods = ["redirect", "dnat-gateway", "dnat-loopback", "redirect-altport", "redirect-all", "probe", "probe-ips", "all-http-redirect"];
       if (methods.includes(status.method)) method.value = status.method;
       method.disabled = status.trial === "yes";
       const methodHint = $("portalMethodHint");
@@ -876,6 +877,7 @@ async function refreshPortal() {
         "redirect-all": "portal.methodHint.redirect-all",
         "probe": "portal.methodHint.probe",
         "probe-ips": "portal.methodHint.probe-ips",
+        "all-http-redirect": "portal.methodHint.all-http-redirect",
       };
       if (methodHint) methodHint.textContent = t(methodHints[method.value] || methodHints.redirect);
       if (!method.dataset.wired) {
@@ -889,6 +891,22 @@ async function refreshPortal() {
           }
         });
         method.dataset.wired = "1";
+      }
+    }
+    const reply = $("portalReply");
+    if (reply) {
+      reply.value = status.reply === "302" ? "302" : "200";
+      reply.disabled = status.trial === "yes";
+      if (!reply.dataset.wired) {
+        reply.addEventListener("change", async () => {
+          try {
+            await api.setSetting("portal_reply", reply.value);
+            notice(t("portal.replySaved", { reply: reply.value }), "ok");
+          } catch (error) {
+            noticeError(error);
+          }
+        });
+        reply.dataset.wired = "1";
       }
     }
     trial.textContent = t(status.trial === "yes" ? "portal.previewStop" : "portal.previewStart");
@@ -939,7 +957,7 @@ async function fillTrialReport() {
     macs.textContent = "";
     return;
   }
-  const measured = report.trial_raw || report.trial_nat || report.trial_redirect;
+  const measured = report.trial_raw || report.trial_nat || report.trial_redirect || report.trial_dns || report.trial_https;
   if (!measured && !report.trial_evidence) {
     counters.textContent = t("portal.trialNoEvidence");
     macs.textContent = "";
@@ -949,11 +967,17 @@ async function fillTrialReport() {
     raw: report.trial_raw || "-",
     nat: report.trial_nat || "-",
     redirect: report.trial_redirect || "-",
+    dns: report.trial_dns || "-",
+    https: report.trial_https || "-",
   });
   macs.textContent = t("portal.trialMacs", {
     receipt: report.receipt_mac || "-",
     trial: report.trial_mac || "-",
-  }) + (report.trial_method && report.trial_method !== "none" ? " · " + report.trial_method : "");
+  }) + (report.trial_method && report.trial_method !== "none" ? " · " + report.trial_method : "")
+    + (report.trial_reply ? " · " + t("portal.trialReply", {
+      reply: report.trial_reply,
+      registered: report.trial_device_registered || "-",
+    }) : "");
 }
 
 /* ---------- quotas: the configured allowance, and the raw usage line ---------- */

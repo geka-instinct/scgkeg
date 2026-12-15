@@ -1,31 +1,68 @@
 #!/system/bin/sh
 # SCGKEG — portal registration entry point (CGI)
 # Author: GEKA (@GEKA_EP)
+# Channel: https://t.me/SCGKEG
 #
-# One button, no fields. The device is identified by the MAC its address
-# resolves to in the neighbour table, never by the address itself: an address
-# is what changes, the MAC is what stays. Nothing the browser sends is echoed
-# back, so there is no page-side injection surface.
+# Real registration: the client writes a name, and the registration binds
+# that name to the device MAC (from the neighbour table, never from the
+# request) plus a per-device cookie id that is set here and re-read on
+# every visit. Reopening the page shows the registered state and the name.
+# Registrations expire after the configured grace period and can be deleted
+# from the WebUI to retest from zero.
 #
-# Page copy is deliberately minimal: what the page collects is GEKA's call and
-# is not decided yet, so this page asks for nothing and says only what it does.
+# This CGI is also the httpd E404 handler, so a redirected captive-portal
+# probe (/generate_204 and friends) lands here too. An unregistered probe
+# is answered in the saved reply style: 200 serves this page in place of
+# the probe reply, 302 redirects to the portal page on the gateway. A
+# registered device's generate_204 probe gets a clean 204, which is how
+# the client learns the network is open again.
+#
+# Nothing the browser sends is echoed back unescaped.
 
 PORTAL="${SCGKEG_ROOT:-}/scripts/portal.sh"
-MAC=""
+# The script's shebang names the device shell; run it through a shell that
+# exists here instead of trusting exec to find one.
+run_portal() {
+    if [ -x /system/bin/sh ]; then
+        /system/bin/sh "$PORTAL" "$@"
+    else
+        sh "$PORTAL" "$@"
+    fi
+}
+
+html_escape() {
+    printf '%s' "$1" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g; s/"/\&quot;/g'
+}
 
 page_header() {
     printf 'Content-Type: text/html; charset=utf-8\r\n'
     printf 'Cache-Control: no-store\r\n'
+    if [ -n "${SET_COOKIE:-}" ]; then
+        printf 'Set-Cookie: scgkeg_id=%s; Path=/; Max-Age=2592000; SameSite=Lax\r\n' "$SET_COOKIE"
+    fi
     printf '\r\n'
     printf '%s\n' '<!DOCTYPE html><html lang="ar" dir="rtl"><head>'
     printf '%s\n' '<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
     printf '%s\n' '<title>SCGKEG</title>'
-    printf '%s\n' '<style>body{margin:0;font-family:system-ui,-apple-system,Roboto,sans-serif;background:#0f172a;color:#e8eefc;display:flex;min-height:100vh;align-items:center;justify-content:center}main{max-width:22rem;padding:2rem;text-align:center}p{line-height:1.7;font-size:1.05rem}</style>'
+    printf '%s\n' '<style>body{margin:0;font-family:system-ui,-apple-system,Roboto,sans-serif;background:#0f172a;color:#e8eefc;display:flex;min-height:100vh;align-items:center;justify-content:center}main{max-width:22rem;padding:2rem;text-align:center}p{line-height:1.7;font-size:1.05rem}input{font:inherit;width:100%;box-sizing:border-box;padding:.8rem;border-radius:.75rem;border:1px solid #334155;background:#1e293b;color:#e8eefc;margin:0 0 1rem;text-align:center}button{font:inherit;font-size:1.05rem;padding:.85rem 1.6rem;border:0;border-radius:.75rem;background:#2563eb;color:#fff;width:100%}</style>'
     printf '%s\n' '</head><body><main>'
 }
 
 page_footer() {
     printf '%s\n' '</main></body></html>'
+}
+
+form_page() {
+    page_header
+    printf '%s\n' '<p>انت متصل بهوتسبوت SCGKEG. اكتب اسمك وسجّل جهازك.</p>'
+    if [ -n "${2:-}" ]; then
+        printf '<p>%s</p>\n' "$(html_escape "$2")"
+    fi
+    printf '%s\n' '<form method="post" action="/cgi-bin/register">'
+    printf '<input name="name" maxlength="64" autocomplete="name" placeholder="الاسم" value="%s">\n' "$(html_escape "${1:-}")"
+    printf '%s\n' '<button type="submit">تسجيل</button>'
+    printf '%s\n' '</form>'
+    page_footer
 }
 
 if [ -z "${SCGKEG_ROOT:-}" ] || [ ! -f "$PORTAL" ]; then
@@ -36,32 +73,151 @@ if [ -z "${SCGKEG_ROOT:-}" ] || [ ! -f "$PORTAL" ]; then
 fi
 
 REMOTE=${REMOTE_ADDR:-}
+URI=${REQUEST_URI:-/cgi-bin/register}
+URI_PATH=${URI%%\?*}
+
+IS_PROBE=0
+case "$URI_PATH" in
+    */generate_204 | */gen_204 | /204 | */hotspot-detect.html | */ncsi.txt | */connecttest.txt | */success.txt | */canonical.html)
+        IS_PROBE=1
+        ;;
+esac
+
+COOKIE=""
+case "; ${HTTP_COOKIE:-}" in
+    *"; scgkeg_id="*)
+        COOKIE=${HTTP_COOKIE##*scgkeg_id=}
+        COOKIE=${COOKIE%%;*}
+        ;;
+esac
+case "$COOKIE" in
+    *[!A-Za-z0-9_-]*) COOKIE="" ;;
+esac
+
+MAC=""
 if [ -n "$REMOTE" ]; then
-    "$PORTAL" client-request "$REMOTE" "${HTTP_HOST:-}" >/dev/null 2>&1 || true
-    if [ "$("$PORTAL" preview-mode 2>/dev/null)" = preview ]; then
-        page_header
-        printf '%s\n' '<p>صفحة تجربة هوتسبوت SCGKEG وصلت. النت العادي شغال زي ما هو.</p>'
-        page_footer
-        exit 0
-    fi
-    MAC=$("$PORTAL" mac-for-ip "$REMOTE" 2>/dev/null)
+    run_portal client-request "$REMOTE" "${HTTP_HOST:-}" >/dev/null 2>&1 || true
+    MAC=$(run_portal mac-for-ip "$REMOTE" 2>/dev/null)
 fi
 
 if [ -z "$MAC" ]; then
+    if [ "$IS_PROBE" = 1 ]; then
+        form_page "" ""
+    else
+        page_header
+        printf '%s\n' '<p>لسه مش شايفين جهازك. استنى ثانية وحاول تاني.</p>'
+        page_footer
+    fi
+    exit 0
+fi
+
+suggest_name() {
+    _ua=${HTTP_USER_AGENT:-}
+    case "$_ua" in
+        *"; "*" Build/"*)
+            _model=${_ua##*; }
+            _model=${_model%% Build/*}
+            case "$_model" in
+                '' | *[!A-Za-z0-9\ ._-]*) ;;
+                *) printf '%s\n' "$_model"; return 0 ;;
+            esac
+            ;;
+        *iPhone*) printf 'iPhone\n'; return 0 ;;
+        *iPad*) printf 'iPad\n'; return 0 ;;
+        *Macintosh*) printf 'Mac\n'; return 0 ;;
+        *Windows*) printf 'Windows PC\n'; return 0 ;;
+    esac
+    printf '\n'
+}
+
+if [ "${REQUEST_METHOD:-GET}" = "POST" ]; then
+    BODY=""
+    case "${CONTENT_LENGTH:-}" in
+        '' | *[!0-9]*) ;;
+        *)
+            if [ "$CONTENT_LENGTH" -gt 0 ] && [ "$CONTENT_LENGTH" -le 4096 ]; then
+                BODY=$(head -c "$CONTENT_LENGTH" 2>/dev/null)
+            fi
+            ;;
+    esac
+    NAME=""
+    case "&$BODY" in
+        *"&name="*)
+            NAME=${BODY##*name=}
+            NAME=${NAME%%&*}
+            ;;
+    esac
+    NAME=$(printf '%s' "$NAME" | awk '
+        BEGIN { for (i = 0; i < 256; i++) hex[sprintf("%02X", i)] = sprintf("%c", i) }
+        {
+            gsub(/\+/, " ")
+            out = ""
+            s = $0
+            while (length(s)) {
+                c = substr(s, 1, 1)
+                if (c == "%" && length(s) >= 3) {
+                    h = toupper(substr(s, 2, 2))
+                    if (h in hex) { out = out hex[h]; s = substr(s, 4); continue }
+                }
+                out = out c; s = substr(s, 2)
+            }
+            print out
+        }')
+    if [ -z "$NAME" ]; then
+        form_page "$(suggest_name)" "اكتب الاسم الأول عشان التسجيل يكمل."
+        exit 0
+    fi
+    BOUND=$(run_portal register "$MAC" "$NAME" "$COOKIE" 2>/dev/null)
+    if [ -n "$BOUND" ]; then
+        SET_COOKIE=$BOUND
+        page_header
+        printf '<p>تم التسجيل يا %s. اقفل الصفحة وكمل شغلك.</p>\n' "$(html_escape "$NAME")"
+        page_footer
+        exit 0
+    fi
     page_header
-    printf '%s\n' '<p>لسه مش شايفين جهازك. استنى ثانية وحاول تاني.</p>'
+    printf '%s\n' '<p>التسجيل ما تمش. جرّب تاني، ولو فضلت المشكلة قول لجيكا.</p>'
     page_footer
     exit 0
 fi
 
-if "$PORTAL" register "$MAC" >/dev/null 2>&1; then
+WHO=$(run_portal whoami "$MAC" "$COOKIE" 2>/dev/null)
+STATE=${WHO%%|*}
+REST=${WHO#*|}
+REG_NAME=${REST%%|*}
+
+if [ "$STATE" = "registered" ]; then
+    if [ "$IS_PROBE" = 1 ]; then
+        case "$URI_PATH" in
+            */generate_204 | */gen_204 | /204)
+                printf 'Status: 204 No Content\r\n'
+                printf 'Cache-Control: no-store\r\n'
+                printf '\r\n'
+                exit 0
+                ;;
+        esac
+    fi
     page_header
-    printf '%s\n' '<p>تم التسجيل. اقفل الصفحة وكمل شغلك.</p>'
+    if [ -n "$REG_NAME" ]; then
+        printf '<p>جهازك مسجل يا %s. النت شغال، اقفل الصفحة وكمل.</p>\n' "$(html_escape "$REG_NAME")"
+    else
+        printf '%s\n' '<p>جهازك مسجل. النت شغال، اقفل الصفحة وكمل.</p>'
+    fi
     page_footer
     exit 0
 fi
 
-page_header
-printf '%s\n' '<p>التسجيل ما تمش. جرّب تاني، ولو فضلت المشكلة قول لجيكا.</p>'
-page_footer
+if [ "$IS_PROBE" = 1 ] && [ "$(run_portal reply 2>/dev/null)" = "302" ]; then
+    GW=$(run_portal status 2>/dev/null | sed -n 's/.*gateway=\([0-9.]*\).*/\1/p')
+    [ -n "$GW" ] || GW=${HTTP_HOST:-}
+    printf 'Status: 302 Found\r\n'
+    printf 'Location: http://%s/cgi-bin/register\r\n' "$GW"
+    printf 'Cache-Control: no-store\r\n'
+    printf '\r\n'
+    exit 0
+fi
+
+NOTE=""
+[ "$STATE" = "expired" ] && NOTE="تسجيلك خلصت مدته، سجّل تاني عشان تكمل."
+form_page "$(suggest_name)" "$NOTE"
 exit 0

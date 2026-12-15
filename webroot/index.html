@@ -156,8 +156,15 @@
           <option value="probe-ips" data-i18n="portal.method.probeIps">Probe addresses only + reset HTTPS</option>
           <option value="redirect-all" data-i18n="portal.method.redirectAll">Redirect all HTTP (this device)</option>
           <option value="probe" data-i18n="portal.method.probe">Probe: all HTTP + reset HTTPS</option>
+          <option value="all-http-redirect" data-i18n="portal.method.allHttpRedirect">All HTTP + honest DNS + reset HTTPS (discovery)</option>
         </select>
         <p class="hint" id="portalMethodHint"></p>
+        <label class="k" for="portalReply" data-i18n="portal.reply">Probe reply</label>
+        <select id="portalReply">
+          <option value="200" data-i18n="portal.reply.200">200 page in place</option>
+          <option value="302" data-i18n="portal.reply.302">302 redirect to portal page</option>
+        </select>
+        <p class="hint" data-i18n="portal.replyHint">How the portal answers the device's connectivity probe: 200 serves the page at the probed address itself, 302 sends the device to the portal page instead. Try the other one if no sign-in notification appears.</p>
         <button id="portalTrial" type="button" disabled></button>
         <p id="portalTrialHint" hidden><span data-i18n="portal.previewNext">Now open this test address on that same device:</span> <code dir="ltr">http://192.0.2.1/cgi-bin/register</code></p>
         <div id="portalTrialReport" class="spaced">

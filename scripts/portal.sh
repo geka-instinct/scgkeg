@@ -113,10 +113,14 @@ portal.sh — SCGKEG captive portal
   trial MAC [METHOD]    arm the one-device trial for two minutes from the
                         last page hit; METHOD is one of redirect (default),
                         dnat-gateway, dnat-loopback, redirect-altport,
-                        redirect-all, probe, probe-ips. Without METHOD the saved
-                        portal_method setting is used
+                        redirect-all, probe, probe-ips, all-http-redirect.
+                        Without METHOD the saved portal_method setting is used
   method                print the saved trial interception method
   method-set METHOD     save the trial interception method (validated)
+  reply                 print the saved probe reply style (200 or 302)
+  reply-set STYLE       save the probe reply style (200 in place, 302 redirect)
+  delete MAC            remove one registration entirely (retest from zero)
+  whoami MAC [COOKIE]   registered|name|expires|cookie_match for one device
   trial-stop            remove the trial and its chains
   trial-report          what the trial armed against, and whether the rule,
                         the counters and the log saw anything
@@ -147,9 +151,18 @@ portal_enabled() {
 #   redirect-all     every plain-HTTP request from the device -> local :80
 #   probe            redirect-all plus an immediate TCP reset on :443, the
 #                    shape that makes Android raise its sign-in prompt
+#   all-http-redirect
+#                    the discovery recipe the nine-project comparison found
+#                    repeated wherever a portal actually answers a probe,
+#                    bundled in one trial: every plain-HTTP request from the
+#                    device is REDIRECTed to the page with registered-MAC
+#                    RETURN exemptions first, DNS is left honest (port 53
+#                    allowed through, never blocked, counted), and :443 is
+#                    reset so the HTTP and HTTPS probes agree the network
+#                    is a portal. One device, two minutes, own chains only.
 portal_trial_method_valid() {
     case "${1:-}" in
-        redirect | dnat-gateway | dnat-loopback | redirect-altport | redirect-all | probe | probe-ips) return 0 ;;
+        redirect | dnat-gateway | dnat-loopback | redirect-altport | redirect-all | probe | probe-ips | all-http-redirect) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -163,9 +176,27 @@ portal_trial_method() {
 # Methods that match every destination, not only the documentation address.
 portal_trial_method_all() {
     case "${1:-}" in
-        redirect-all | probe | probe-ips) return 0 ;;
+        redirect-all | probe | probe-ips | all-http-redirect) return 0 ;;
         *) return 1 ;;
     esac
+}
+
+# How the page answers a captive-portal probe that was redirected to it:
+# 200 serves the register page in place of the probe reply (6lj, rupta1),
+# 302 sends the client to the portal page (devoajit). Which one makes a
+# given client raise its sign-in prompt is a device question, so it is a
+# switch, persisted like the method and read at trial arm time.
+portal_reply_valid() {
+    case "${1:-}" in
+        200 | 302) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+portal_reply_style() {
+    _prs_style=$(scgkeg_get_config "$SETTINGS" portal_reply 2>/dev/null)
+    portal_reply_valid "${_prs_style:-}" || _prs_style=200
+    printf '%s\n' "$_prs_style"
 }
 
 portal_log() {
@@ -282,6 +313,54 @@ portal_ip6tables_resolve() {
     return 1
 }
 
+# Registration rows: mac|name|first|last|state|cookie|expires. Rows written
+# before the cookie/expiry fields existed have five fields; an empty expiry
+# is read as "no expiry recorded" and stays active, so an update never logs
+# a registered device out. New registrations always carry both.
+portal_row_active() {
+    [ "${1:-}" = "active" ] || return 1
+    case "${2:-}" in
+        '' | 0) return 0 ;;
+        *[!0-9]*) return 1 ;;
+    esac
+    _pra_now=$(scgkeg_now) || return 0
+    [ "$2" -gt "$_pra_now" ]
+}
+
+portal_registration_days() {
+    _prd_days=$(scgkeg_get_config "$SETTINGS" portal_registration_days 2>/dev/null)
+    case "${_prd_days:-}" in
+        '' | *[!0-9]* | 0) _prd_days=30 ;;
+    esac
+    [ "$_prd_days" -le 3650 ] || _prd_days=3650
+    printf '%s\n' "$_prd_days"
+}
+
+portal_valid_cookie() {
+    case "${1:-}" in
+        '' | *[!A-Za-z0-9_-]*) return 1 ;;
+    esac
+    [ "${#1}" -ge 8 ] && [ "${#1}" -le 64 ]
+}
+
+portal_new_cookie() {
+    _pnc_hex=""
+    if [ -r /dev/urandom ]; then
+        _pnc_hex=$("$SCGKEG_HEAD" -c 64 /dev/urandom 2>/dev/null | "$SCGKEG_TR" -cd 'a-zA-Z0-9' | "$SCGKEG_HEAD" -c 24)
+    fi
+    if portal_valid_cookie "${_pnc_hex:-}"; then
+        printf '%s\n' "$_pnc_hex"
+        return 0
+    fi
+    printf 'scgkeg-%s-%s\n' "$(scgkeg_now)" "$$"
+}
+
+# A name is display text, never a key: strip the field separator and control
+# characters and cap the length, so a name can never break the row format.
+portal_sanitize_name() {
+    printf '%s' "${1:-}" | "$SCGKEG_TR" -d '|\000-\037\177' | "$SCGKEG_SED" -n '1p' | "$SCGKEG_CUT" -c 1-64
+}
+
 # The IPv6 gate: registered MACs accepted, everything else dropped, jumped from
 # FORWARD on the hotspot interface. A missing ip6tables is not a silent pass:
 # the caller records it and the status says so.
@@ -293,9 +372,9 @@ portal_install_rules6() {
     # shellcheck disable=SC2086
     $IPT6 -F "$CHAIN6" 2>/dev/null || true
     if [ -f "$CLIENTS_FILE" ]; then
-        while IFS='|' read -r _m6 _l6 _f6 _la6 _s6; do
+        while IFS='|' read -r _m6 _l6 _f6 _la6 _s6 _c6 _e6; do
             [ -n "$_m6" ] || continue
-            [ "$_s6" = "active" ] || continue
+            portal_row_active "$_s6" "${_e6:-}" || continue
             # shellcheck disable=SC2086
             $IPT6 -A "$CHAIN6" -m mac --mac-source "$_m6" -j ACCEPT 2>/dev/null || true
         done < "$CLIENTS_FILE"
@@ -378,7 +457,11 @@ portal_write_conf() {
     {
         printf 'H:%s\n' "$WEBROOT"
         printf 'I:index.html\n'
-        printf 'E404:%s/index.html\n' "$WEBROOT"
+        # Unknown paths are the probe: /generate_204 and friends must reach
+        # the register CGI, which answers in the saved reply style (200 page
+        # in place, or 302 to the portal page) instead of a static 404 the
+        # client may read as "no internet" rather than "sign in".
+        printf 'E404:/cgi-bin/register\n'
     } > "$HTTPD_CONF" 2>/dev/null || return 1
     "$SCGKEG_CHMOD" 0600 "$HTTPD_CONF" 2>/dev/null || true
     return 0
@@ -517,9 +600,9 @@ portal_install_rules() {
 # is exempt from the capture, not only from the DROP.
 portal_append_nat_exempts() {
     [ -f "$CLIENTS_FILE" ] || return 0
-    while IFS='|' read -r _nem_mac _nem_label _nem_first _nem_last _nem_state; do
+    while IFS='|' read -r _nem_mac _nem_label _nem_first _nem_last _nem_state _nem_cookie _nem_expires; do
         [ -n "$_nem_mac" ] || continue
-        [ "$_nem_state" = "active" ] || continue
+        portal_row_active "$_nem_state" "${_nem_expires:-}" || continue
         scgkeg_valid_mac "$_nem_mac" || continue
         # shellcheck disable=SC2086
         $IPT -t nat -A "$NAT_CHAIN" -m mac --mac-source "$_nem_mac" -j RETURN || return 1
@@ -532,9 +615,9 @@ portal_append_nat_exempts() {
 # what every surveyed project does and it is why they log people out.
 portal_append_clients() {
     [ -f "$CLIENTS_FILE" ] || return 0
-    while IFS='|' read -r _mac _label _first _last _cstate; do
+    while IFS='|' read -r _mac _label _first _last _cstate _ccookie _cexpires; do
         [ -n "$_mac" ] || continue
-        [ "$_cstate" = "active" ] || continue
+        portal_row_active "$_cstate" "${_cexpires:-}" || continue
         scgkeg_valid_mac "$_mac" || continue
         # shellcheck disable=SC2086
         $IPT -A "$CHAIN" -m mac --mac-source "$_mac" -j ACCEPT || return 1
@@ -806,12 +889,13 @@ portal_trial_touch() {
     _ptt_deadline=""
     _ptt_mac=""
     _ptt_method=""
-    IFS='|' read -r _ptt_deadline _ptt_mac _ptt_method < "$TRIAL_FILE" || return 0
+    IFS='|' read -r _ptt_deadline _ptt_mac _ptt_method _ptt_reply < "$TRIAL_FILE" || return 0
     [ "${_ptt_mac:-}" = "$1" ] || return 0
     _ptt_now=$(scgkeg_now) || return 0
     scgkeg_valid_uint "$_ptt_now" && [ "$_ptt_now" -gt 0 ] || return 0
     portal_trial_method_valid "${_ptt_method:-}" || _ptt_method=redirect
-    scgkeg_atomic_write "$TRIAL_FILE" "$((_ptt_now + 120))|$1|$_ptt_method" || return 0
+    portal_reply_valid "${_ptt_reply:-}" || _ptt_reply=$(portal_reply_style)
+    scgkeg_atomic_write "$TRIAL_FILE" "$((_ptt_now + 120))|$1|$_ptt_method|$_ptt_reply" || return 0
     portal_log "trial clock restarted at the page hit from $1"
 }
 
@@ -884,7 +968,7 @@ portal_trial() {
     _ptr_method="${2:-}"
     [ -n "$_ptr_method" ] || _ptr_method=$(portal_trial_method)
     if ! portal_trial_method_valid "$_ptr_method"; then
-        portal_trial_refuse 2 "unknown interception method: $_ptr_method (valid: redirect dnat-gateway dnat-loopback redirect-altport redirect-all probe probe-ips)"
+        portal_trial_refuse 2 "unknown interception method: $_ptr_method (valid: redirect dnat-gateway dnat-loopback redirect-altport redirect-all probe probe-ips all-http-redirect)"
         return 2
     fi
     _ptr_receipt=$("$SCGKEG_CAT" "$RECEIPT_FILE" 2>/dev/null)
@@ -919,8 +1003,9 @@ portal_trial() {
         portal_trial_refuse 1 "the clock could not be read (now=${_ptr_now:-none})"
         return 1
     fi
+    _ptr_reply=$(portal_reply_style)
     portal_trial_clear
-    if ! scgkeg_atomic_write "$TRIAL_FILE" "$((_ptr_now + 120))|$1|$_ptr_method"; then
+    if ! scgkeg_atomic_write "$TRIAL_FILE" "$((_ptr_now + 120))|$1|$_ptr_method|$_ptr_reply"; then
         portal_trial_refuse 1 "the trial file could not be written"
         return 1
     fi
@@ -944,6 +1029,7 @@ portal_trial() {
            $IPT -t nat -A "$TRIAL_PROBE_CHAIN" -j RETURN &&
            $IPT -t nat -I PREROUTING 1 -i "$_ptr_iface" -m mac --mac-source "$1" $_ptr_dst -p tcp --dport 80 -j "$TRIAL_PROBE_CHAIN" &&
            $IPT -t nat -N "$NAT_CHAIN" &&
+           { [ "$_ptr_method" != "all-http-redirect" ] || portal_append_nat_exempts; } &&
            portal_trial_append_target "$_ptr_method" "$_ptr_gw" &&
            $IPT -t nat -I PREROUTING 2 -i "$_ptr_iface" -m mac --mac-source "$1" $_ptr_dst -p tcp --dport 80 -j "$NAT_CHAIN" &&
            portal_trial_install_extra "$_ptr_method" "$_ptr_iface" "$1"; }; then
@@ -958,14 +1044,15 @@ portal_trial() {
     # shellcheck disable=SC2086
     if ! $IPT -t nat -C PREROUTING -i "$_ptr_iface" -m mac --mac-source "$1" \
             $_ptr_dst -p tcp --dport 80 -j "$NAT_CHAIN" 2>/dev/null ||
-       ! portal_trial_target_present "$_ptr_method" "$_ptr_gw"; then
+       ! portal_trial_target_present "$_ptr_method" "$_ptr_gw" ||
+       ! portal_trial_extra_present "$_ptr_method" "$_ptr_iface" "$1"; then
         portal_trial_clear
         portal_trial_refuse 1 "the rules were installed but the $_ptr_method rule is not present; the trial was removed"
         return 1
     fi
     portal_trial_evidence "armed"
     portal_log "one-client trial activated (method $_ptr_method)"
-    printf 'trial armed for %s until %s; method %s; the interception rule is present\n' "$1" "$((_ptr_now + 120))" "$_ptr_method"
+    printf 'trial armed for %s until %s; method %s; the interception rule is present; reply %s\n' "$1" "$((_ptr_now + 120))" "$_ptr_method" "$_ptr_reply"
 }
 
 # The method's terminal rule inside the nat chain. REDIRECT names no address;
@@ -1069,6 +1156,22 @@ portal_trial_install_extra() {
         redirect-altport)
             portal_trial_altport_start "$(portal_state_field gw)"
             ;;
+        all-http-redirect)
+            # The companions, in our own chains, for this one device: DNS
+            # counted at the raw hook and allowed through FORWARD (honest
+            # resolution is what lets the client send the HTTP probe at
+            # all), :443 reset so the probes agree. Nothing is dropped:
+            # every other packet RETURNs to the system's own rules.
+            # shellcheck disable=SC2086
+            $IPT -t raw -I PREROUTING 1 -i "$2" -m mac --mac-source "$3" -p udp --dport 53 -j "$TRIAL_RAW_CHAIN" &&
+            $IPT -t raw -I PREROUTING 1 -i "$2" -m mac --mac-source "$3" -p tcp --dport 53 -j "$TRIAL_RAW_CHAIN" &&
+            $IPT -N "$TRIAL_FWD_CHAIN" &&
+            $IPT -A "$TRIAL_FWD_CHAIN" -p udp --dport 53 -j ACCEPT &&
+            $IPT -A "$TRIAL_FWD_CHAIN" -p tcp --dport 53 -j ACCEPT &&
+            $IPT -A "$TRIAL_FWD_CHAIN" -p tcp --dport 443 -j REJECT --reject-with tcp-reset &&
+            $IPT -A "$TRIAL_FWD_CHAIN" -j RETURN &&
+            $IPT -I FORWARD 1 -i "$2" -m mac --mac-source "$3" -j "$TRIAL_FWD_CHAIN"
+            ;;
         probe | probe-ips)
             # shellcheck disable=SC2086
             $IPT -N "$TRIAL_FWD_CHAIN" &&
@@ -1077,6 +1180,18 @@ portal_trial_install_extra() {
             ;;
         *) return 0 ;;
     esac
+}
+
+# Read-back for what a method adds beyond the nat chain. Only the discovery
+# bundle is asserted rule by rule: declaring it armed while its DNS or
+# reset companion is missing would repeat the silent half-arm this trial
+# exists to rule out.
+portal_trial_extra_present() {
+    [ "$1" = "all-http-redirect" ] || return 0
+    # shellcheck disable=SC2086
+    $IPT -C FORWARD -i "$2" -m mac --mac-source "$3" -j "$TRIAL_FWD_CHAIN" 2>/dev/null &&
+    $IPT -C "$TRIAL_FWD_CHAIN" -p udp --dport 53 -j ACCEPT 2>/dev/null &&
+    $IPT -C "$TRIAL_FWD_CHAIN" -p tcp --dport 443 -j REJECT --reject-with tcp-reset 2>/dev/null
 }
 
 portal_trial_clear() {
@@ -1143,6 +1258,17 @@ portal_rule_counters() {
 # Written on arming and again before anything is cleared. The rule, its
 # counters and the neighbour entry are gone within a minute of the window
 # closing, so without this the next failure is unreadable.
+# Sum of packet/byte counters over every rule in a chain matching a string
+# (the DNS companion is two rules, udp and tcp; one number is the evidence).
+portal_rule_counters_sum() {
+    [ -n "${IPT:-}" ] || { printf 'unavailable\n'; return 0; }
+    # shellcheck disable=SC2086
+    $IPT -t "$1" -L "$2" -v -n 2>/dev/null | "$SCGKEG_GREP" -F "$3" | "$SCGKEG_AWK" '
+        NF >= 2 && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ { p += $1; b += $2; found = 1 }
+        END { if (found) print p " " b; else print "unavailable" }
+    '
+}
+
 portal_trial_evidence() {
     _tev_phase="$1"
     _tev_iface=$(portal_state_field iface) || _tev_iface=""
@@ -1151,7 +1277,7 @@ portal_trial_evidence() {
     _tev_mac=""
     _tev_method=""
     if [ -f "$TRIAL_FILE" ]; then
-        IFS='|' read -r _tev_deadline _tev_mac _tev_method < "$TRIAL_FILE" || true
+        IFS='|' read -r _tev_deadline _tev_mac _tev_method _tev_reply < "$TRIAL_FILE" || true
     fi
     portal_trial_method_valid "${_tev_method:-}" || _tev_method=redirect
     _tev_receipt=$("$SCGKEG_CAT" "$RECEIPT_FILE" 2>/dev/null)
@@ -1170,6 +1296,7 @@ portal_trial_evidence() {
         printf 'trial_address=%s\n' "$TRIAL_ADDRESS"
         printf 'trial_mac=%s\n' "${_tev_mac:-none}"
         printf 'trial_method=%s\n' "$_tev_method"
+        printf 'trial_reply=%s\n' "${_tev_reply:-200}"
         printf 'receipt_mac=%s\n' "${_tev_receipt:-none}"
         printf 'deadline=%s\n' "${_tev_deadline:-0}"
         printf 'neighbour=%s\n' "$_tev_neigh"
@@ -1214,11 +1341,14 @@ portal_trial_report() {
     _rtr_method=redirect
     if [ -f "$TRIAL_FILE" ]; then
         _rtr_deadline=""
-        IFS='|' read -r _rtr_deadline _rtr_mac _rtr_method < "$TRIAL_FILE" || true
+        IFS='|' read -r _rtr_deadline _rtr_mac _rtr_method _rtr_reply < "$TRIAL_FILE" || true
         portal_trial_method_valid "${_rtr_method:-}" || _rtr_method=redirect
         _rtr_now=$(scgkeg_now) || _rtr_now=0
         printf 'trial_armed=yes\n'
         printf 'trial_method=%s\n' "$_rtr_method"
+        portal_reply_valid "${_rtr_reply:-}" || _rtr_reply=200
+        printf 'trial_reply=%s\n' "$_rtr_reply"
+        printf 'trial_device_registered=%s\n' "$(portal_whoami_state "${_rtr_mac:-}")"
         printf 'trial_mac=%s\n' "${_rtr_mac:-none}"
         printf 'trial_deadline=%s\n' "${_rtr_deadline:-0}"
         if scgkeg_valid_uint "${_rtr_deadline:-}" && scgkeg_valid_uint "${_rtr_now:-}" && [ "$_rtr_now" -gt 0 ]; then
@@ -1264,6 +1394,8 @@ portal_trial_report() {
         printf 'trial_raw=%s\n' "$(portal_rule_counters raw PREROUTING "$_rtr_count_match")"
         printf 'trial_nat=%s\n' "$(portal_rule_counters nat PREROUTING "$_rtr_count_match")"
         printf 'trial_redirect=%s\n' "$(portal_rule_counters nat "$NAT_CHAIN")"
+        printf 'trial_dns=%s\n' "$(portal_rule_counters_sum filter "$TRIAL_FWD_CHAIN" 'dpt:53')"
+        printf 'trial_https=%s\n' "$(portal_rule_counters filter "$TRIAL_FWD_CHAIN" 'dpt:443')"
     fi
     printf 'gateway_page_hits=%s\n' "$(portal_trial_log_count 'direct gateway page reached from client')"
     printf 'trial_destination_hits=%s\n' "$(portal_trial_log_count 'trial destination reached CGI from client')"
@@ -1284,7 +1416,7 @@ portal_preview_tick() {
         return 1
     fi
     if [ -f "$TRIAL_FILE" ]; then
-        IFS='|' read -r _ppt_deadline _ppt_mac _ppt_method < "$TRIAL_FILE" || _ppt_deadline=0
+        IFS='|' read -r _ppt_deadline _ppt_mac _ppt_method _ppt_reply < "$TRIAL_FILE" || _ppt_deadline=0
         _ppt_now=$(scgkeg_now) || _ppt_now=0
         if ! scgkeg_valid_uint "$_ppt_deadline" || ! scgkeg_valid_uint "$_ppt_now" ||
            [ "$_ppt_now" -le 0 ] || [ "$_ppt_now" -ge "$_ppt_deadline" ]; then
@@ -1303,24 +1435,60 @@ portal_append_row() {
 
 portal_client_count() {
     [ -f "$CLIENTS_FILE" ] || { printf '0\n'; return 0; }
-    "$SCGKEG_AWK" -F'|' '$5 == "active" { n++ } END { print n + 0 }' "$CLIENTS_FILE" 2>/dev/null
+    "$SCGKEG_AWK" -F'|' -v now="$(scgkeg_now)" '$5 == "active" && ($7 == "" || $7 == 0 || $7 > now) { n++ } END { print n + 0 }' "$CLIENTS_FILE" 2>/dev/null
+}
+
+# One line, pipe-separated: state|name|expires|cookie_match. State is
+# registered, expired or unregistered. The cookie is re-read on every visit
+# and reported, never trusted as identity on its own: the MAC is the key,
+# the cookie is the device's own id bound to that registration.
+portal_whoami() {
+    _pw_mac=$(printf '%s' "${1:-}" | "$SCGKEG_TR" 'A-Z' 'a-z')
+    scgkeg_valid_mac "$_pw_mac" || { printf 'unregistered||0|no\n'; return 0; }
+    [ -f "$CLIENTS_FILE" ] || { printf 'unregistered||0|no\n'; return 0; }
+    "$SCGKEG_AWK" -F'|' -v m="$_pw_mac" -v c="${2:-}" -v now="$(scgkeg_now)" '
+        $1 == m {
+            state = "unregistered"
+            if ($5 == "active") state = ($7 == "" || $7 == 0 || $7 > now) ? "registered" : "expired"
+            match_cookie = (c != "" && $6 != "" && c == $6) ? "yes" : "no"
+            print state "|" $2 "|" ($7 == "" ? 0 : $7) "|" match_cookie
+            found = 1
+            exit
+        }
+        END { if (!found) print "unregistered||0|no" }' "$CLIENTS_FILE" 2>/dev/null
+}
+
+portal_whoami_state() {
+    _pws=$(portal_whoami "${1:-}" "")
+    printf '%s\n' "${_pws%%|*}"
 }
 
 portal_register() {
     _r_mac=$(printf '%s' "${1:-}" | "$SCGKEG_TR" 'A-Z' 'a-z')
     scgkeg_valid_mac "$_r_mac" || { printf 'portal.sh: invalid MAC: %s\n' "${1:-}" >&2; return 2; }
-    _r_label=${2:-}
+    _r_label=$(portal_sanitize_name "${2:-}")
+    _r_cookie=${3:-}
+    portal_valid_cookie "$_r_cookie" || _r_cookie=""
     "$SCGKEG_MKDIR" -p "$PORTAL_DIR" 2>/dev/null || true
     "$SCGKEG_CHMOD" 0700 "$PORTAL_DIR" 2>/dev/null || true
     _now=$(scgkeg_now)
+    _r_expires=$((_now + $(portal_registration_days) * 86400))
     if [ -f "$CLIENTS_FILE" ] && "$SCGKEG_AWK" -F'|' -v m="$_r_mac" '$1 == m { found = 1 } END { exit !found }' "$CLIENTS_FILE"; then
-        _rows=$("$SCGKEG_AWK" -F'|' -v m="$_r_mac" -v t="$_now" -v l="$_r_label" '
+        # Keep the stored cookie when the caller presents none or the same
+        # one; a fresh valid cookie replaces it (the device cleared its
+        # storage and registered again). The printed cookie is the one now
+        # bound, so the page can set exactly that value.
+        _r_stored=$("$SCGKEG_AWK" -F'|' -v m="$_r_mac" '$1 == m { print $6; exit }' "$CLIENTS_FILE" 2>/dev/null)
+        [ -n "$_r_cookie" ] || _r_cookie=$_r_stored
+        portal_valid_cookie "$_r_cookie" || _r_cookie=$(portal_new_cookie)
+        _rows=$("$SCGKEG_AWK" -F'|' -v m="$_r_mac" -v t="$_now" -v l="$_r_label" -v c="$_r_cookie" -v e="$_r_expires" '
             BEGIN { OFS = "|" }
-            $1 == m { $2 = (l != "" ? l : $2); $4 = t; $5 = "active"; print; next }
+            $1 == m { $2 = (l != "" ? l : $2); $4 = t; $5 = "active"; $6 = c; $7 = e; print; next }
             { print }' "$CLIENTS_FILE" 2>/dev/null)
         scgkeg_atomic_write "$CLIENTS_FILE" "$_rows" || return 1
     else
-        portal_append_row "$CLIENTS_FILE" "$_r_mac|$_r_label|$_now|$_now|active" || return 1
+        [ -n "$_r_cookie" ] || _r_cookie=$(portal_new_cookie)
+        portal_append_row "$CLIENTS_FILE" "$_r_mac|$_r_label|$_now|$_now|active|$_r_cookie|$_r_expires" || return 1
     fi
     # The rule goes in ahead of the DROP, which is the last rule in the chain.
     if portal_armed; then
@@ -1367,6 +1535,35 @@ portal_register() {
     else
         portal_log "recorded $_r_mac${_r_label:+ ($_r_label)}; the gate is not armed, it applies on the next arm"
     fi
+    printf '%s\n' "$_r_cookie"
+    return 0
+}
+
+# Delete is not revoke: the row goes entirely, so the next visit is a first
+# registration again. That is the retest path GEKA asked for in the WebUI.
+portal_delete() {
+    _d_mac=$(printf '%s' "${1:-}" | "$SCGKEG_TR" 'A-Z' 'a-z')
+    scgkeg_valid_mac "$_d_mac" || { printf 'portal.sh: invalid MAC: %s\n' "${1:-}" >&2; return 2; }
+    if [ -f "$CLIENTS_FILE" ]; then
+        _rows=$("$SCGKEG_AWK" -F'|' -v m="$_d_mac" '$1 != m' "$CLIENTS_FILE" 2>/dev/null)
+        scgkeg_atomic_write "$CLIENTS_FILE" "$_rows" || return 1
+    fi
+    if portal_armed; then
+        IPT=$(portal_iptables_resolve) || IPT=""
+        if [ -n "${IPT:-}" ]; then
+            # shellcheck disable=SC2086
+            $IPT -D "$CHAIN" -m mac --mac-source "$_d_mac" -j ACCEPT 2>/dev/null || true
+            # shellcheck disable=SC2086
+            $IPT -t nat -D "$NAT_CHAIN" -m mac --mac-source "$_d_mac" -j RETURN 2>/dev/null || true
+        fi
+        IPT6=$(portal_ip6tables_resolve) || IPT6=""
+        if [ -n "${IPT6:-}" ]; then
+            # shellcheck disable=SC2086
+            $IPT6 -D "$CHAIN6" -m mac --mac-source "$_d_mac" -j ACCEPT 2>/dev/null || true
+        fi
+    fi
+    portal_log "deleted registration $_d_mac"
+    printf 'deleted %s\n' "$_d_mac"
     return 0
 }
 
@@ -1385,6 +1582,8 @@ portal_unregister() {
     if portal_armed && [ -n "${IPT:-}" ]; then
         # shellcheck disable=SC2086
         $IPT -D "$CHAIN" -m mac --mac-source "$_u_mac" -j ACCEPT 2>/dev/null || true
+        # shellcheck disable=SC2086
+        $IPT -t nat -D "$NAT_CHAIN" -m mac --mac-source "$_u_mac" -j RETURN 2>/dev/null || true
         portal_log "revoked $_u_mac"
     fi
     if portal_armed; then
@@ -1413,8 +1612,8 @@ portal_pending() {
     else
         _pn_registered=/dev/null
     fi
-    "$SCGKEG_AWK" -F'|' '
-        FILENAME == ARGV[1] { registered[tolower($1)] = 1; next }
+    "$SCGKEG_AWK" -F'|' -v now="$(scgkeg_now)" '
+        FILENAME == ARGV[1] { if ($5 == "active" && ($7 == "" || $7 == 0 || $7 > now)) registered[tolower($1)] = 1; next }
         {
             mac = tolower($2)
             if (mac == "") next
@@ -1527,9 +1726,9 @@ portal_status() {
     fi
     _st_receipt=$("$SCGKEG_CAT" "$RECEIPT_FILE" 2>/dev/null) || _st_receipt=none
     scgkeg_valid_mac "$_st_receipt" || _st_receipt=none
-    printf 'state=%s iface=%s gateway=%s clients=%s server=%s enabled=%s v6=%s probe=%s receipt=%s trial=%s method=%s\n'  \
+    printf 'state=%s iface=%s gateway=%s clients=%s server=%s enabled=%s v6=%s probe=%s receipt=%s trial=%s method=%s reply=%s\n'  \
         "$_st" "${_si:-none}" "${_sg:-none}" "$(portal_client_count)" "$_srv" \
-        "$(portal_enabled && printf yes || printf no)" "$_sv6" "$_sprobe" "$_st_receipt" "$( [ -f "$TRIAL_FILE" ] && printf yes || printf no )" "$(portal_trial_method)"
+        "$(portal_enabled && printf yes || printf no)" "$_sv6" "$_sprobe" "$_st_receipt" "$( [ -f "$TRIAL_FILE" ] && printf yes || printf no )" "$(portal_trial_method)" "$(portal_reply_style)"
 }
 
 # One supervisor cycle. The fail-open order is the whole point: if the
@@ -1711,8 +1910,10 @@ if [ -z "${SCGKEG_NO_MAIN:-}" ]; then
         down) shift; portal_down ;;
         ensure) shift; portal_ensure ;;
         tick) shift; portal_tick ;;
-        register) shift; portal_register "${1:-}" "${2:-}" ;;
+        register) shift; portal_register "${1:-}" "${2:-}" "${3:-}" ;;
         unregister) shift; portal_unregister "${1:-}" ;;
+        delete) shift; portal_delete "${1:-}" ;;
+        whoami) shift; portal_whoami "${1:-}" "${2:-}" ;;
         list) shift; portal_list ;;
         status) shift; portal_status ;;
         diagnose) shift; portal_diagnose ;;
@@ -1729,7 +1930,18 @@ if [ -z "${SCGKEG_NO_MAIN:-}" ]; then
                 scgkeg_set_config "$SETTINGS" portal_method "$1" || exit 1
                 printf 'portal_method=%s\n' "$1"
             else
-                printf 'portal.sh: unknown interception method: %s (valid: redirect dnat-gateway dnat-loopback redirect-altport redirect-all probe probe-ips)\n' "${1:-}" >&2
+                printf 'portal.sh: unknown interception method: %s (valid: redirect dnat-gateway dnat-loopback redirect-altport redirect-all probe probe-ips all-http-redirect)\n' "${1:-}" >&2
+                exit 2
+            fi
+            ;;
+        reply) portal_reply_style ;;
+        reply-set)
+            shift
+            if portal_reply_valid "${1:-}"; then
+                scgkeg_set_config "$SETTINGS" portal_reply "$1" || exit 1
+                printf 'portal_reply=%s\n' "$1"
+            else
+                printf 'portal.sh: unknown probe reply style: %s (valid: 200 302)\n' "${1:-}" >&2
                 exit 2
             fi
             ;;

@@ -79,20 +79,27 @@ args_allowed() {
     case "$_aa_script" in
         portal.sh)
             case "${1:-}" in
-                list | status | pending | trial-report | trial-evidence | method) [ "$#" -eq 1 ] ;;
+                list | status | pending | trial-report | trial-evidence | method | reply) [ "$#" -eq 1 ] ;;
                 enable | disable) [ "$#" -eq 1 ] ;;
-                unregister) [ "$#" -eq 2 ] && scgkeg_valid_mac "${2:-}" ;;
+                unregister | delete) [ "$#" -eq 2 ] && scgkeg_valid_mac "${2:-}" ;;
                 trial)
                     [ "$#" -ge 2 ] && [ "$#" -le 3 ] && scgkeg_valid_mac "${2:-}" &&
                     case "${3:-redirect}" in
-                        redirect | dnat-gateway | dnat-loopback | redirect-altport | redirect-all | probe | probe-ips) true ;;
+                        redirect | dnat-gateway | dnat-loopback | redirect-altport | redirect-all | probe | probe-ips | all-http-redirect) true ;;
                         *) false ;;
                     esac
                     ;;
                 method-set)
                     [ "$#" -eq 2 ] &&
                     case "${2:-}" in
-                        redirect | dnat-gateway | dnat-loopback | redirect-altport | redirect-all | probe | probe-ips) true ;;
+                        redirect | dnat-gateway | dnat-loopback | redirect-altport | redirect-all | probe | probe-ips | all-http-redirect) true ;;
+                        *) false ;;
+                    esac
+                    ;;
+                reply-set)
+                    [ "$#" -eq 2 ] &&
+                    case "${2:-}" in
+                        200 | 302) true ;;
                         *) false ;;
                     esac
                     ;;
