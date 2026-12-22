@@ -864,10 +864,17 @@ for f in index.html cgi-bin/register cgi-bin/ping; do
         fail "webroot-portal/$f is missing"
     fi
 done
-if [ -x "$PROJECT_ROOT/webroot-portal/cgi-bin/register" ]; then
-    pass "the CGI entry point is executable"
+# The checkout may store the CGI at 0644 (build.sh sets 0755 at packaging),
+# so check the packaged build output, not the checkout exec bit.
+if (cd "$PROJECT_ROOT" && sh ./build.sh >/dev/null 2>&1); then
+    _zip=$(ls "$PROJECT_ROOT"/dist/*.zip 2>/dev/null | head -1)
+    _mode=$(zipinfo "$_zip" webroot-portal/cgi-bin/register 2>/dev/null | awk '{print $1}')
+    case "$_mode" in
+        -rwxr-xr-x) pass "the packaged CGI entry point is executable" ;;
+        *) fail "the packaged CGI entry point is not executable (mode: ${_mode:-unknown})" ;;
+    esac
 else
-    fail "the CGI entry point is not executable"
+    fail "packaged build failed, cannot verify CGI exec bit"
 fi
 assert_not_contains "$(cat "$PROJECT_ROOT/webroot-portal/cgi-bin/register" 2>/dev/null)" 'REMOTE_ADDR}' "the CGI never trusts the address as the identity"
 
