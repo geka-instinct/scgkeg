@@ -739,6 +739,122 @@ assert_contains "$(run_script portal.sh status)" 'state=preview' 'arm preview ar
 assert_not_contains "$(ipt_show filter)" '-j SCGKEG_PORTAL ' 'arm preview installs no forwarding gate'
 
 
+# --- all-http-redirect: the discovery bundle --------------------------------
+# Every plain-HTTP request from the one trial device is redirected, DNS is
+# left honest and counted, :443 is reset, registered devices are exempt
+# ahead of the redirect, and nothing is dropped.
+
+reset_env
+SCGKEG_PORTAL_TEST_FULL_GATE=0 run_script portal.sh tick >/dev/null 2>&1
+run_script portal.sh register aa:bb:cc:dd:ee:09 "laptop" >/dev/null 2>&1
+run_script portal.sh client-request 192.168.43.5 "$GW"
+out=$(run_script portal.sh trial aa:bb:cc:dd:ee:01 all-http-redirect 2>"$TMP/trial.err")
+assert_eq "$?" 0 'all-http-redirect trial arms'
+assert_contains "$out" 'method all-http-redirect' 'arming names the method'
+assert_contains "$(ipt_show nat)" '-i wlan1 -m mac --mac-source aa:bb:cc:dd:ee:01 -p tcp --dport 80 -j SCGKEG_PORTAL_NAT' 'all HTTP from the trial device jumps to the nat chain, no destination named'
+assert_not_contains "$(ipt_show nat)" '192.0.2.1' 'the discovery bundle names no documentation address'
+assert_contains "$(ipt_show nat)" '-A SCGKEG_PORTAL_NAT -m mac --mac-source aa:bb:cc:dd:ee:09 -j RETURN' 'a registered device is exempt ahead of the redirect'
+assert_contains "$(ipt_show nat)" '-A SCGKEG_PORTAL_NAT -p tcp --dport 80 -j REDIRECT --to-ports 80' 'the terminal rule redirects to the local page'
+assert_contains "$(ipt_show raw)" '--dport 53 -j SCGKEG_TRIAL_RAW' 'DNS from the trial device is counted at the raw hook'
+assert_contains "$(ipt_show filter)" '-A SCGKEG_TRIAL_FWD -p udp --dport 53 -j ACCEPT' 'DNS udp is allowed through, never blocked'
+assert_contains "$(ipt_show filter)" '-A SCGKEG_TRIAL_FWD -p tcp --dport 53 -j ACCEPT' 'DNS tcp is allowed through, never blocked'
+assert_contains "$(ipt_show filter)" '-A SCGKEG_TRIAL_FWD -p tcp --dport 443 -j REJECT --reject-with tcp-reset' 'HTTPS is reset so the probes agree'
+assert_not_contains "$(ipt_show filter)" '-j DROP' 'the discovery bundle drops nothing'
+assert_not_contains "$(ipt_show filter)" '-j SCGKEG_PORTAL ' 'the full gate stays off during the discovery trial'
+report=$(run_script portal.sh trial-report)
+assert_contains "$report" 'trial_method=all-http-redirect' 'the report names the armed method'
+assert_contains "$report" 'trial_reply=200' 'the report names the probe reply style'
+assert_contains "$report" 'trial_device_registered=unregistered' 'the report says the trial device is not registered'
+assert_contains "$report" 'trial_dns=' 'the report carries the DNS counter line'
+assert_contains "$report" 'trial_https=' 'the report carries the HTTPS counter line'
+assert_contains "$report" 'trial_rule=present' 'the report finds the bundle installed'
+run_script portal.sh trial-stop >/dev/null 2>&1
+assert_not_contains "$(ipt_show nat)" 'SCGKEG_PORTAL_NAT' 'trial-stop removes the nat chain'
+assert_not_contains "$(ipt_show filter)" 'SCGKEG_TRIAL_FWD' 'trial-stop removes the forward companion chain'
+assert_not_contains "$(ipt_show raw)" 'SCGKEG_TRIAL_RAW' 'trial-stop removes the raw counter chain'
+
+# The reply style is a persisted switch, validated like the method.
+out=$(run_script portal.sh reply-set 302)
+assert_eq "$out" 'portal_reply=302' 'reply-set saves the 302 style'
+assert_eq "$(run_script portal.sh reply)" '302' 'reply reads the saved style back'
+assert_contains "$(run_script portal.sh status)" 'reply=302' 'status carries the reply style for the WebUI selector'
+out=$(run_script portal.sh reply-set bogus 2>"$TMP/trial.err")
+assert_eq "$?" 2 'reply-set refuses an unknown style'
+assert_contains "$(cat "$TMP/trial.err")" 'unknown probe reply style: bogus' 'and says so instead of saving it'
+run_script portal.sh reply-set 200 >/dev/null 2>&1
+out=$(run_script portal.sh method-set all-http-redirect)
+assert_eq "$out" 'portal_method=all-http-redirect' 'method-set accepts the discovery bundle'
+
+# --- real registration: name, MAC, cookie, expiry, delete -------------------
+
+reset_env
+cookie=$(run_script portal.sh register aa:bb:cc:dd:ee:01 "Ahmed Phone")
+assert_eq "$?" 0 'register with a name succeeds'
+case "$cookie" in
+    '' | *[!A-Za-z0-9_-]*) fail "register prints the bound cookie id (got: $cookie)" ;;
+    *) pass 'register prints the bound cookie id' ;;
+esac
+assert_contains "$(cat "$DATA/portal/clients.tsv")" "aa:bb:cc:dd:ee:01|Ahmed Phone|" 'the row binds the name to the MAC'
+assert_contains "$(cat "$DATA/portal/clients.tsv")" "|active|$cookie|" 'the row binds the cookie id'
+who=$(run_script portal.sh whoami aa:bb:cc:dd:ee:01 "$cookie")
+assert_contains "$who" 'registered|Ahmed Phone|' 'whoami recognises the device by MAC and name'
+assert_contains "$who" '|yes' 'whoami reports the re-read cookie matches'
+who=$(run_script portal.sh whoami aa:bb:cc:dd:ee:01 "wrong-cookie-1")
+assert_contains "$who" 'registered|Ahmed Phone|' 'a wrong cookie does not unregister the MAC'
+assert_contains "$who" '|no' 'whoami reports the cookie mismatch honestly'
+who=$(run_script portal.sh whoami aa:bb:cc:dd:ee:07 "")
+assert_eq "$who" 'unregistered||0|no' 'an unknown device is unregistered'
+# A name can never break the row format.
+run_script portal.sh register aa:bb:cc:dd:ee:02 'Bad|Name' >/dev/null 2>&1
+assert_contains "$(cat "$DATA/portal/clients.tsv")" 'aa:bb:cc:dd:ee:02|BadName|' 'the field separator is stripped from names'
+# Expiry: a row past its grace period reads expired and stops counting.
+printf 'aa:bb:cc:dd:ee:03|Old|1|1|active|oldcookie1|1\n' >> "$DATA/portal/clients.tsv"
+who=$(run_script portal.sh whoami aa:bb:cc:dd:ee:03 "oldcookie1")
+assert_contains "$who" 'expired|Old|' 'a registration past its grace period reads expired'
+assert_contains "$(run_script portal.sh status)" 'clients=2' 'expired registrations do not count as registered'
+# Delete removes the row entirely: the retest path.
+out=$(run_script portal.sh delete aa:bb:cc:dd:ee:01)
+assert_eq "$out" 'deleted aa:bb:cc:dd:ee:01' 'delete reports what it removed'
+assert_not_contains "$(cat "$DATA/portal/clients.tsv")" 'aa:bb:cc:dd:ee:01' 'delete removes the row, not just the state'
+who=$(run_script portal.sh whoami aa:bb:cc:dd:ee:01 "$cookie")
+assert_eq "$who" 'unregistered||0|no' 'after delete the device registers from zero'
+out=$(run_script portal.sh delete not-a-mac 2>"$TMP/trial.err")
+assert_eq "$?" 2 'delete refuses an invalid MAC'
+
+# The CGI: form with a name field, POST binds name+cookie, reopening shows
+# the registered state, and a probe is answered in the saved style.
+reset_env
+SCGKEG_PORTAL_TEST_FULL_GATE=0 run_script portal.sh tick >/dev/null 2>&1
+printf '192.168.43.5|aa:bb:cc:dd:ee:01|REACHABLE|wlan1|ipv4\n' > "$DATA/clients.snapshot"
+cgi() {
+    SCGKEG_ROOT="$PROJECT_ROOT" SCGKEG_STATE_DIR="$SCGKEG_STATE_DIR" \
+    REMOTE_ADDR=192.168.43.5 HTTP_HOST="$GW" REQUEST_METHOD="${1:-GET}" \
+    REQUEST_URI="${2:-/cgi-bin/register}" HTTP_COOKIE="${3:-}" \
+    HTTP_USER_AGENT='Mozilla/5.0 (Linux; Android 14; SM-S918B Build/UP1A)' \
+    CONTENT_LENGTH="${4:-0}" sh "$PROJECT_ROOT/webroot-portal/cgi-bin/register"
+}
+page=$(cgi GET /cgi-bin/register)
+assert_contains "$page" 'name="name"' 'the register page asks for a name'
+assert_contains "$page" 'SM-S918B' 'the device model is suggested from the User-Agent'
+body='name=Ahmed+Phone'
+page=$(printf '%s' "$body" | cgi POST /cgi-bin/register "" "${#body}")
+assert_contains "$page" 'تم التسجيل يا Ahmed Phone' 'posting the name registers and greets by name'
+assert_contains "$page" 'Set-Cookie: scgkeg_id=' 'registration sets the per-device cookie'
+bound=$(printf '%s' "$page" | sed -n 's/.*scgkeg_id=\([A-Za-z0-9_-]*\).*/\1/p' | head -n 1)
+page=$(cgi GET /cgi-bin/register "scgkeg_id=$bound")
+assert_contains "$page" 'جهازك مسجل يا Ahmed Phone' 'reopening the page shows the registered state and name'
+page=$(cgi GET /generate_204 "scgkeg_id=$bound")
+assert_contains "$page" '204 No Content' 'a registered device probe gets a clean 204'
+run_script portal.sh delete aa:bb:cc:dd:ee:01 >/dev/null 2>&1
+page=$(cgi GET /generate_204)
+assert_contains "$page" 'name="name"' 'an unregistered probe is answered 200 with the page in place by default'
+run_script portal.sh reply-set 302 >/dev/null 2>&1
+page=$(cgi GET /generate_204)
+assert_contains "$page" '302 Found' 'with the 302 style an unregistered probe is redirected'
+assert_contains "$page" "Location: http://$GW/cgi-bin/register" 'the redirect names the gateway portal page'
+run_script portal.sh reply-set 200 >/dev/null 2>&1
+
+
 # --- the webroot ------------------------------------------------------------
 
 for f in index.html cgi-bin/register cgi-bin/ping; do
@@ -748,10 +864,17 @@ for f in index.html cgi-bin/register cgi-bin/ping; do
         fail "webroot-portal/$f is missing"
     fi
 done
-if [ -x "$PROJECT_ROOT/webroot-portal/cgi-bin/register" ]; then
-    pass "the CGI entry point is executable"
+# The checkout may store the CGI at 0644 (build.sh sets 0755 at packaging),
+# so check the packaged build output, not the checkout exec bit.
+if (cd "$PROJECT_ROOT" && sh ./build.sh >/dev/null 2>&1); then
+    _zip=$(ls "$PROJECT_ROOT"/dist/*.zip 2>/dev/null | head -1)
+    _mode=$(zipinfo "$_zip" webroot-portal/cgi-bin/register 2>/dev/null | awk '{print $1}')
+    case "$_mode" in
+        -rwxr-xr-x) pass "the packaged CGI entry point is executable" ;;
+        *) fail "the packaged CGI entry point is not executable (mode: ${_mode:-unknown})" ;;
+    esac
 else
-    fail "the CGI entry point is not executable"
+    fail "packaged build failed, cannot verify CGI exec bit"
 fi
 assert_not_contains "$(cat "$PROJECT_ROOT/webroot-portal/cgi-bin/register" 2>/dev/null)" 'REMOTE_ADDR}' "the CGI never trusts the address as the identity"
 
