@@ -36,6 +36,44 @@ set_police() {
 set_link() { printf '%s %s\n' "$1" "$2" > "$FIXTURE/linkstats.wlan1"; }
 set_upstream() { printf '%s\n' "$1" > "$TC_STATE/qdiscstats.wlan0"; }
 probe_value() { sed -n "s/^$1=//p" "$D/offload.probe" 2>/dev/null | sed -n '1p'; }
+
+# --- probe window synchronization -------------------------------------------
+# The probe takes its first counter samples, then calls its sleeper for the
+# window, then takes the second samples. The old writer used a fixed
+# "sleep 1" racing the probe startup: on a slow or loaded host the first
+# samples landed after the writer had already changed the counters, the two
+# samples matched and the verdict came out "idle" (88/59 on a cloud run vs
+# 147/0 elsewhere, same commit). The sleeper is now a wrapper that touches a
+# signal file after the first samples, so the writer changes the counters
+# exactly inside the window, with no timing assumption about startup.
+PROBE_STARTED="$TMP/probe.started"
+export PROBE_STARTED
+cat > "$BIN/probe-sleeper" <<'SH'
+#!/bin/sh
+: > "$PROBE_STARTED" 2>/dev/null || true
+exec sleep "${1:-1}"
+SH
+chmod 0755 "$BIN/probe-sleeper"
+SCGKEG_SLEEP="$BIN/probe-sleeper"
+export SCGKEG_SLEEP
+
+# probe_writer 'cmds': apply cmds once the probe has taken its first samples.
+probe_writer() {
+    rm -f "$PROBE_STARTED"
+    ( while [ ! -f "$PROBE_STARTED" ]; do sleep 0.05; done
+      eval "$1" ) &
+}
+
+# Multi-line writer for the per-protocol IPv6 counter rows.
+probe_writer_ipv6() {
+    rm -f "$PROBE_STARTED"
+    ( while [ ! -f "$PROBE_STARTED" ]; do sleep 0.05; done
+      printf '999 ip 100000 67 0
+999 ipv6 800000 533 0
+' > "$TC_STATE/ingressfilterstats.wlan1"
+      set_link 0 1000000; set_upstream 420000 ) &
+}
+
 probe_soc_run() { SCGKEG_GETPROP="$BIN/getprop-soc" run_script datapath_probe.sh "$@"; }
 
 # --- nothing to probe -------------------------------------------------------
@@ -78,7 +116,7 @@ assert_eq "$(probe_value signature)" \
 # enforced: police 900000 of interface 1000000 (90%).
 set_police 999 0 0; set_link 0 0; set_upstream 0
 adds_before=$(grep -c -E 'filter (add|del)|qdisc (add|del)' "$TC_STATE/calls" 2>/dev/null || true)
-( sleep 1; set_police 999 900000 10; set_link 0 1000000; set_upstream 420000 ) &
+probe_writer 'set_police 999 900000 10; set_link 0 1000000; set_upstream 420000'
 out=$(probe_soc_run probe 999 2 2>&1); rc=$?; wait
 assert_eq "$rc" "0" "enforced: probe exits 0"
 assert_contains "$out" "Upload probe: enforced" "enforced: verdict printed"
@@ -105,7 +143,7 @@ assert_eq "$adds_after" "$adds_before" "probe installs nothing: no filter/qdisc 
 # enforced + rate-limited: same 90% fraction but D=600 of 600 seen
 # packets (every seen packet dropped) — the police is actively limiting.
 set_police 999 0 0; set_link 0 0; set_upstream 0
-( sleep 1; set_police 999 900000 600 600; set_link 0 1000000; set_upstream 420000 ) &
+probe_writer 'set_police 999 900000 600 600; set_link 0 1000000; set_upstream 420000'
 out=$(probe_soc_run probe 999 2 2>&1); rc=$?; wait
 assert_eq "$rc" "0" "enforced rate-limited: probe exits 0"
 assert_eq "$(probe_value verdict)" "enforced" "enforced rate-limited: state verdict"
@@ -117,7 +155,7 @@ assert_eq "$(probe_value fraction_percent)" "90" "enforced rate-limited: fractio
 # (1950), not seen + dropped (2050): D x 20 = 2000 >= 1950 but < 2050.
 # This pins the Branch S handled count against double-counting drops.
 set_police 999 0 0; set_link 0 0; set_upstream 0
-( sleep 1; set_police 999 900000 1950 100; set_link 0 1000000; set_upstream 420000) &
+probe_writer 'set_police 999 900000 1950 100; set_link 0 1000000; set_upstream 420000'
 out=$(probe_soc_run probe 999 2 2>&1); rc=$?; wait
 assert_eq "$rc" "0" "limiting boundary: probe exits 0"
 assert_eq "$(probe_value verdict)" "enforced" "limiting boundary: state verdict"
@@ -133,7 +171,7 @@ grep 'protocol ip pref 999' "$TC_STATE/ingressfilters.wlan1.bak" > "$TC_STATE/in
 cat "$TC_STATE/ingressfilters.wlan1.dup" >> "$TC_STATE/ingressfilters.wlan1"
 rm -f "$TC_STATE/ingressfilters.wlan1.dup"
 set_police 999 0 0; set_link 0 0; set_upstream 0
-( sleep 1; set_police 999 450000 0; set_link 0 1000000; set_upstream 420000) &
+probe_writer 'set_police 999 450000 0; set_link 0 1000000; set_upstream 420000'
 out=$(probe_soc_run probe 999 2 2>&1); rc=$?; wait
 assert_eq "$rc" "0" "aggregate sample: probe exits 0"
 assert_eq "$(probe_value verdict)" "enforced" "aggregate sample: state verdict"
@@ -145,7 +183,7 @@ assert_eq "$(probe_value fraction_percent)" "90" "aggregate sample: fraction rec
 mv "$TC_STATE/ingressfilters.wlan1.bak" "$TC_STATE/ingressfilters.wlan1"
 # bypassed: police 100000 of interface 1000000 (10%).
 set_police 999 0 0; set_link 0 0; set_upstream 0
-( sleep 1; set_police 999 100000 500; set_link 0 1000000; set_upstream 420000 ) &
+probe_writer 'set_police 999 100000 500; set_link 0 1000000; set_upstream 420000'
 out=$(run_script datapath_probe.sh probe 999 2 2>&1); rc=$?; wait
 assert_eq "$rc" "1" "bypassed: probe exits 1"
 assert_contains "$out" "Upload probe: bypassed" "bypassed: verdict printed"
@@ -155,7 +193,7 @@ assert_eq "$(probe_value fraction_percent)" "10" "bypassed: fraction recorded"
 
 # partial: police 600000 of interface 1000000 (60%).
 set_police 999 0 0; set_link 0 0; set_upstream 0
-( sleep 1; set_police 999 600000 50; set_link 0 1000000; set_upstream 420000 ) &
+probe_writer 'set_police 999 600000 50; set_link 0 1000000; set_upstream 420000'
 out=$(run_script datapath_probe.sh probe 999 2 2>&1); rc=$?; wait
 assert_eq "$rc" "1" "partial: probe exits 1"
 assert_contains "$out" "Upload probe: partial" "partial: verdict printed"
@@ -165,12 +203,12 @@ assert_eq "$(probe_value fraction_percent)" "60" "partial: fraction recorded"
 
 # Boundaries: exactly 80% is enforced, exactly 50% is partial.
 set_police 999 0 0; set_link 0 0; set_upstream 0
-( sleep 1; set_police 999 800000 0; set_link 0 1000000 ) &
+probe_writer 'set_police 999 800000 0; set_link 0 1000000'
 out=$(run_script datapath_probe.sh probe 999 2 2>&1); rc=$?; wait
 assert_eq "$rc" "0" "exactly 80%: enforced"
 assert_eq "$(probe_value verdict)" "enforced" "exactly 80%: state verdict"
 set_police 999 0 0; set_link 0 0
-( sleep 1; set_police 999 500000 0; set_link 0 1000000 ) &
+probe_writer 'set_police 999 500000 0; set_link 0 1000000'
 out=$(run_script datapath_probe.sh probe 999 2 2>&1); rc=$?; wait
 assert_eq "$rc" "1" "exactly 50%: not enforced"
 assert_eq "$(probe_value verdict)" "partial" "exactly 50%: partial, not bypassed"
@@ -179,7 +217,7 @@ assert_eq "$(probe_value verdict)" "partial" "exactly 50%: partial, not bypassed
 # D=108, P=1524 — under Branch S the police is limiting (D is 7.1% of
 # the 1524 seen packets), so the reason is rate-limited.
 set_police 999 0 0; set_link 0 0; set_upstream 0
-( sleep 1; set_police 999 637238 1524 108; set_link 0 637829; set_upstream 0 ) &
+probe_writer 'set_police 999 637238 1524 108; set_link 0 637829; set_upstream 0'
 out=$(run_script datapath_probe.sh probe 999 2 2>&1); rc=$?; wait
 assert_eq "$rc" "0" "diag window: probe exits 0"
 assert_eq "$(probe_value verdict)" "enforced" "diag window: state verdict"
@@ -188,7 +226,7 @@ assert_eq "$(probe_value fraction_percent)" "99" "diag window: fraction recorded
 # --- robustness --------------------------------------------------------------
 # Counter reset mid-window: the writer lowers the counters at 1 s.
 set_police 999 500000 5; set_link 0 500000
-( sleep 1; set_police 999 100 0; set_link 0 100 ) &
+probe_writer 'set_police 999 100 0; set_link 0 100'
 out=$(run_script datapath_probe.sh probe 999 2 2>&1); rc=$?; wait
 assert_eq "$rc" "2" "counter reset: probe exits 2"
 assert_contains "$out" "inconclusive" "counter reset: inconclusive, not a verdict"
@@ -223,7 +261,7 @@ assert_eq "$(probe_value verdict)" "inconclusive" "no police: state verdict"
 printf 'filter parent ffff: protocol ip pref 1 u32 match u32 0x0 0x0 police rate 256Kbit burst 3000b drop flowid :1\n' \
     >> "$TC_STATE/ingressfilters.wlan1"
 set_police 1 0 0; set_link 0 0
-( sleep 1; set_police 1 900000 0; set_link 0 1000000 ) &
+probe_writer 'set_police 1 900000 0; set_link 0 1000000'
 out=$(run_script datapath_probe.sh probe 1 2 2>&1); rc=$?; wait
 assert_eq "$rc" "0" "pref 1: enforced when the pref-1 police sees the traffic"
 assert_eq "$(probe_value verdict)" "enforced" "pref 1: state verdict"
@@ -237,7 +275,7 @@ assert_eq "$(sh -c '. "$0/scripts/common.sh" >/dev/null 2>&1; scgkeg_probe_signa
 # with no command-line pref, the file wins over the 999 default.
 printf 'PREF=1\n' > "$D/offload.pref"
 set_police 1 0 0; set_link 0 0
-( sleep 1; set_police 1 100000 0; set_link 0 1000000 ) &
+probe_writer 'set_police 1 100000 0; set_link 0 1000000'
 out=$(SCGKEG_PROBE_WINDOW=2 run_script datapath_probe.sh probe 2>&1); rc=$?; wait
 assert_eq "$rc" "1" "offload.pref: probe exits 1 for a bypassed pref-1 police"
 assert_eq "$(probe_value pref)" "1" "offload.pref: pref read from state"
@@ -247,7 +285,7 @@ rm -f "$D/offload.pref"
 # No upstream counters: C is unavailable, the verdict still comes from A/B.
 rm -f "$TC_STATE/qdiscstats.wlan0"
 set_police 999 0 0; set_link 0 0
-( sleep 1; set_police 999 900000 0; set_link 0 1000000 ) &
+probe_writer 'set_police 999 900000 0; set_link 0 1000000'
 out=$(run_script datapath_probe.sh probe 999 2 2>&1); rc=$?; wait
 assert_eq "$rc" "0" "no upstream counters: verdict still computed"
 assert_eq "$(probe_value verdict)" "enforced" "no upstream counters: state verdict"
@@ -264,7 +302,7 @@ assert_contains "$out" "Upstream egress: unavailable" "no upstream counters: say
 printf '192.168.43.5|aa:bb:cc:dd:ee:01|REACHABLE|wlan1|ipv4\n2001:db8::5|aa:bb:cc:dd:ee:01|REACHABLE|wlan1|ipv6\n' > "$D/clients.snapshot"
 printf '999 ip 0 0 0\n999 ipv6 0 0 0\n' > "$TC_STATE/ingressfilterstats.wlan1"
 set_link 0 0; set_upstream 0
-( sleep 1; printf '999 ip 100000 67 0\n999 ipv6 800000 533 0\n' > "$TC_STATE/ingressfilterstats.wlan1"; set_link 0 1000000; set_upstream 420000 ) &
+probe_writer_ipv6
 out=$(run_script datapath_probe.sh probe 999 2 2>&1); rc=$?; wait
 assert_eq "$rc" "0" "IPv6 node present: probe exits 0"
 assert_eq "$(probe_value verdict)" "enforced" "IPv6 node present: aggregated IPv4+IPv6 Sent is enforced"
@@ -279,7 +317,7 @@ grep -v 'protocol ipv6' "$TC_STATE/ingressfilters.wlan1.bak" > "$TC_STATE/ingres
 printf '192.168.43.5|aa:bb:cc:dd:ee:01|REACHABLE|wlan1|ipv4\n2001:db8::5|aa:bb:cc:dd:ee:01|REACHABLE|wlan1|ipv6\n' \
     > "$D/clients.snapshot"
 set_police 999 0 0; set_link 0 0
-( sleep 1; set_police 999 900000 0; set_link 0 1000000 ) &
+probe_writer 'set_police 999 900000 0; set_link 0 1000000'
 out=$(run_script datapath_probe.sh probe 999 2 2>&1); rc=$?; wait
 assert_eq "$rc" "0" "IPv6 client: verdict still computed"
 assert_eq "$(probe_value ipv6_caveat)" "1" "IPv6 client: caveat recorded"
@@ -290,7 +328,7 @@ assert_contains "$out" "police matches IPv4 only" "IPv6 client: caveat printed"
 printf '192.168.43.5|aa:bb:cc:dd:ee:01|REACHABLE|wlan1|ipv4\n2001:db8::5|aa:bb:cc:dd:ee:01|REACHABLE|wlan1|ipv6\n' \
     > "$D/clients.snapshot"
 set_police 999 0 0; set_link 0 0; set_upstream 0
-( sleep 1; set_police 999 100000 500; set_link 0 1000000; set_upstream 420000 ) &
+probe_writer 'set_police 999 100000 500; set_link 0 1000000; set_upstream 420000'
 out=$(run_script datapath_probe.sh probe 999 2 2>&1); rc=$?; wait
 assert_eq "$rc" "1" "IPv6 guard: probe exits 1"
 assert_eq "$(probe_value verdict)" "partial" "IPv6 guard: bypassed numbers are partial with an IPv6 client and no IPv6 node"
@@ -300,7 +338,7 @@ mv "$TC_STATE/ingressfilters.wlan1.bak" "$TC_STATE/ingressfilters.wlan1"
 
 # --- doctor delegation --------------------------------------------------------
 set_police 999 0 0; set_link 0 0
-( sleep 1; set_police 999 900000 0; set_link 0 1000000 ) &
+probe_writer 'set_police 999 900000 0; set_link 0 1000000'
 out=$(run_script doctor.sh probe-upload 999 2 2>&1); rc=$?; wait
 assert_eq "$rc" "0" "doctor probe-upload: exit code follows the verdict"
 assert_contains "$out" "Upload probe: enforced" "doctor probe-upload: verdict printed"
@@ -358,7 +396,7 @@ dprio=$(sed -n '1s/^[^|]*|[^|]*|\([^|]*\)|.*/\1/p' "$D/qos.devices.up")
 
 # Limiting: traffic moved and packets were dropped.
 set_police "$dprio" 0 0 0; set_link 0 0
-( sleep 1; set_police "$dprio" 900000 300 50 ) &
+probe_writer 'set_police "$dprio" 900000 300 50'
 out=$(run_script datapath_probe.sh probe "" 2 2>&1); rc=$?; wait
 assert_eq "$rc" "0" "per-device limiting: probe exits 0"
 assert_contains "$out" "Per-device upload probe" "per-device limiting: report named"
@@ -369,7 +407,7 @@ assert_not_contains "$(cat "$D/offload.probe" 2>/dev/null)" "verdict=enforced" "
 
 # Not limiting: traffic moved, no drops.
 set_police "$dprio" 0 0 0; set_link 0 0
-( sleep 1; set_police "$dprio" 900000 300 0 ) &
+probe_writer 'set_police "$dprio" 900000 300 0'
 out=$(run_script datapath_probe.sh probe "" 2 2>&1); rc=$?; wait
 assert_eq "$rc" "0" "per-device not-limiting: probe exits 0"
 assert_contains "$out" "traffic flowing and no drops" "per-device not-limiting: says so"
