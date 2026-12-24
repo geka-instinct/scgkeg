@@ -534,6 +534,15 @@ button, input, select { transition: border-color 120ms ease, background-color 12
  * page stays offline, small and cheap on low-end WebViews.
  * ========================================================================== */
 
+:root {
+  --radius: 20px;
+  --radius-sm: 12px;
+  --shadow: 0 22px 46px -30px var(--glass-shadow), inset 0 1px 0 0 var(--sheen);
+}
+html[data-effects="reduced"] {
+  --shadow: 0 10px 22px -16px var(--glass-shadow), inset 0 1px 0 0 var(--sheen);
+}
+
 body {
   background:
     radial-gradient(760px 440px at 6% -8%, var(--ambient-a), transparent 62%),
