@@ -12,9 +12,9 @@
 
 ### Fixed
 
-- **Diagnostic export redacts portal registration data.** Registration names and cookie IDs are scrubbed from the whole bundle as the last step, using literal replacement; the portal log records registrations by MAC only. If the scrub fails, no bundle is written.
+- **Diagnostic export redacts portal registration data.** Registration names and cookie IDs are scrubbed from the whole bundle as the last step, using literal replacement for the current registry plus in-place redaction of older log lines: deleted clients, renamed old names, one-character names, delimiter-shaped names (`) on `, `);`, `) cookie=`) and `cookie=` values are redacted in full; the portal log records registrations by MAC only. If the scrub fails, no bundle is written.
 
-- **The doctor's file-mode check no longer misses packaged scripts.** `check_file_modes` walks the same globs the build packages at 0755 and boot repair enforces, covering `portal.sh`, `webui_status.sh`, `versioncode.sh`, `tests/mocks/iptables` and both portal CGIs; a register CGI stripped to 644 is now reported instead of passing clean.
+- **The doctor's file-mode check no longer misses packaged scripts.** `check_file_modes` walks the same globs the build packages at 0755 and boot repair enforces, covering `portal.sh`, `webui_status.sh`, `versioncode.sh`, `tests/mocks/iptables` and both portal CGIs; a register CGI stripped to 644 is now reported instead of passing clean. A mode that cannot be read fails the check (executable and state paths) instead of being skipped with a warning.
 
 ## v1.5.1 (2026-12-24)
 
