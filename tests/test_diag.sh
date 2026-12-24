@@ -186,9 +186,9 @@ grep -q 'diag_export.sh' "$PROJECT_ROOT/action.sh" \
 grep -q 'exportDiagnostics' "$PROJECT_ROOT/webroot/js/api.js" \
     && pass "the WebUI API exposes the export" \
     || fail "api.js has no export"
-grep -q 'id="exportDiag"' "$PROJECT_ROOT/webroot/index.html" \
+grep -q 't("diag.export")' "$PROJECT_ROOT/webroot/js/pages/diagnostics.js" \
     && pass "the WebUI has an export button" \
-    || fail "index.html has no export button"
+    || fail "the diagnostics page has no export button"
 grep -q 'diag_export.sh' "$PROJECT_ROOT/webroot/js/api.js" \
     && pass "the export script is on the WebUI allow-list" \
     || fail "the export script is not allowed by the WebUI runner"

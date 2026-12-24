@@ -7,7 +7,7 @@
 // Each fixture installs a fake globalThis.ksu that emulates one manager's
 // exec() return shape; a tiny shell emulator answers exactly the command
 // shapes the WebUI issues.
-import { copyFileSync, cpSync, mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, mkdtempSync, rmSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -304,179 +304,159 @@ try {
   rmSync(work, { recursive: true, force: true });
 }
 
-// --- 9. Dashboard health gating (supervisor liveness) ---
-// serviceHealthState is pure: it only reads the QoS status text, so it can
-// be tested without a bridge. ui.js ends in a top-level init() call, so it
-// is imported from a scratch copy with its imports rewritten and a stubbed
-// document; init() then runs against the stub and its bridge calls fail
-// quietly into the "Bridge error" path.
-resetBridgeState();
+// --- 9. WebUI v2 helpers and module structure ---------------------------
+// v2 splits the page into modules: pure helpers in webroot/js/core/format.js,
+// one module per screen under webroot/js/pages/, and ui.js as the shell that
+// routes to them. The helpers are imported directly; the structure the shell
+// relies on is read from the module sources.
 {
-  const uiWork = mkdtempSync(join(tmpdir(), "scgkeg-ui-"));
+  const fmtWork = mkdtempSync(join(tmpdir(), "scgkeg-format-"));
   try {
-    // The controller imports api.js, charts.js and i18n.js, and i18n.js
-    // imports the two dictionaries. Copy the whole js directory and declare
-    // it a module package rather than rewriting each import by hand: a new
-    // import in ui.js must not need a matching line here.
-    cpSync(join(projectRoot, "webroot/js"), join(uiWork, "js"), { recursive: true });
-    writeFileSync(join(uiWork, "package.json"), JSON.stringify({ type: "module" }));
-    const uiSource = readFileSync(join(projectRoot, "webroot/js/ui.js"), "utf8");
-    const apiSource = readFileSync(join(projectRoot, "webroot/js/api.js"), "utf8");
-    const jobSource = readFileSync(join(projectRoot, "scripts/webui_job.sh"), "utf8");
-    globalThis.document = { getElementById: () => null, querySelectorAll: () => [], querySelector: () => null };
-    const uiModule = await import(pathToFileURL(join(uiWork, "js/ui.js")).href);
-    // Let init()'s async bridge calls settle against the stub.
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    const { serviceHealthState } = uiModule;
-    // The v2 helpers the new cards depend on. A value that was not measured
-    // is "unknown"; a reading carries its age; the kernel-state line is
-    // parsed into two directions rather than shown as prose.
-    eq(uiModule.orUnknown(""), "unknown", "orUnknown: empty becomes unknown");
-    eq(uiModule.orUnknown("  "), "unknown", "orUnknown: blank becomes unknown");
-    eq(uiModule.orUnknown("in-place"), "in-place", "orUnknown: a measured value passes through");
-    eq(uiModule.orUnknown(0), "0", "orUnknown: a printed zero stays a measurement");
-    eq(uiModule.orUnknown(null), "unknown", "orUnknown: null becomes unknown");
-    eq(uiModule.orUnknown(undefined), "unknown", "orUnknown: undefined becomes unknown");
-    eq(uiModule.ageText(0), "not read yet", "ageText: no reading says so");
-    eq(uiModule.ageText(Date.now()), "read just now", "ageText: a fresh reading says so");
-    contains(uiModule.ageText(Date.now() - 10 * 60 * 1000), "m ago", "ageText: an old reading carries its age");
-    const kernelParsed = uiModule.parseKernelState("kept upload=in-place download=not-in-place");
+    cpSync(join(projectRoot, "webroot/js"), join(fmtWork, "js"), { recursive: true });
+    writeFileSync(join(fmtWork, "package.json"), JSON.stringify({ type: "module" }));
+    // No document is defined in this block, so ui.js does not run its
+    // bootstrap; its module-level exports stay available.
+    const uiModule = await import(pathToFileURL(join(fmtWork, "js/ui.js")).href);
+    const fmt = await import(pathToFileURL(join(fmtWork, "js/core/format.js")).href);
+    const { serviceHealthState } = fmt;
+
+    // The v2 helpers the cards depend on. A value that was not measured is
+    // "unknown"; a reading carries its age; the kernel-state line is parsed
+    // into two directions rather than shown as prose.
+    eq(fmt.orUnknown(""), "unknown", "orUnknown: empty becomes unknown");
+    eq(fmt.orUnknown("  "), "unknown", "orUnknown: blank becomes unknown");
+    eq(fmt.orUnknown("in-place"), "in-place", "orUnknown: a measured value passes through");
+    eq(fmt.orUnknown(0), "0", "orUnknown: a printed zero stays a measurement");
+    eq(fmt.orUnknown(null), "unknown", "orUnknown: null becomes unknown");
+    eq(fmt.orUnknown(undefined), "unknown", "orUnknown: undefined becomes unknown");
+    eq(fmt.ageText(0), "not read yet", "ageText: no reading says so");
+    eq(fmt.ageText(Date.now()), "read just now", "ageText: a fresh reading says so");
+    contains(fmt.ageText(Date.now() - 10 * 60 * 1000), "m ago", "ageText: an old reading carries its age");
+    const kernelParsed = fmt.parseKernelState("kept upload=in-place download=not-in-place");
     eq(kernelParsed.verdict, "kept", "parseKernelState: verdict parsed");
     eq(kernelParsed.upload, "in-place", "parseKernelState: upload direction parsed");
     eq(kernelParsed.download, "not-in-place", "parseKernelState: download direction parsed");
-    eq(uiModule.parseKernelState("").upload, "unknown", "parseKernelState: empty is unknown, not blank");
-    const pageHtml = readFileSync(join(projectRoot, "webroot/index.html"), "utf8");
-    const cssSource = readFileSync(join(projectRoot, "webroot/css/style.css"), "utf8");
-    contains(pageHtml, 'data-i18n="devices.col.quota"', "index.html: the devices table has the quota column the backend sends");
-    contains(pageHtml, 'id="quotaRows"', "index.html: the quotas table exists");
-    contains(pageHtml, 'data-i18n="quotas.col.down"', "index.html: the quota table headers name the allowance columns, not usage");
-    check(!pageHtml.includes("<th>Down used</th>"), "index.html: the quota table does not label the allowance as usage");
-    contains(pageHtml, 'id="kernelUp"', "index.html: the kernel-state card exists");
-    contains(pageHtml, 'id="trafficDeviceRows"', "index.html: the per-device traffic table exists");
-    contains(pageHtml, 'id="envRows"', "index.html: the environment table exists");
-    contains(uiSource, "dataset.label", "ui.js: every table cell carries its column name for the stacked phone layout");
-    check(!/dataset\.label = "/.test(uiSource), "ui.js: column labels come from the table header, not a second hard-coded list");
-    contains(cssSource, "@media (max-width: 640px)", "style.css: the phone layout has its own breakpoint");
-    contains(cssSource, "attr(data-label)", "style.css: the stacked layout names each value from the cell label");
-    contains(cssSource, "grid-template-columns: repeat(3, minmax(0, 1fr))", "style.css: the phone tab bar is a fixed three-column grid, so it wraps in the same place on every tab");
-    contains(uiSource, "quotaCell", "ui.js: the quota field is rendered, not dropped");
-    check(!uiSource.includes("Bridge error"), "ui.js: a failed status read is not reported as a bridge error");
-    contains(uiSource, 'service.unavailable', "ui.js: a failed status read says the status is unavailable");
-    check(!pageHtml.includes("Usage as the backend prints it"), "index.html: raw quota usage is not dumped inside the Quotas tab");
-    check(pageHtml.indexOf('id="rawFold"') < pageHtml.indexOf('id="quotaUsageOut"'), "index.html: raw quota usage lives in the raw fold inside Diagnostics");
-    contains(pageHtml, 'id="quotaUsageSubset"', "index.html: the page can say how many quotas of how many are shown");
-    contains(pageHtml, 'id="quotaUsageMore"', "index.html: the rest of the usage is one button away");
-    contains(uiSource, "QUOTA_USAGE_PAGE", "ui.js: quota usage is read a page at a time, not one call per row silently");
-    eq(uiModule.bytesCell(""), "unknown", "bytesCell: a missing byte count is unknown, not 0 B");
-    eq(uiModule.bytesCell("-"), "unknown", "bytesCell: a dash is not a byte count");
-    eq(uiModule.bytesCell(undefined), "unknown", "bytesCell: an absent field is unknown");
-    contains(uiModule.bytesCell("1048576"), "MiB", "bytesCell: a printed byte count is formatted");
-    eq(uiModule.usageSubsetNote(10, 30), "showing usage for the first 10 of 30 quotas", "usageSubsetNote: a subset says so");
-    eq(uiModule.usageSubsetNote(3, 3), "", "usageSubsetNote: a complete read says nothing extra");
-    eq(uiModule.usageSubsetNote(30, 30), "", "usageSubsetNote: exactly one page is not a subset");
-    eq(uiModule.bytesCell("0"), "0 B", "bytesCell: a real zero is still shown as a zero");
-    check(typeof serviceHealthState === "function", "ui.js exports serviceHealthState");
-
-    // --- the device detail page renders the same record as the list -------
-    contains(uiSource, "export function normalizeDevice", "ui.js builds one device record");
-    check(/deviceRow[\s\S]{0,600}normalizeDevice\(row\)/.test(uiSource),
-      "the device row renders the shared record");
-    check(/function devicePage\(record\)[\s\S]{0,2000}devicePolicyText\(record\)/.test(uiSource),
-      "the device page renders the same record through the same helpers");
-    contains(uiSource, "refreshDeviceDetail", "ui.js refreshes the live half of the device page");
-    // The device page has no pill of its own, so it has to keep its parent
-    // section marked or the bar shows nothing active while it is open.
+    eq(fmt.parseKernelState("").upload, "unknown", "parseKernelState: empty is unknown, not blank");
+    eq(fmt.bytesCell(""), "unknown", "bytesCell: a missing byte count is unknown, not 0 B");
+    eq(fmt.bytesCell("-"), "unknown", "bytesCell: a dash is not a byte count");
+    eq(fmt.bytesCell(undefined), "unknown", "bytesCell: an absent field is unknown");
+    contains(fmt.bytesCell("1048576"), "MiB", "bytesCell: a printed byte count is formatted");
+    eq(fmt.bytesCell("0"), "0 B", "bytesCell: a real zero is still shown as a zero");
+    eq(fmt.usageSubsetNote(10, 30), "showing usage for the first 10 of 30 quotas", "usageSubsetNote: a subset says so");
+    eq(fmt.usageSubsetNote(3, 3), "", "usageSubsetNote: a complete read says nothing extra");
+    eq(fmt.usageSubsetNote(30, 30), "", "usageSubsetNote: exactly one page is not a subset");
+    check(typeof serviceHealthState === "function", "core/format.js exports serviceHealthState");
+    eq(uiModule.serviceHealthState, serviceHealthState, "ui.js re-exports serviceHealthState");
     check(typeof uiModule.tabForSection === "function", "ui.js exposes the section-to-tab mapping");
     eq(uiModule.tabForSection("device"), "devices", "the device page keeps the Devices tab marked");
     eq(uiModule.tabForSection("devices"), "devices", "the devices tab maps to itself");
     eq(uiModule.tabForSection("raw"), "raw", "every other section maps to its own tab");
-    contains(uiSource, 'detailField("device.fields.uploadLimit", "")',
-      "the upload limit value slot is left empty rather than holding a sentence");
-    contains(uiSource, "uploadFact", "the reason the upload limit is empty is a note under the field");
-    contains(pageHtml, 'id="deviceBody"', "index.html has the device detail section");
-    contains(pageHtml, 'id="deviceBack"', "the device page can go back to the list");
-    // --- the safe reads the scripts already had ---------------------------
+
+    const pageHtml = readFileSync(join(projectRoot, "webroot/index.html"), "utf8");
+    const cssSource = readFileSync(join(projectRoot, "webroot/css/style.css"), "utf8");
+    const uiSource = readFileSync(join(projectRoot, "webroot/js/ui.js"), "utf8");
+    const apiSource = readFileSync(join(projectRoot, "webroot/js/api.js"), "utf8");
+    const jobSource = readFileSync(join(projectRoot, "scripts/webui_job.sh"), "utf8");
+    const readSource = rel => readFileSync(join(projectRoot, "webroot/js", rel), "utf8");
+    const formatSource = readSource("core/format.js");
+    const deviceSource = readSource("pages/device.js");
+    const devicesSource = readSource("pages/devices.js");
+    const quotasSource = readSource("pages/quotas.js");
+    const portalSource = readSource("pages/portal.js");
+    const diagSource = readSource("pages/diagnostics.js");
+    const bandwidthSource = readSource("pages/bandwidth.js");
+    const timersSource = readSource("pages/timers.js");
+    const displaySource = readSource("pages/display.js");
+    const allPages = [deviceSource, devicesSource, quotasSource, portalSource, diagSource, bandwidthSource, timersSource, displaySource].join("\n");
+
+    // --- shell markup and stylesheet --------------------------------------
+    for (const id of ["connChip", "jobbar", "main", "lastUpdated", "moreBtn", "moreSheet", "notice"]) {
+      contains(pageHtml, 'id="' + id + '"', "index.html carries the " + id + " element");
+    }
+    check(!pageHtml.includes('id="bridgeInfo"'), "the old bridgeInfo element is gone from index.html");
+    for (const nav of ["overview", "devices", "portal", "traffic"]) {
+      contains(pageHtml, 'data-nav="' + nav + '"', "the tab bar has the " + nav + " tab");
+    }
+    contains(pageHtml, 'id="moreGrid"', "the More sheet lists the secondary pages");
+    contains(pageHtml, 'data-i18n="common.loading"', "index.html routes its text through keys");
+    check(/\.tabbar\s*\{[^}]*grid-template-columns:\s*repeat\(5,\s*minmax\(0,\s*1fr\)\)/.test(cssSource),
+      "the phone tab bar is a fixed five-column grid");
+    check(/@media \(min-width: 720px\)/.test(cssSource), "style.css widens the layout for tablets and desktops");
+
+    // --- one module per screen --------------------------------------------
+    const pagesDir = join(projectRoot, "webroot/js/pages");
+    const pageFiles = readdirSync(pagesDir).filter(name => name.endsWith(".js"));
+    eq(pageFiles.length, 11, "there are eleven page modules");
+    for (const id of ["overview", "devices", "device", "portal", "quotas", "traffic", "bandwidth", "timers", "settings", "display", "diagnostics"]) {
+      check(pageFiles.includes(id + ".js"), "pages/" + id + ".js exists");
+    }
+    check(!/\$\(\s*"failOpenButton"\s*\)\??\.addEventListener\(\s*"click",\s*async/.test(allPages),
+      "the fail-open button does not dispatch the job itself");
+
+    // --- the devices list and the device page share one record ------------
+    contains(devicesSource, "normalizeDevice", "the devices page builds the shared record");
+    contains(devicesSource, "devicePolicyText(record)", "the device row renders the shared record");
+    contains(deviceSource, "normalizeDevice", "the device page builds the shared record");
+    contains(deviceSource, "devicePolicyText(record)", "the device page renders the shared record through the same helpers");
+    contains(deviceSource, "updateLive", "the device page refreshes the live half of its data");
+    contains(deviceSource, 't("common.dash")', "the upload limit slot shows a dash rather than a sentence");
+    contains(deviceSource, 't("device.uploadNote")', "the device page explains the upload limit in a note under the card");
+    check(!/device\.fields\.uploadLimit", record\.policy/.test(deviceSource),
+      "the device page never fills the upload limit with the download policy");
+    contains(deviceSource, "api.quotaActiveRate(record.mac)", "the device page reads the quota rate in force");
+    contains(deviceSource, 'runJob(t("job.settingQuota"), "quotas.sh"', "quota set goes out as a job, not a read");
+    contains(deviceSource, 'runJob(t("job.grantingQuota"), "quotas.sh"', "quota grant goes out as a job");
+    contains(deviceSource, 'runJob(t("job.clearingQuota"), "quotas.sh"', "quota clear goes out as a job");
+    contains(deviceSource, 'runJob(t("job.cancellingTimer"), "timers.sh", ["cancel", record.ip])',
+      "the device page can cancel that device's timer");
+    contains(bandwidthSource, 'runJob(t("job.cancellingGlobalTimer"), "timers.sh", ["cancel", "global"])',
+      "the bandwidth page can cancel the global timer");
+    contains(timersSource, 'runJob(t("job.cancellingTimer"), "timers.sh", ["cancel", key])',
+      "the timers page can cancel any timer");
+
+    // --- quotas -----------------------------------------------------------
+    contains(quotasSource, 'enumLabel("quotas.period"', "the quotas table sends the period column through the word lookup");
+    contains(quotasSource, 'enumLabel("quotas.action"', "the quotas table sends the action column through the word lookup");
+    contains(quotasSource, "quotas.col.down", "the quota table headers name the allowance columns, not usage");
+    check(!pageHtml.includes("<th>Down used</th>"), "the quota table does not label the allowance as usage");
+    contains(quotasSource, "usageSubsetNote", "the quotas page says when usage is only a subset");
+
+    // --- portal -----------------------------------------------------------
+    contains(portalSource, 'api.setSetting("portal"', "the portal switch writes the portal setting");
+    contains(portalSource, "portal.switchOn", "the portal switch label comes from the dictionary");
+
+    // --- diagnostics ------------------------------------------------------
+    for (const id of ["read.hotspotExplain", "read.hotspotStatus", "read.deviceStatus", "read.counters", "read.datapathProbe"]) {
+      contains(diagSource, '"' + id + '"', "diagnostics wires the " + id + " read");
+    }
+    contains(diagSource, 'runJob(t("job.failingOpen"), "qos_engine.sh", ["fail-open"])',
+      "fail-open is dispatched from the confirm handler");
+    contains(diagSource, "failOpenDialog.hidden = false", "the button opens the dialog");
+    contains(diagSource, 'querySelector(".btn.ghost")', "cancel is found to take focus in the fail-open dialog");
+    for (const verb of ["cleanup", "emergency-cleanup", "rollback-sweep", "prune", "init", "repair", "migrate"]) {
+      contains(diagSource, '"' + verb + '"', "the maintenance list carries " + verb);
+    }
+    contains(diagSource, "navigator.clipboard.writeText", "the maintenance command can be copied");
+    check(!/runJob\([^)]*"(cleanup|emergency-cleanup|rollback-sweep|prune|init|repair|migrate)"/.test(diagSource),
+      "no maintenance verb is ever dispatched from the page");
+    check(!/api\.(runStatus|job)\([^)]*"(cleanup|emergency-cleanup|rollback-sweep|prune|repair|migrate)"/.test(diagSource),
+      "no maintenance verb is run as a read either");
+    check(!/runJob\([^)]*datapath_probe/.test(diagSource), "the probe report is a read, never dispatched as a job");
+
+    // --- api.js surface ---------------------------------------------------
     for (const method of ["hotspotExplain", "hotspotStatus", "deviceManagerStatus",
       "datapathProbeReport", "quotaStatus", "quotaActiveRate", "quotaBaseRate", "analyticsDeviceWeekly"]) {
-      contains(apiSource, `async ${method}(`, `api.js exposes the ${method} read`);
+      contains(apiSource, "async " + method + "(", "api.js exposes the " + method + " read");
     }
     contains(apiSource, '"datapath_probe.sh"', "the probe report is on the read allowlist");
-    // Every section the bundle emits has a consumer in api.js. A section that
-    // is built and never read costs three root execs on every page load and
-    // nothing in the page looks wrong, because the tab that needs the data
-    // issues its own call and renders fine. So the pairing is asserted from the
-    // two files instead of being left to review.
     const statusScript = readFileSync(join(projectRoot, "scripts/webui_status.sh"), "utf8");
     const emitted = [...statusScript.matchAll(/^emit ([a-z0-9-]+) /gm)].map(match => match[1]);
     const handledByStartup = new Set(["meta", "settings"]);
     const orphaned = emitted.filter(name => !handledByStartup.has(name)
-      && !new RegExp(`take(?:Section|Run|RunStatus)\\("${name}"\\)`).test(apiSource));
+      && !new RegExp("take(?:Section|Run|RunStatus)\\(\"" + name + "\"\\)").test(apiSource));
     check(emitted.length >= 8, "webui_status.sh emits its sections", emitted.join(" "));
-    check(orphaned.length === 0,
-      "every section the bundle emits is read by api.js", `orphaned: ${orphaned.join(" ")}`);
+    check(orphaned.length === 0, "every section the bundle emits is read by api.js", "orphaned: " + orphaned.join(" "));
     contains(apiSource, 'takeSection("portal")', "the portal section has a consumer, not just a builder");
-    // The portal is off by default, so the panel has to carry the control that
-    // turns it on. Without it the only way in is a shell command, and "off by
-    // default" turns into "off forever" for anyone who does not read docs.
-    contains(pageHtml, 'id="portalToggle"', "the portal tab carries the switch that turns the gate on");
-    contains(uiSource, 'api.setSetting("portal"', "the switch writes the portal setting");
-    contains(uiSource, 'function togglePortal(', "the switch has its own handler");
-    contains(uiSource, 'portal.switchOn', "the switch label comes from the dictionary");
-    contains(pageHtml, 'id="readOut"', "index.html has the safe-read output pane");
-    for (const id of ["readHotspotExplain", "readHotspotStatus", "readDeviceStatus", "readCounters", "readDatapathProbe"]) {
-      contains(uiSource, `["${id}"`, `ui.js wires the ${id} button`);
-    }
-    contains(uiSource, "api.quotaActiveRate(record.mac)", "the device page reads the quota rate in force");
-    check(!/runJob\([^)]*datapath_probe/.test(uiSource),
-      "the probe report is a read, never dispatched as a job");
-
-    // --- the raw output lives in Diagnostics now --------------------------
-    check(!/data-tab="raw"/.test(pageHtml), "the Raw tab is gone from the bar");
-    contains(pageHtml, 'id="rawFold"', "the raw output survives as a fold in Diagnostics");
-    contains(pageHtml, 'id="capsOut"', "the raw capabilities block is still there");
-    contains(pageHtml, 'id="quotaUsageOut"', "the raw quota usage line is still there");
-    contains(uiSource, '$("failOpenCancel")?.focus()', "cancel takes focus in the fail-open dialog");
-
-    // --- fail open asks before it runs ------------------------------------
-    contains(pageHtml, 'id="failOpenDialog"', "index.html carries the fail-open dialog");
-    contains(pageHtml, 'id="failOpenButton"', "index.html carries the fail-open button");
-    check(!/\$\("failOpenButton"\)\?\.addEventListener\("click", async/.test(uiSource),
-      "the fail-open button does not dispatch the job itself");
-    contains(uiSource, 'runJob(t("job.failingOpen"), "qos_engine.sh", ["fail-open"])',
-      "fail-open is dispatched from the confirm handler");
-    contains(uiSource, 'failOpenDialog.hidden = false', "the button opens the dialog");
-
-    // --- timer cancel, and one age on the device page ---------------------
-    contains(uiSource, 'runJob(t("job.cancellingTimer"), "timers.sh", ["cancel", record.ip])',
-      "the device page can cancel that device's timer");
-    contains(uiSource, 'runJob(t("job.cancellingGlobalTimer"), "timers.sh", ["cancel", "global"])',
-      "the dashboard can cancel the global timer");
-    contains(pageHtml, 'id="cancelGlobalTimer"', "the global timer cancel is in the page");
-    // The re-read and its MAC match are covered behaviourally in section 11b.
-    // A grep for the call passes whether or not the code acts on the answer,
-    // which is how a stale identity survived a green suite once already.
-
-    // --- maintenance is printed, never dispatched -------------------------
-    contains(pageHtml, 'id="maintenanceList"', "index.html has the maintenance list");
-    for (const verb of ["cleanup", "emergency-cleanup", "rollback-sweep", "prune", "init", "repair", "migrate"]) {
-      contains(uiSource, `"${verb}"`, `the maintenance list carries ${verb}`);
-    }
-    contains(uiSource, "navigator.clipboard.writeText", "the maintenance command can be copied");
-    check(!/runJob\([^)]*"(cleanup|emergency-cleanup|rollback-sweep|prune|init|repair|migrate)"/.test(uiSource),
-      "no maintenance verb is ever dispatched from the page");
-    check(!/api\.(runStatus|job)\([^)]*"(cleanup|emergency-cleanup|rollback-sweep|prune|repair|migrate)"/.test(uiSource),
-      "no maintenance verb is run as a read either");
-
-    // --- the weekly per-device read: MAC in the MAC slot -------------------
-    contains(apiSource, '["history", "devices-weekly", assertMAC(mac)]',
-      "the per-device weekly read passes the MAC where the script reads one");
-    contains(apiSource, '["history", "devices-weekly"]',
-      "the all-devices weekly read passes no filter at all");
-    check(!/devices-weekly", String\(n\)/.test(apiSource),
-      "the weekly read never passes a day count where the MAC belongs");
-    check(!/devices-weekly", String\(n\), assertMAC/.test(apiSource),
-      "the weekly read never puts a day count before the MAC");
-    // --- the allowlist and the exports stay tidy --------------------------
     const allowLine = /const ALLOWED_SCRIPTS = new Set\(\[([^\]]*)\]\)/.exec(apiSource);
     check(allowLine !== null, "api.js declares the read allowlist");
     if (allowLine) {
@@ -484,22 +464,20 @@ resetBridgeState();
       eq(scripts.length, new Set(scripts).size, "the read allowlist has no duplicate entry");
       check(scripts.includes('"quotas.sh"'), "quotas.sh is on the read allowlist once");
     }
-    check(!apiSource.includes("export //"),
-      "no export keyword is separated from its function by a comment");
+    contains(apiSource, '["history", "devices-weekly", assertMAC(mac)]',
+      "the per-device weekly read passes the MAC where the script reads one");
+    contains(apiSource, '["history", "devices-weekly"]',
+      "the all-devices weekly read passes no filter at all");
+    check(!/devices-weekly", String\(n\)/.test(apiSource), "the weekly read never passes a day count where the MAC belongs");
+    check(!/devices-weekly", String\(n\), assertMAC/.test(apiSource), "the weekly read never puts a day count before the MAC");
+    check(!apiSource.includes("export //"), "no export keyword is separated from its function by a comment");
     contains(apiSource, "export function assertDirection(", "assertDirection is exported deliberately");
     contains(apiSource, "export function assertInterface(", "assertInterface keeps its export");
-
-    // --- quota actions ship with their allowlist line ---------------------
     contains(jobSource, "quotas.sh", "the job allowlist carries quotas.sh");
-    contains(apiSource, '"quotas.sh"', "the client read allowlist carries quotas.sh");
-    contains(uiSource, 'runJob(t("job.settingQuota"), "quotas.sh"', "quota set goes out as a job, not a read");
-    contains(uiSource, 'runJob(t("job.grantingQuota"), "quotas.sh"', "quota grant goes out as a job");
-    contains(uiSource, 'runJob(t("job.clearingQuota"), "quotas.sh"', "quota clear goes out as a job");
-    contains(pageHtml, 'class="read-grid"', "the reads card lays its buttons on one grid");
-    contains(uiSource, 't("device.uploadNotReported")',
-      "the device page says a per-device upload limit is not reported instead of borrowing one");
-    check(!/device\.fields\.uploadLimit", record\.policy/.test(uiSource),
-      "the device page never fills the upload limit with the download policy");
+    check(!uiSource.includes("Bridge error"), "ui.js: a failed status read is not reported as a bridge error");
+    contains(formatSource, "service.health.supervisorStopped", "format.js labels a stopped supervisor through the dictionary");
+    contains(formatSource, 'tc_available === "1"', "format.js gates health on tc_available === 1");
+
     const running = "Interface: wlan0\nMode: devices-only\nSupervisor: running (heartbeat 3s ago)\n";
     const unknown = "Interface: wlan0\nMode: devices-only\nSupervisor: running (heartbeat unknown)\n";
     const justStarted = "Interface: wlan0\nMode: devices-only\nSupervisor: running (heartbeat 0s ago)\n";
@@ -509,10 +487,6 @@ resetBridgeState();
     const noLine = "Interface: wlan0\nMode: devices-only\n";
     const tc1 = { tc_available: "1" };
     const tc0 = { tc_available: "0" };
-    // The verdict is a state code, not a sentence: the label is looked up in
-    // the dictionaries at render time (tests/test_webui_i18n.sh asserts both
-    // languages define service.health.*), so the dot colour and the state
-    // comparison never depend on translated text.
     eq(serviceHealthState("wlan0", tc1, running), "active", "healthy when the supervisor is running");
     eq(serviceHealthState("wlan0", tc1, unknown), "active", "healthy when the heartbeat is unknown but running");
     eq(serviceHealthState("wlan0", tc1, justStarted), "active", "healthy with a 0s-old heartbeat");
@@ -529,66 +503,72 @@ resetBridgeState();
     eq(serviceHealthState("wlan0", tc0, stopped), "needsAttention", "tc beats supervisor when both are bad");
     eq(serviceHealthState("", tc1, stopped), "needsAttention", "no interface beats supervisor");
   } finally {
-    rmSync(uiWork, { recursive: true, force: true });
+    rmSync(fmtWork, { recursive: true, force: true });
   }
 }
 
 // --- 11b. the device page follows its row (behavioural) ----------------
-// Drives the real openDevice / refreshDeviceDetail from ui.js against a fake
-// api. Two things have to hold: the identity half follows a row that changed
-// under the MAC, and a device that dropped off the list takes the notFound
-// path instead of keeping the IP it had when the page opened. The text greps
-// this replaces passed whether or not the code acted on what it read.
+// Drives the real pages/device.js against a fake api, with ui.js replaced by
+// a stub that only carries the notice functions the pages import. Two things
+// have to hold: the identity half follows a row that changed under the MAC,
+// and a device that dropped off the list takes the notFound path instead of
+// keeping the IP it had when the page opened.
 function makeStubDom() {
-  const elements = new Map();
-  const makeElement = tag => ({
-    tagName: String(tag).toUpperCase(),
-    id: "", className: "", textContent: "", value: "", checked: false,
-    disabled: false, hidden: false, placeholder: "", type: "", title: "",
-    children: [], dataset: {}, style: {},
-    classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
-    appendChild(child) { this.children.push(child); return child; },
-    append(...kids) { for (const kid of kids) this.children.push(kid); },
-    replaceChildren(...kids) { this.children = [...kids]; },
-    insertBefore(child) { this.children.push(child); return child; },
-    setAttribute(name, value) { this[name] = value; },
-    getAttribute(name) { return this[name] === undefined ? null : this[name]; },
-    removeAttribute(name) { delete this[name]; },
-    addEventListener() {}, removeEventListener() {},
-    querySelector() { return null; }, querySelectorAll() { return []; },
-    closest() { return null; }, focus() {}, remove() {},
-    getContext: () => ({
-      clearRect() {}, fillRect() {}, beginPath() {}, moveTo() {}, lineTo() {},
-      stroke() {}, fill() {}, fillText() {}, setLineDash() {}, arc() {}, closePath() {},
-      measureText: () => ({ width: 0 }),
-      createLinearGradient: () => ({ addColorStop() {} }),
-      set fillStyle(_) {}, set strokeStyle(_) {}, set lineWidth(_) {},
-      set font(_) {}, set textAlign(_) {}, set textBaseline(_) {}
-    }),
-    getBoundingClientRect: () => ({ width: 320, height: 120, top: 0, left: 0 })
-  });
+  class StubNode {
+    constructor(text) {
+      this.childNodes = [];
+      this.parentNode = null;
+      if (text !== undefined) this.textContent = text;
+    }
+    get firstChild() { return this.childNodes[0] || null; }
+    appendChild(child) {
+      if (child.parentNode) child.parentNode.removeChild(child);
+      child.parentNode = this;
+      this.childNodes.push(child);
+      return child;
+    }
+    removeChild(child) {
+      const at = this.childNodes.indexOf(child);
+      if (at !== -1) { this.childNodes.splice(at, 1); child.parentNode = null; }
+      return child;
+    }
+    append(...kids) {
+      for (const kid of kids) this.appendChild(typeof kid === "string" ? new StubNode(kid) : kid);
+    }
+    replaceChildren(...kids) { this.childNodes = []; this.append(...kids); }
+  }
+  globalThis.Node = StubNode;
+  const makeElement = tag => {
+    const el = new StubNode();
+    Object.assign(el, {
+      tagName: String(tag).toUpperCase(),
+      id: "", className: "", value: "", checked: false, disabled: false, hidden: false,
+      placeholder: "", type: "", title: "", dataset: {}, style: {},
+      classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+      setAttribute(name, value) { this[name] = value; },
+      getAttribute(name) { return this[name] === undefined ? null : this[name]; },
+      removeAttribute(name) { delete this[name]; },
+      addEventListener() {}, removeEventListener() {},
+      querySelector() { return null; }, querySelectorAll() { return []; },
+      closest() { return null; }, focus() {}, remove() {}
+    });
+    return el;
+  };
   const document = {
     documentElement: makeElement("html"),
     body: makeElement("body"),
-    getElementById(id) {
-      if (!elements.has(id)) {
-        const element = makeElement("div");
-        element.id = id;
-        elements.set(id, element);
-      }
-      return elements.get(id);
-    },
+    getElementById: () => null,
     createElement: tag => makeElement(tag),
-    createTextNode: text => ({ textContent: String(text), children: [] }),
+    createTextNode: text => new StubNode(String(text)),
     querySelectorAll: () => [],
     querySelector: () => null,
     addEventListener() {}, removeEventListener() {}
   };
-  const textOf = id => {
-    const walk = element => `${element.textContent || ""} ${(element.children || []).map(walk).join(" ")}`;
-    return walk(document.getElementById(id)).replace(/\s+/g, " ").trim();
+  const textOf = node => {
+    const walk = item => (item.textContent || "") + " " + (item.childNodes || []).map(walk).join(" ");
+    return walk(node).replace(/\s+/g, " ").trim();
   };
-  return { document, textOf };
+  return { document, makeElement, textOf };
 }
 
 {
@@ -596,57 +576,73 @@ function makeStubDom() {
   try {
     cpSync(join(projectRoot, "webroot/js"), join(uiWork, "js"), { recursive: true });
     writeFileSync(join(uiWork, "package.json"), JSON.stringify({ type: "module" }));
+    // The pages import notice/noticeError from ui.js. Replace only the shell
+    // with a stub, so importing a page never starts the whole application.
+    writeFileSync(join(uiWork, "js/ui.js"), [
+      "export function notice() {}",
+      "export function noticeError() {}",
+      "export function setText() {}",
+      "export function serviceHealthState() { return \"active\"; }",
+      "export function tabForSection(name) { return name === \"device\" ? \"devices\" : name; }",
+      ""
+    ].join("\n"));
     // Replace the bridge client with one that answers from test state, so the
     // page's own code runs unchanged and nothing reaches a device.
-    writeFileSync(join(uiWork, "js/api.js"), `
-const state = () => globalThis.__fakeApiState;
-const ok = stdout => ({ ok: true, stdout, code: 0 });
-export function assertRate(value) { return String(value); }
-export function assertDuration(value) { return String(value); }
-export function assertMAC(value) { return String(value); }
-export async function run() { return { ok: false, stdout: "", code: 1, stderr: "no device" }; }
-export function parseJobStatus(value) { return value; }
-export function setTranslator() {}
-const stubbed = async () => ({ ok: false, stdout: "", code: 1 });
-const base = {
-  bridgeInfo: async () => ({ ok: true, manager: "KernelSU", callForm: "callback", returnShape: "object" }),
-  capabilities: async () => ({}),
-  status: async () => ok("Interface: wlan0\\nMode: devices-only\\n"),
-  devices: async () => state().rows,
-  timers: async () => [],
-  kernelState: async () => ok(""),
-  quotaActiveRate: async () => ({ ok: false, stdout: "", code: 1 }),
-  quotaBaseRate: async () => ({ ok: false, stdout: "", code: 1 }),
-  getSetting: async () => ""
-};
-export default new Proxy(base, { get: (target, prop) => (prop in target ? target[prop] : stubbed) });
-`);
+    writeFileSync(join(uiWork, "js/api.js"), [
+      "const state = () => globalThis.__fakeApiState;",
+      "const ok = stdout => ({ ok: true, stdout, code: 0 });",
+      "export function assertRate(value) { return String(value); }",
+      "export function assertDuration(value) { return String(value); }",
+      "export function assertMAC(value) { return String(value); }",
+      "export async function run() { return { ok: false, stdout: \"\", code: 1, stderr: \"no device\" }; }",
+      "export function parseJobStatus(value) { return value; }",
+      "export function setTranslator() {}",
+      "const stubbed = async () => ({ ok: false, stdout: \"\", code: 1 });",
+      "const base = {",
+      "  bridgeInfo: async () => ({ ok: true, manager: \"KernelSU\", callForm: \"callback\", returnShape: \"object\" }),",
+      "  capabilities: async () => ({}),",
+      "  status: async () => ok(\"Interface: wlan0\\nMode: devices-only\\n\"),",
+      "  devices: async () => state().rows,",
+      "  timers: async () => [],",
+      "  kernelState: async () => ok(\"\"),",
+      "  quotaActiveRate: async () => ({ ok: false, stdout: \"\", code: 1 }),",
+      "  quotaBaseRate: async () => ({ ok: false, stdout: \"\", code: 1 }),",
+      "  getSetting: async () => \"\"",
+      "};",
+      "export default new Proxy(base, { get: (target, prop) => (prop in target ? target[prop] : stubbed) });",
+      ""
+    ].join("\n"));
     globalThis.getComputedStyle = () => ({ getPropertyValue: () => "" });
     if (typeof globalThis.addEventListener !== "function") globalThis.addEventListener = () => {};
     if (typeof globalThis.removeEventListener !== "function") globalThis.removeEventListener = () => {};
     const dom = makeStubDom();
     globalThis.document = dom.document;
+    const i18n = await import(pathToFileURL(join(uiWork, "js/i18n.js")).href);
+    const devicePage = (await import(pathToFileURL(join(uiWork, "js/pages/device.js")).href)).default;
     const header = ["id", "ip", "mac", "state", "iface", "policy", "quota", "lastSeen", "timer", "vendor", "name", "badge"];
     globalThis.__fakeApiState = {
       rows: [header, ["7", "192.168.1.5", "aa:bb:cc:dd:ee:07", "online", "wlan0", "none", "", "1700000000", "-", "Apple", "phone", ""]]
     };
-    const uiDevice = await import(pathToFileURL(join(uiWork, "js/ui.js")).href);
-    await uiDevice.openDevice(uiDevice.normalizeDevice(globalThis.__fakeApiState.rows[1]));
-    contains(dom.textOf("deviceBody"), "192.168.1.5", "device page: the row it opened with is drawn");
+    const root = dom.makeElement("div");
+    const ctx = { root, params: ["aa:bb:cc:dd:ee:07"], alive: () => true, refresh: null, relanguage() {} };
+    devicePage.open(ctx);
+    await new Promise(resolve => setTimeout(resolve, 30));
+    await ctx.refresh();
+    contains(dom.textOf(root), "192.168.1.5", "device page: the row it opened with is drawn");
 
     // The IP moves under the MAC while the page is open.
     globalThis.__fakeApiState.rows[1] = ["7", "192.168.1.9", "aa:bb:cc:dd:ee:07", "online", "wlan0", "none", "", "1700000060", "-", "Apple", "phone", ""];
-    await uiDevice.refreshDeviceDetail();
-    const redrawn = dom.textOf("deviceBody");
+    await ctx.refresh();
+    const redrawn = dom.textOf(root);
     contains(redrawn, "192.168.1.9", "re-read: the identity half follows a changed row");
     check(!redrawn.includes("192.168.1.5"), "re-read: the old IP is gone from the page", redrawn.slice(0, 200));
 
     // The device leaves the list entirely.
     globalThis.__fakeApiState.rows = [header, ["8", "192.168.1.20", "aa:bb:cc:dd:ee:08", "online", "wlan0", "none", "", "1700000060", "-", "Apple", "other", ""]];
-    await uiDevice.refreshDeviceDetail();
-    contains(dom.textOf("deviceTitle"), "no longer in the list", "gone: the title says the device left the list");
-    check(!dom.textOf("deviceBody").includes("192.168.1.9"), "gone: the stale IP is not left on the page");
-    contains(dom.textOf("notice"), "no longer in the list", "gone: the notice says why the page is empty");
+    await ctx.refresh();
+    const gone = dom.textOf(root);
+    contains(gone, i18n.t("device.notFound"), "gone: the page says the device is no longer in the list");
+    check(!gone.includes("192.168.1.9"), "gone: the stale IP is not left on the page");
   } finally {
     rmSync(uiWork, { recursive: true, force: true });
   }

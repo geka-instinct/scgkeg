@@ -4,6 +4,8 @@
 
 ### Added
 
+- **The WebUI is rebuilt as a modular v2 interface.** Every screen now lives in its own module under webroot/js/pages/ (overview, devices, device, portal, traffic, bandwidth, quotas, timers, settings, display, diagnostics), built from shared primitives in webroot/js/core/ (dom, widgets, format, store, jobs, countdown, toast), with ui.js acting only as the shell: router, tab bar, More sheet, auto-refresh and notices. The tab bar is a fixed five-column grid (Overview, Devices, Portal, Traffic, More) so it never reflows when the selected tab changes. A page paints immediately from its last cached read and then refreshes in the background; auto-refresh pauses while the tab is hidden; the device page updates only its live half when the record under the MAC changed. Every script setting is reachable from its own page, the display page carries language/theme/effects, and the English and Arabic dictionaries are kept in key parity.
+
 - **The one-device portal trial can switch interception methods from the WebUI.** Seven trial-scoped methods (redirect of the documentation address, DNAT to the gateway, DNAT to loopback, redirect to a second page server on port 8080, redirect of all plain HTTP from that device, a probe shape that also resets HTTPS so the client should raise its sign-in prompt, and the same reset narrowed to Android's own probe addresses) sit behind a selector on the Portal tab, saved as `portal_method`, each refusing loudly with its reason and proving its rule by read-back before it declares itself armed. Every method touches one device for two minutes; the full gate stays off and keeps using redirect only. `portal.sh arm preview` also stopped discarding its argument, which had made it arm the full gate.
 
 

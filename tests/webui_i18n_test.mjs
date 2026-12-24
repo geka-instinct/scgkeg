@@ -32,6 +32,21 @@ const ui = readFileSync(join(webroot, "js/ui.js"), "utf8");
 const charts = readFileSync(join(webroot, "js/charts.js"), "utf8");
 const css = readFileSync(join(webroot, "css/style.css"), "utf8");
 const prefs = readFileSync(join(webroot, "js/prefs.js"), "utf8");
+// Every controller module under js/ (charts.js, core/, pages/) is scanned for
+// translation keys and runtime word lookups; dictionaries, loader and prefs are not.
+function jsFiles(dir) {
+  const out = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...jsFiles(full));
+    else if (entry.name.endsWith(".js")) out.push(full);
+  }
+  return out;
+}
+const modules = jsFiles(join(webroot, "js"))
+  .filter(file => !file.includes(join("js", "lang")) && !file.endsWith(join("js", "i18n.js")) && !file.endsWith(join("js", "prefs.js")))
+  .map(file => [file.slice(join(webroot, "js").length + 1), readFileSync(file, "utf8")]);
+const allJs = modules.map(m => m[1]).join("\n");
 
 // --- import the dictionaries and the lookup -------------------------------
 const work = mkdtempSync(join(tmpdir(), "scgkeg-webui-i18n-"));
@@ -73,7 +88,7 @@ const markupKeys = [
 ];
 const unknownMarkup = markupKeys.filter(key => !Object.prototype.hasOwnProperty.call(en, key));
 check(unknownMarkup.length === 0, "every data-i18n key in index.html is defined", unknownMarkup.join(", "));
-check(markupKeys.length > 80, "index.html routes its text through keys", `${markupKeys.length} keys in markup`);
+check(markupKeys.length > 10, "index.html routes its text through keys", `${markupKeys.length} keys in markup`);
 
 function callKeys(source) {
   const found = new Set();
@@ -83,9 +98,20 @@ function callKeys(source) {
   return Array.from(found).sort();
 }
 
-for (const [name, source] of [["ui.js", ui], ["charts.js", charts]]) {
+// A key ending in "." is a runtime-composed prefix: every dictionary member
+// starting with it must exist in both languages, and there must be at least one.
+for (const [name, source] of modules) {
   const keys = callKeys(source);
-  const unknown = keys.filter(key => !Object.prototype.hasOwnProperty.call(en, key));
+  const unknown = [];
+  for (const key of keys) {
+    if (key.endsWith(".")) {
+      const members = enKeys.filter(k => k.startsWith(key));
+      const missingAr = members.filter(k => !Object.prototype.hasOwnProperty.call(ar, k));
+      if (members.length === 0 || missingAr.length) unknown.push(key + "*");
+    } else if (!Object.prototype.hasOwnProperty.call(en, key) || !Object.prototype.hasOwnProperty.call(ar, key)) {
+      unknown.push(key);
+    }
+  }
   check(unknown.length === 0, `every t("…") key in ${name} is defined`, unknown.join(", "));
 }
 
@@ -183,8 +209,8 @@ check(/unicode-bidi:\s*plaintext/.test(css),
 // A bold or wider selected pill moves the wrap point, so the bar jumps when
 // it is tapped. Two assertions: the phone bar is a fixed-column grid, and the
 // active state changes colour only.
-check(/\.tabs\s*\{[^}]*grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\)/.test(css),
-  "the phone tab bar uses a fixed three-column grid");
+check(/.tabbar\s*\{[^}]*grid-template-columns:\s*repeat\(5,\s*minmax\(0,\s*1fr\)\)/.test(css),
+  "the phone tab bar uses a fixed five-column grid");
 
 const activeTab = /(\.tab\.active\s*\{)([^}]*)\}/.exec(css);
 check(activeTab !== null, "the stylesheet styles the active tab");
@@ -279,7 +305,7 @@ for (const [group, word] of enumWords) {
   check(scriptsText.indexOf(word) !== -1,
     `the scripts still emit "${word}", so the label is not dead`);
 }
-check(ui.indexOf('enumLabel("quotas.period"') !== -1 && ui.indexOf('enumLabel("quotas.action"') !== -1,
+check(allJs.indexOf('enumLabel("quotas.period"') !== -1 && allJs.indexOf('enumLabel("quotas.action"') !== -1,
   "the quotas table sends both columns through the word lookup");
 i18n.setLang("ar");
 check(i18n.enumLabel("quotas.period", "daily") === ar["quotas.period.daily"],

@@ -61,13 +61,13 @@ fi
 
 # The WebUI must let the user force a reload and must say when the data on
 # screen was fetched.
-grep -q 'id="refreshAll"' "$PROJECT_ROOT/webroot/index.html" \
+grep -q 'id="refreshBtn"' "$PROJECT_ROOT/webroot/index.html" \
     && pass "the WebUI has a refresh button" \
     || fail "index.html has no refresh button"
 grep -q 'id="lastUpdated"' "$PROJECT_ROOT/webroot/index.html" \
     && pass "the WebUI shows a last-updated stamp" \
     || fail "index.html has no last-updated element"
-grep -q 'refreshAll' "$PROJECT_ROOT/webroot/js/ui.js" \
+grep -q 'refreshBtn' "$PROJECT_ROOT/webroot/js/ui.js" \
     && pass "the refresh button is wired" \
     || fail "ui.js does not bind the refresh button"
 grep -q 'stampUpdated' "$PROJECT_ROOT/webroot/js/ui.js" \

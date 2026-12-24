@@ -759,6 +759,24 @@ export const api = {
     const bundled = takeRun("timers");
     return parseRecords(bundled !== null ? bundled : await run("timers.sh", ["list"]));
   },
+  // Cancel a pending timer: "global" for the global limit, or the device IP
+  // for a per-device one. The waker is left to notice; the supervisor tick
+  // is the backstop.
+  async cancelTimer(target) {
+    const value = String(target ?? "").trim();
+    if (value === "global") return run("timers.sh", ["cancel", "global"]);
+    return run("timers.sh", ["cancel", assertIPv4(value)]);
+  },
+  // portal.sh diagnose prints the gate's rules, counters, neighbours and CGI
+  // log: a read for the diagnostics page, never a job.
+  async portalDiagnose() {
+    return runStatus("portal.sh", ["diagnose"]);
+  },
+  // The settings file as the module stores it: key=value lines for the
+  // settings page's raw view.
+  async settingsRaw() {
+    return runStatus("database.sh", ["list", "settings"]);
+  },
   async proof(seconds = 10) {
     const n = Number(seconds);
     if (!Number.isInteger(n) || n < 3 || n > 50) throw new Error(say("api.seconds", "Seconds must be between 3 and 50."));

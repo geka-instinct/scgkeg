@@ -2,8 +2,8 @@
 <html lang="en" dir="ltr" data-theme="dark" data-effects="full">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#111827">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0a0f1c">
   <title>SCGKEG Control Center</title>
   <!-- prefs.js is a classic script before the stylesheet on purpose: the
        theme, the language and the text direction must be on <html> before
@@ -13,385 +13,71 @@
   <link rel="stylesheet" href="./css/style.css">
 </head>
 <body>
-<header class="app-header">
-  <h1 data-i18n="app.title">SCGKEG Control Center</h1>
-  <p class="header-meta"><span data-i18n="app.subtitle">Hotspot traffic control · GEKA</span><a class="channel" href="https://t.me/SCGKEG" target="_blank" rel="noreferrer"><img class="channel-logo" src="./img/telegram.svg" alt="Telegram" width="18" height="18" decoding="async"><span data-i18n="app.channel">Telegram channel</span></a><a class="handle" href="https://t.me/GEKA_EP" target="_blank" rel="noreferrer">@GEKA_EP</a></p>
-  <div class="refresh-bar">
-    <button id="refreshAll" type="button" data-i18n="common.refresh">Refresh</button>
-    <span id="lastUpdated" class="stamp" data-i18n="common.notLoadedYet">Not loaded yet</span>
+<header class="topbar">
+  <div class="brand">
+    <span class="brand-mark" aria-hidden="true">
+      <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M4 12h10M4 17h13"/><circle cx="19" cy="12" r="2.2"/></svg>
+    </span>
+    <div class="brand-text">
+      <h1 data-i18n="app.title">SCGKEG Control Center</h1>
+      <p class="brand-sub" data-i18n="app.subtitle">Hotspot traffic control · GEKA</p>
+    </div>
+  </div>
+  <div class="topbar-actions">
+    <span id="connChip" class="chip chip-muted" data-i18n="common.loading">Loading…</span>
+    <button id="refreshBtn" class="icon-btn" type="button" aria-label="Refresh" data-i18n-aria-label="common.refresh">
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/></svg>
+    </button>
   </div>
 </header>
 
-<main class="app-main">
-  <nav class="tabs" data-i18n-aria-label="nav.sections" aria-label="Sections">
-    <button class="tab active" type="button" data-tab="dashboard" data-i18n="tab.dashboard">Dashboard</button>
-    <button class="tab" type="button" data-tab="devices" data-i18n="tab.devices">Devices</button>
-    <button class="tab" type="button" data-tab="portal" data-i18n="tab.portal">Portal</button>
-    <button class="tab" type="button" data-tab="analytics" data-i18n="tab.analytics">Traffic</button>
-    <button class="tab" type="button" data-tab="quotas" data-i18n="tab.quotas">Quotas</button>
-    <button class="tab" type="button" data-tab="admin" data-i18n="tab.admin">Diagnostics</button>
-    <button class="tab" type="button" data-tab="display" data-i18n="tab.display">Display</button>
-  </nav>
+<div id="notice" class="notice" hidden role="status"></div>
+<div id="jobbar" class="jobbar" hidden role="status"><span class="spinner" aria-hidden="true"></span><span id="jobbarText"></span></div>
 
-  <div id="notice" class="notice" hidden></div>
+<main id="main" class="view" tabindex="-1"></main>
 
-  <section id="dashboard" class="active">
-    <div class="grid">
-      <div class="card"><div class="label" data-i18n="dash.hotspotInterface">Hotspot interface</div><div id="iface" class="metric">—</div></div>
-      <div class="card"><div class="label" data-i18n="dash.globalLimit">Global limit</div><div id="limit" class="metric">—</div></div>
-      <div class="card"><div class="label" data-i18n="dash.uploadLimit">Upload limit</div><div id="upLimit" class="metric">—</div></div>
-      <div class="card"><div class="label" data-i18n="dash.mode">Mode</div><div id="mode" class="metric">—</div></div>
-      <div class="card"><div class="label" data-i18n="dash.devices">Connected devices</div><div id="deviceCount" class="metric">—</div></div>
-      <div class="card"><div class="label" data-i18n="dash.rootQdisc">Root qdisc</div><div id="rootQdisc" class="metric small">—</div></div>
-      <div class="card"><div class="label" data-i18n="dash.service">Service</div><div id="serviceState" class="metric status"><span class="dot"></span><span data-i18n="common.loading">Loading…</span></div></div>
-      <div class="card"><div class="label" data-i18n="dash.rootManager">Root manager</div><div id="bridgeInfo" class="metric small">—</div></div>
-    </div>
+<footer class="foot">
+  <a class="channel" href="https://t.me/SCGKEG" target="_blank" rel="noreferrer"><img class="channel-logo" src="./img/telegram.svg" alt="Telegram" width="18" height="18" decoding="async"><span data-i18n="app.channel">Telegram channel</span></a>
+  <a class="handle" href="https://t.me/GEKA_EP" target="_blank" rel="noreferrer">@GEKA_EP</a>
+  <span id="lastUpdated" class="stamp" data-i18n="common.notLoadedYet">Not loaded yet</span>
+</footer>
 
-    <div class="grid spaced">
-      <div class="card">
-        <h2 data-i18n="dash.kernelTitle">Kernel state</h2>
-        <div class="kv">
-          <span class="k" data-i18n="dash.upload">Upload</span><span id="kernelUp" class="v">unknown</span>
-          <span class="k" data-i18n="dash.download">Download</span><span id="kernelDown" class="v">unknown</span>
-          <span class="k" data-i18n="dash.verdict">Verdict</span><span id="kernelStateVerdict" class="v">unknown</span>
-        </div>
-        <div id="kernelReadAt" class="age" data-i18n="age.notReadYet">not read yet</div>
-        <p class="hint" data-i18n-html="dash.kernelHint">Read from the kernel, not from the saved policy.</p>
-      </div>
-      <div class="card">
-        <h2 data-i18n="dash.offloadTitle">Tethering offload</h2>
-        <div class="kv">
-          <span class="k" data-i18n="dash.restartNeeded">Hotspot restart needed</span><span id="offloadRestart" class="v">unknown</span>
-          <span class="k" data-i18n="dash.connectivity">Connectivity</span><span id="connectivityOut" class="v">unknown</span>
-        </div>
-        <div id="offloadReadAt" class="age" data-i18n="age.notReadYet">not read yet</div>
-        <p class="hint" data-i18n="dash.offloadHint">The module turns tethering hardware offload off while a limit exists.</p>
-      </div>
-    </div>
+<nav class="tabbar" aria-label="Sections" data-i18n-aria-label="nav.sections">
+  <a class="tab" href="#/overview" data-nav="overview">
+    <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9" rx="2"/><rect x="14" y="3" width="7" height="5" rx="2"/><rect x="14" y="12" width="7" height="9" rx="2"/><rect x="3" y="16" width="7" height="5" rx="2"/></svg>
+    <span data-i18n="page.overview">Overview</span>
+  </a>
+  <a class="tab" href="#/devices" data-nav="devices">
+    <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="2.5" width="10" height="19" rx="2.5"/><path d="M11 18.5h2"/></svg>
+    <span data-i18n="page.devices">Devices</span>
+  </a>
+  <a class="tab" href="#/portal" data-nav="portal">
+    <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4 7v5c0 4.5 3.2 7.6 8 9 4.8-1.4 8-4.5 8-9V7l-8-4Z"/><path d="m9 12 2 2 4-4"/></svg>
+    <span data-i18n="page.portal">Portal</span>
+  </a>
+  <a class="tab" href="#/traffic" data-nav="traffic">
+    <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20V10"/><path d="M10 20V4"/><path d="M16 20v-7"/><path d="M22 20H2"/></svg>
+    <span data-i18n="page.traffic">Traffic</span>
+  </a>
+  <button id="moreBtn" class="tab" type="button" aria-haspopup="dialog" aria-controls="moreSheet">
+    <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/></svg>
+    <span data-i18n="nav.more">More</span>
+  </button>
+</nav>
 
-    <div class="card spaced">
-      <h2 data-i18n="dash.globalControl">Global bandwidth control</h2>
-      <div class="row">
-        <label for="rate" data-i18n="dash.rate">Rate</label>
-        <input id="rate" inputmode="numeric" data-i18n-placeholder="dash.ratePlaceholder" placeholder="512 or 1M">
-        <button type="button" data-rate="256">256 kps</button>
-        <button type="button" data-rate="512">512 kps</button>
-        <button type="button" data-rate="1024">1 Mbps</button>
-        <button type="button" data-rate="2M">2 Mbps</button>
-        <label for="rateFor" data-i18n="dash.for">For</label>
-        <input id="rateFor" size="14" data-i18n-placeholder="dash.durationPlaceholder" placeholder="optional: 30m, 2h, 1d">
-        <button id="apply" class="primary" type="button" data-i18n="common.apply">Apply</button>
-        <button id="clearGlobal" class="danger" type="button" data-i18n="common.clear">Clear</button>
-        <button id="cancelGlobalTimer" type="button" data-i18n="dash.cancelTimer">Cancel timer</button>
-      </div>
-      <div class="row">
-        <label for="upRate" data-i18n="dash.upload">Upload</label>
-        <input id="upRate" inputmode="numeric" data-i18n-placeholder="dash.ratePlaceholder" placeholder="512 or 1M">
-        <button type="button" data-up-rate="256">256 kps</button>
-        <button type="button" data-up-rate="512">512 kps</button>
-        <button type="button" data-up-rate="1024">1 Mbps</button>
-        <button id="applyUp" class="primary" type="button" data-i18n="dash.applyUpload">Apply upload</button>
-        <button id="clearUp" class="danger" type="button" data-i18n="dash.clearUpload">Clear upload</button>
-      </div>
-      <p class="hint" data-i18n="dash.uploadHint">Upload is policed on the ingress of the hotspot interface.</p>
-      <p class="hint" data-i18n="dash.verifyHint">A limit is only reported as applied after the backend reads the kernel state back.</p>
+<div id="moreSheet" class="sheet" hidden role="dialog" aria-modal="true" aria-labelledby="moreTitle">
+  <div class="sheet-card">
+    <div class="sheet-head">
+      <h2 id="moreTitle" data-i18n="nav.moreTitle">All pages</h2>
+      <button id="moreClose" class="icon-btn" type="button" aria-label="Close" data-i18n-aria-label="common.close">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>
+      </button>
     </div>
-  </section>
+    <div id="moreGrid" class="sheet-grid"></div>
+  </div>
+</div>
 
-  <section id="devices">
-    <div class="card">
-      <h2 data-i18n="devices.title">Connected devices</h2>
-      <div class="row">
-        <button id="refreshDevices" class="primary" type="button" data-i18n="common.refresh">Refresh</button>
-        <button id="clearDevices" class="danger" type="button" data-i18n="devices.clearAll">Clear all device limits</button>
-      </div>
-      <div class="scroll">
-        <table>
-          <thead>
-            <tr><th data-i18n="devices.col.device">Device</th><th data-i18n="devices.col.ip">IP</th><th data-i18n="devices.col.mac">MAC</th><th data-i18n="devices.col.state">State</th><th data-i18n="devices.col.interface">Interface</th><th data-i18n="devices.col.limit">Limit</th><th data-i18n="devices.col.quota">Quota</th><th data-i18n="devices.col.timer">Timer</th><th data-i18n="devices.col.action">Action</th></tr>
-          </thead>
-          <tbody id="deviceRows"><tr><td colspan="9" data-i18n="common.loading">Loading…</td></tr></tbody>
-        </table>
-      </div>
-      <p class="hint" data-i18n="devices.hint1">A device limit follows the device.</p>
-      <p class="hint" data-i18n-html="devices.hint2">Per-device limits need iproute2 tc with htb support.</p>
-    </div>
-
-    <div class="card spaced">
-      <h2 data-i18n="clients.title">Clients seen by the hotspot</h2>
-      <div class="row"><button id="refreshClients" type="button" data-i18n="common.refresh">Refresh</button></div>
-      <div class="scroll">
-        <table>
-          <thead><tr><th data-i18n="clients.col.address">Address</th><th data-i18n="clients.col.mac">MAC</th><th data-i18n="clients.col.state">State</th><th data-i18n="clients.col.interface">Interface</th><th data-i18n="clients.col.family">Family</th></tr></thead>
-          <tbody id="clientRows"><tr><td colspan="5" data-i18n="common.loading">Loading…</td></tr></tbody>
-        </table>
-      </div>
-      <div id="clientReadAt" class="age" data-i18n="age.notReadYet">not read yet</div>
-      <p class="hint" data-i18n="clients.hint">The neighbour table as the kernel reports it.</p>
-    </div>
-  </section>
-
-  <section id="portal">
-    <div class="card">
-      <h2 data-i18n="portal.title">Captive portal</h2>
-      <div class="kv">
-        <span class="k" data-i18n="portal.state">State</span><span id="portalState" class="v">unknown</span>
-        <span class="k" data-i18n="portal.server">Server</span><span id="portalServer" class="v">unknown</span>
-        <span class="k" data-i18n="portal.v6">IPv6</span><span id="portalV6" class="v">unknown</span>
-        <span class="k" data-i18n="portal.enabled">Switched on</span><span id="portalEnabled" class="v">unknown</span>
-      </div>
-      <div class="row">
-        <button id="portalToggle" type="button" data-i18n="portal.switchOn">Switch on</button>
-        <button id="refreshPortal" type="button" data-i18n="common.refresh">Refresh</button>
-      </div>
-      <div class="spaced" id="portalPreview" hidden>
-        <p data-i18n="portal.previewFirst">First, open this address on the connected test device.</p>
-        <p><code id="portalPreviewUrl" dir="ltr"></code></p>
-        <label class="k" for="portalMethod" data-i18n="portal.method">Interception method</label>
-        <select id="portalMethod">
-          <option value="redirect" data-i18n="portal.method.redirect">Redirect test address (default)</option>
-          <option value="dnat-gateway" data-i18n="portal.method.dnatGateway">DNAT to gateway</option>
-          <option value="dnat-loopback" data-i18n="portal.method.dnatLoopback">DNAT to loopback</option>
-          <option value="redirect-altport" data-i18n="portal.method.altport">Redirect to port 8080</option>
-          <option value="probe-ips" data-i18n="portal.method.probeIps">Probe addresses only + reset HTTPS</option>
-          <option value="redirect-all" data-i18n="portal.method.redirectAll">Redirect all HTTP (this device)</option>
-          <option value="probe" data-i18n="portal.method.probe">Probe: all HTTP + reset HTTPS</option>
-          <option value="all-http-redirect" data-i18n="portal.method.allHttpRedirect">All HTTP + honest DNS + reset HTTPS (discovery)</option>
-        </select>
-        <p class="hint" id="portalMethodHint"></p>
-        <label class="k" for="portalReply" data-i18n="portal.reply">Probe reply</label>
-        <select id="portalReply">
-          <option value="200" data-i18n="portal.reply.200">200 page in place</option>
-          <option value="302" data-i18n="portal.reply.302">302 redirect to portal page</option>
-        </select>
-        <p class="hint" data-i18n="portal.replyHint">How the portal answers the device's connectivity probe: 200 serves the page at the probed address itself, 302 sends the device to the portal page instead. Try the other one if no sign-in notification appears.</p>
-        <button id="portalTrial" type="button" disabled></button>
-        <p id="portalTrialHint" hidden><span data-i18n="portal.previewNext">Now open this test address on that same device:</span> <code dir="ltr">http://192.0.2.1/cgi-bin/register</code></p>
-        <div id="portalTrialReport" class="spaced">
-          <p class="hint" data-i18n="portal.trialReportTitle">What the trial armed against</p>
-          <p id="portalTrialCounters" class="v" dir="ltr">—</p>
-          <p id="portalTrialMacs" class="v" dir="ltr">—</p>
-        </div>
-      </div>
-      <div id="portalReadAt" class="age" data-i18n="age.notReadYet">not read yet</div>
-      <p class="hint" data-i18n="portal.hint">A registered device stays known when its address changes. A device that forgets the network comes back as a new one.</p>
-    </div>
-
-    <div class="card spaced">
-      <h2 data-i18n="portal.registered">Registered devices</h2>
-      <div class="scroll">
-        <table>
-          <thead><tr><th data-i18n="portal.col.mac">MAC</th><th data-i18n="portal.col.label">Name</th><th data-i18n="portal.col.first">First seen</th><th data-i18n="portal.col.last">Last seen</th><th data-i18n="portal.col.state">State</th><th data-i18n="portal.col.action">Action</th></tr></thead>
-          <tbody id="portalRows"><tr><td colspan="6" data-i18n="common.loading">Loading…</td></tr></tbody>
-        </table>
-      </div>
-    </div>
-
-    <div class="card spaced">
-      <h2 data-i18n="portal.pendingTitle">Connected, not registered</h2>
-      <div class="scroll">
-        <table>
-          <thead><tr><th data-i18n="portal.col.mac">MAC</th><th data-i18n="portal.col.address">Address</th><th data-i18n="portal.col.neighbour">Neighbour</th></tr></thead>
-          <tbody id="portalPendingRows"><tr><td colspan="3" data-i18n="common.loading">Loading…</td></tr></tbody>
-        </table>
-      </div>
-      <p class="hint" data-i18n="portal.pendingHint">A device here is on the hotspot and has not pressed the button yet. It has no internet until it does.</p>
-    </div>
-  </section>
-
-  <section id="device">
-    <div class="card">
-      <div class="row device-head">
-        <button id="deviceBack" type="button" data-i18n="device.back">Back to devices</button>
-        <span id="deviceTitle" class="metric small">—</span>
-      </div>
-      <div id="deviceBody"></div>
-    </div>
-  </section>
-
-  <section id="analytics">
-    <div class="card">
-      <h2 data-i18n="traffic.title">Traffic per day</h2>
-      <canvas id="trafficChart" height="240" data-i18n-aria-label="traffic.chartAria" aria-label="Traffic per day chart"></canvas>
-      <div class="row">
-        <button id="refreshAnalytics" class="primary" type="button" data-i18n="common.refresh">Refresh</button>
-        <button id="sampleNow" type="button" data-i18n="traffic.takeSample">Take sample now</button>
-      </div>
-    </div>
-    <div class="grid spaced">
-      <div class="card">
-        <h2 data-i18n="traffic.recentDays">Recent days</h2>
-        <table>
-          <thead><tr><th data-i18n="traffic.col.day">Day</th><th data-i18n="traffic.col.interface">Interface</th><th data-i18n="traffic.col.rx">RX</th><th data-i18n="traffic.col.tx">TX</th></tr></thead>
-          <tbody id="dailyRows"><tr><td colspan="4" data-i18n="common.loading">Loading…</td></tr></tbody>
-        </table>
-      </div>
-      <div class="card">
-        <h2 data-i18n="traffic.perDevice">Per device, recent days</h2>
-        <table>
-          <thead><tr><th data-i18n="traffic.col.day">Day</th><th data-i18n="traffic.col.device">Device</th><th data-i18n="traffic.col.down">Down</th><th data-i18n="traffic.col.up">Up (estimate)</th><th data-i18n="traffic.col.dropped">Dropped</th></tr></thead>
-          <tbody id="trafficDeviceRows"><tr><td colspan="5" data-i18n="common.loading">Loading…</td></tr></tbody>
-        </table>
-        <div id="trafficDeviceReadAt" class="age" data-i18n="age.notReadYet">not read yet</div>
-        <p class="hint" data-i18n="traffic.hint">Upload is an estimate of the bytes that reached the device.</p>
-      </div>
-    </div>
-  </section>
-
-  <section id="quotas">
-    <div class="card">
-      <h2 data-i18n="quotas.title">Quotas</h2>
-      <div class="row"><button id="refreshQuotas" class="primary" type="button" data-i18n="common.refresh">Refresh</button></div>
-      <div class="scroll">
-        <table>
-          <thead>
-            <tr><th data-i18n="quotas.col.device">Device</th><th data-i18n="quotas.col.period">Period</th><th data-i18n="quotas.col.down">Down allowance</th><th data-i18n="quotas.col.up">Up allowance</th><th data-i18n="quotas.col.action">Action</th><th data-i18n="quotas.col.throttle">Throttle (kbit/s)</th><th data-i18n="quotas.col.cycle">Cycle start day</th></tr>
-          </thead>
-          <tbody id="quotaRows"><tr><td colspan="7" data-i18n="common.loading">Loading…</td></tr></tbody>
-        </table>
-      </div>
-      <div id="quotaReadAt" class="age" data-i18n="age.notReadYet">not read yet</div>
-      <p class="hint" data-i18n="quotas.hint">A quota is a byte allowance per period, not a rate.</p>
-    </div>
-  </section>
-
-  <section id="admin">
-    <div class="card">
-      <h2 data-i18n="diag.title">Diagnostic</h2>
-      <div class="row"><button id="runDoctor" class="primary" type="button" data-i18n="diag.runDoctor">Run doctor</button></div>
-      <pre id="doctorOut" data-i18n="diag.doctorIdle">Press "Run doctor" to check root, tc support, interface detection, ownership and saved state.</pre>
-      <div class="row"><button id="exportDiag" type="button" data-i18n="diag.export">Export diagnostic bundle</button></div>
-      <pre id="diagOut" data-i18n="diag.exportIdle">Writes one text file to /sdcard/Download with doctor output, tc state, clients, logs and versions.</pre>
-    </div>
-    <div class="card spaced">
-      <h2 data-i18n="diag.proofTitle">Traffic proof</h2>
-      <div class="row">
-        <button id="runProof" class="primary" type="button" data-i18n="diag.measure">Measure 10 s</button>
-        <button id="showOffload" type="button" data-i18n="diag.offloadStatus">Offload status</button>
-      </div>
-      <pre id="proofOut" data-i18n="diag.proofIdle">Start a download on the limited device, then press "Measure".</pre>
-      <p class="hint" data-i18n="diag.proofHint">SCGKEG switches tethering hardware offload off by itself while a limit exists.</p>
-    </div>
-    <div class="card spaced">
-      <h2 data-i18n="diag.envTitle">Environment</h2>
-      <div class="row"><button id="refreshEnvironment" type="button" data-i18n="common.refresh">Refresh</button></div>
-      <div class="scroll">
-        <table>
-          <thead><tr><th data-i18n="diag.col.fact">Fact</th><th data-i18n="diag.col.value">Value</th></tr></thead>
-          <tbody id="envRows"><tr><td colspan="2" data-i18n="common.loading">Loading…</td></tr></tbody>
-        </table>
-      </div>
-      <div id="envReadAt" class="age" data-i18n="age.notReadYet">not read yet</div>
-      <p class="hint" data-i18n="diag.envHint">Recorded by the module on the device.</p>
-    </div>
-    <div class="card spaced">
-      <h2 data-i18n="diag.readsTitle">Safe reads</h2>
-      <div class="read-grid">
-        <button id="readHotspotExplain" type="button" data-i18n="read.hotspotExplain">Hotspot explanation</button>
-        <button id="readHotspotStatus" type="button" data-i18n="read.hotspotStatus">Hotspot status</button>
-        <button id="readDeviceStatus" type="button" data-i18n="read.deviceStatus">Device manager status</button>
-        <button id="readCounters" type="button" data-i18n="read.counters">Device counters</button>
-        <button id="readDatapathProbe" type="button" data-i18n="read.datapathProbe">Upload probe result</button>
-      </div>
-      <pre id="readOut" data-i18n="read.pick">Pick a read above.</pre>
-      <p class="hint" data-i18n="read.hint">Each of these only prints what the module already recorded. Nothing here installs, clears or evaluates anything.</p>
-    </div>
-
-    <div class="card spaced">
-      <h2 data-i18n="diag.maintenanceTitle">Maintenance</h2>
-      <p class="hint" data-i18n="diag.maintenanceHint">Each of these changes state on the device, so the page does not run them. Copy the command and run it yourself in a root shell.</p>
-      <div id="maintenanceList" class="maint-list"></div>
-    </div>
-
-    <div class="card spaced">
-      <h2 data-i18n="diag.failOpenTitle">Fail open</h2>
-      <p class="hint" data-i18n="diag.failOpenHint">Removes the filtering this module applied, so traffic flows again, unfiltered, until a policy is applied again.</p>
-      <div class="row">
-        <button id="failOpenButton" type="button" class="danger" data-i18n="diag.failOpenButton">Fail open…</button>
-      </div>
-    </div>
-
-    <div id="failOpenDialog" class="modal" hidden role="dialog" aria-modal="true" aria-labelledby="failOpenTitle">
-      <div class="modal-card">
-        <h2 id="failOpenTitle" data-i18n="failOpen.title">Fail open?</h2>
-        <p data-i18n="failOpen.body">This removes the filtering the module applied, so traffic flows again with nothing policing it. Per-device limits and quotas stop being enforced until you apply a policy again.</p>
-        <div class="row">
-          <button id="failOpenConfirm" type="button" class="danger" data-i18n="failOpen.confirm">Fail open</button>
-          <button id="failOpenCancel" type="button" data-i18n="common.cancel">Cancel</button>
-        </div>
-      </div>
-    </div>
-
-    <details id="rawFold" class="card spaced">
-      <summary data-i18n="diag.rawSummary">Raw backend output</summary>
-          <p class="hint" data-i18n-html="raw.hint">The exact text the backend printed, kept for diagnosis.</p>
-          <div class="row"><button id="refreshLog" type="button" data-i18n="raw.refresh">Refresh raw output</button></div>
-        <div class="grid spaced">
-          <div class="card"><h2 data-i18n="raw.caps">Capabilities</h2><pre id="capsOut" data-i18n="common.loading">Loading…</pre></div>
-          <div class="card"><h2 data-i18n="raw.qos">QoS state</h2><pre id="qosStatus" data-i18n="common.loading">Loading…</pre></div>
-        </div>
-        <div class="grid spaced">
-          <div class="card"><h2 data-i18n="raw.analytics">Latest analytics sample</h2><pre id="analyticsStatus" data-i18n="common.loading">Loading…</pre></div>
-          <div class="card"><h2 data-i18n="raw.log">Service log</h2><pre id="serviceLog" data-i18n="common.loading">Loading…</pre></div>
-          <div class="card"><h2 data-i18n="raw.quotaUsage">Quota usage (verbatim)</h2><pre id="quotaUsageOut" data-i18n="common.loading">Loading…</pre>
-            <div id="quotaUsageSubset" class="age" data-i18n="quotas.usageAll">usage for every quota</div>
-            <div class="row"><button id="quotaUsageMore" type="button" hidden>Show usage for all</button></div>
-          </div>
-        </div>
-    </details>
-
-    <div class="card spaced">
-      <h2 data-i18n="diag.settingsTitle">Service settings</h2>
-      <div class="row">
-        <label for="interval" data-i18n="diag.intervalLabel">Service interval (seconds)</label>
-        <input id="interval" inputmode="numeric" placeholder="30">
-        <button id="saveInterval" type="button" data-i18n="common.save">Save</button>
-      </div>
-      <div class="row">
-        <label for="allowForeign" data-i18n="diag.foreignLabel">Replace foreign root qdisc</label>
-        <input id="allowForeign" type="checkbox">
-        <button id="saveForeign" type="button" data-i18n="common.save">Save</button>
-      </div>
-      <p class="hint" data-i18n="diag.foreignHint">Replacing a foreign qdisc can break rules another tool installed.</p>
-      <div class="row"><button id="backup" type="button" data-i18n="diag.backup">Back up state</button></div>
-      <pre id="backupResult"></pre>
-    </div>
-  </section>
-
-
-  <section id="display">
-    <div class="card">
-      <h2 data-i18n="display.title">Display</h2>
-      <div class="field">
-        <label for="prefLang" data-i18n="display.language">Language</label>
-        <select id="prefLang">
-          <option value="en" data-i18n="display.lang.en">English</option>
-          <option value="ar" data-i18n="display.lang.ar">العربية</option>
-        </select>
-        <p class="hint" data-i18n="display.langHint">Applies immediately.</p>
-      </div>
-      <div class="field">
-        <span class="field-label" data-i18n="display.theme">Theme</span>
-        <div class="segmented" id="themeChoices">
-          <button type="button" class="seg" data-theme-choice="dark" aria-pressed="false" data-i18n="display.theme.dark">Dark</button>
-          <button type="button" class="seg" data-theme-choice="light" aria-pressed="false" data-i18n="display.theme.light">Light</button>
-          <button type="button" class="seg" data-theme-choice="amoled" aria-pressed="false" data-i18n="display.theme.amoled">AMOLED</button>
-        </div>
-        <p class="hint" data-i18n="display.themeHint">AMOLED turns the page black.</p>
-      </div>
-      <div class="field">
-        <span class="field-label" data-i18n="display.effects">Glass effects</span>
-        <div class="segmented" id="effectsChoices">
-          <button type="button" class="seg" data-effects-choice="full" aria-pressed="false" data-i18n="display.effects.full">Full</button>
-          <button type="button" class="seg" data-effects-choice="reduced" aria-pressed="false" data-i18n="display.effects.reduced">Reduced</button>
-        </div>
-        <p class="hint" data-i18n="display.effectsHint">Blur is the most expensive thing this page can ask the phone to draw.</p>
-      </div>
-      <p class="hint" data-i18n="display.persistHint">Saved in this app's own browser storage.</p>
-      <div id="displaySaved" class="age"></div>
-    </div>
-  </section>
-</main>
+<div id="toasts" class="toasts" aria-live="polite"></div>
 
 <script type="module" src="./js/ui.js"></script>
 </body>

@@ -13,17 +13,17 @@ for f in webroot/js/prefs.js webroot/js/i18n.js webroot/js/lang/en.js webroot/js
         || fail "missing $f"
 done
 
-grep -q 'id="prefLang"' "$PROJECT_ROOT/webroot/index.html" \
+grep -q 'id: "prefLang"' "$PROJECT_ROOT/webroot/js/pages/display.js" \
     && pass "the display page has a language control" \
-    || fail "index.html has no language control"
+    || fail "the display page has no language control"
 
-grep -q 'data-theme-choice="amoled"' "$PROJECT_ROOT/webroot/index.html" \
+grep -q 'seg("data-theme-choice", \["dark", "light", "amoled"\]' "$PROJECT_ROOT/webroot/js/pages/display.js" \
     && pass "the display page offers all three themes" \
-    || fail "index.html does not offer the three themes"
+    || fail "the display page does not offer the three themes"
 
-grep -q 'data-effects-choice="reduced"' "$PROJECT_ROOT/webroot/index.html" \
+grep -q 'seg("data-effects-choice", \["full", "reduced"\]' "$PROJECT_ROOT/webroot/js/pages/display.js" \
     && pass "the display page offers reduced glass effects" \
-    || fail "index.html has no reduced-effects control"
+    || fail "the display page has no reduced-effects control"
 
 # The theme and the direction have to be on <html> before the stylesheet is
 # applied, or the page paints the wrong theme and, in Arabic, the wrong way.
@@ -41,10 +41,10 @@ grep -q 'setAttribute("dir"' "$PROJECT_ROOT/webroot/js/prefs.js" \
     && pass "the bootstrap sets the text direction" \
     || fail "prefs.js never sets dir"
 
-if grep -q 'service.health.supervisorStopped' "$PROJECT_ROOT/webroot/js/ui.js"; then
-    pass "ui.js looks up the stopped-supervisor label"
+if grep -rq 'service.health.supervisorStopped' "$PROJECT_ROOT/webroot/js"; then
+    pass "the format helpers look up the stopped-supervisor label"
 else
-    fail "ui.js does not use the service.health.supervisorStopped key"
+    fail "no module uses the service.health.supervisorStopped key"
 fi
 grep -q 'Supervisor not running' "$PROJECT_ROOT/webroot/js/lang/en.js" \
     && pass "the English dictionary labels a stopped supervisor" \

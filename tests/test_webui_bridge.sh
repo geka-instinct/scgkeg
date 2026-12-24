@@ -20,9 +20,9 @@ grep -q 'setsid' "$PROJECT_ROOT/webroot/js/api.js" \
 grep -q 'timeZone: "UTC"' "$PROJECT_ROOT/webroot/js/ui.js" \
     && pass "the WebUI stamps refresh times in UTC" \
     || fail "ui.js does not stamp refresh times in UTC"
-grep -q 'id="bridgeInfo"' "$PROJECT_ROOT/webroot/index.html" \
-    && pass "index.html shows the detected root manager / bridge" \
-    || fail "index.html has no bridge info element"
+grep -q 'id="connChip"' "$PROJECT_ROOT/webroot/index.html" \
+    && pass "index.html shows the connection chip filled from bridge info" \
+    || fail "index.html has no connection chip element"
 grep -q 'bridgeInfo' "$PROJECT_ROOT/webroot/js/ui.js" \
     && pass "ui.js displays the detected bridge" \
     || fail "ui.js never displays the bridge info"
@@ -38,26 +38,26 @@ grep -q 'unknownBridge' "$PROJECT_ROOT/webroot/js/api.js" \
     && pass "api.js treats a missing exit marker as an unknown bridge" \
     || fail "api.js does not verify the exit marker"
 
-grep -q 'serviceHealthState' "$PROJECT_ROOT/webroot/js/ui.js" \
-    && pass "ui.js defines serviceHealthState" \
-    || fail "ui.js has no serviceHealthState"    
+grep -q 'export function serviceHealthState' "$PROJECT_ROOT/webroot/js/core/format.js" \
+    && pass "core/format.js defines serviceHealthState" \
+    || fail "core/format.js has no serviceHealthState"    
 # The label moved into the dictionaries when the page gained a language
 # switch; what ui.js must still do is map the stopped state to that key.
-grep -q 'service.health.supervisorStopped' "$PROJECT_ROOT/webroot/js/ui.js" \
-    && pass "ui.js labels a stopped supervisor through the dictionary" \
-    || fail "ui.js does not map a stopped supervisor to its label"
-grep -q 'tc_available === "1"' "$PROJECT_ROOT/webroot/js/ui.js" \
-    && pass "ui.js gates health on tc_available === \"1\"" \
-    || fail "ui.js has no tc_available === \"1\" health gate"
+grep -q 'service.health.supervisorStopped' "$PROJECT_ROOT/webroot/js/core/format.js" \
+    && pass "format.js labels a stopped supervisor through the dictionary" \
+    || fail "format.js does not map a stopped supervisor to its label"
+grep -q 'tc_available === "1"' "$PROJECT_ROOT/webroot/js/core/format.js" \
+    && pass "format.js gates health on tc_available === \"1\"" \
+    || fail "format.js has no tc_available === \"1\" health gate"
     
     if command -v node >/dev/null 2>&1; then
     # node --check only parses (it does not resolve imports), so copy the
     # .js files to .mjs first: the tree has no "type": "module".
     js_tmp="$TMP/jscheck"
     mkdir -p "$js_tmp"
-    for js in api ui; do
-        cp "$PROJECT_ROOT/webroot/js/$js.js" "$js_tmp/$js.mjs"
-        if node --check "$js_tmp/$js.mjs" 2>/dev/null; then
+    for js in api ui core/dom core/store core/toast core/jobs core/countdown core/widgets core/format pages/overview pages/devices pages/device pages/portal pages/quotas pages/traffic pages/bandwidth pages/timers pages/settings pages/display pages/diagnostics; do
+        cp "$PROJECT_ROOT/webroot/js/$js.js" "$js_tmp/$(basename "$js").mjs"
+        if node --check "$js_tmp/$(basename "$js").mjs" 2>/dev/null; then
             pass "webroot/js/$js.js parses as a module"
         else
             fail "webroot/js/$js.js has a syntax error"

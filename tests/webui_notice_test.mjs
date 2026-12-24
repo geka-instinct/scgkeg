@@ -60,9 +60,9 @@ const harnessPath = join(work, "notice-under-test.mjs");
 writeFileSync(harnessPath, [
   'import { t, setLang } from "./js/i18n.js";',
   'const $ = id => document.getElementById(id);',
-  slice("function notice(", "function noticeError("),
-  slice("function noticeError(", "function setText("),
-  "export { notice, noticeError, setLang };",
+  slice("export function notice(", "export function noticeError("),
+  slice("export function noticeError(", "export function setText("),
+  "export { setLang };",
 ].join("\n"));
 
 // Stub DOM: the page has one notice box, and notice() writes text, class and

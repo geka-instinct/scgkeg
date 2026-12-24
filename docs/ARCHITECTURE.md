@@ -36,8 +36,10 @@ scripts/doctor.sh         on-device diagnostic
 
 webroot/index.html        WebUI entry
 webroot/js/api.js         KernelSU bridge, command allowlist, validation
-webroot/js/ui.js          the only event binder
+webroot/js/ui.js          the shell: router, tab bar, More sheet, auto-refresh, notices
 webroot/js/charts.js      canvas daily-traffic chart
+webroot/js/core/          shared primitives: dom, widgets, format (pure helpers), store (cache), jobs, countdown, toast
+webroot/js/pages/         one screen per module: overview, devices, device, portal, traffic, bandwidth, quotas, timers, diagnostics, settings, display
 ```
 
 There is no `api.cgi`. KernelSU's WebUI is a static WebView served from
@@ -502,8 +504,7 @@ an allowlisted script with quoted arguments. In synchronous mode the command is
 wrapped so exit status and stderr survive; the UI therefore shows real failures
 instead of an empty success.
 
-`ui.js` is the only file that binds events, and `index.html` loads it as a
-module with an external stylesheet, so there is exactly one handler per control.
+`ui.js` is the only file that binds the shell (tab bar, More sheet, refresh, auto-refresh timer, notices) and routes to one page module at a time. Each page module exports `{ id, titleKey, open(ctx) }`; `ctx` carries the mount root, the route params, an `alive()` guard and a `refresh()` that re-reads only that page's data. Shared DOM builders live in `core/dom.js` and `core/widgets.js`; formatting and parsing are pure functions in `core/format.js` so they are tested directly under node. Data goes in through `textContent` only; a page paints from its last cached read (`core/store.js`) and then refreshes, and the auto-refresh timer stops while the tab is hidden.
 
 Long actions never run on the bridge call itself: `ui.js` starts them with
 `webui_job.sh start` (which returns in milliseconds) and polls `status` once a
