@@ -109,6 +109,23 @@ const autoRefreshValues = autoRefreshMarkup
 check(JSON.stringify(autoRefreshValues) === JSON.stringify(["0", "15", "30", "60"]),
   "automatic refresh offers off, 15, 30, and 60 seconds");
 
+const navigationHandler = /function activateTab\(name\) \{([\s\S]*?)\n\}/.exec(ui);
+check(Boolean(navigationHandler && /\.page-heading h2/.test(navigationHandler[1])
+  && /heading\.setAttribute\("tabindex", "-1"\)/.test(navigationHandler[1])
+  && /heading\.focus\(\)/.test(navigationHandler[1])),
+  "navigation moves keyboard focus to the activated page heading");
+
+const quotaStart = ui.indexOf('const quota = detailBlock("device.quotaTitle")');
+const quotaEnd = ui.indexOf('grantQuota.addEventListener("click"', quotaStart);
+const quotaForm = quotaStart >= 0 && quotaEnd > quotaStart ? ui.slice(quotaStart, quotaEnd) : "";
+check(/cycleStartDay\.min = "1"/.test(quotaForm) && /cycleStartDay\.max = "31"/.test(quotaForm)
+  && /cycleStartDay\.step = "1"/.test(quotaForm) && /cycleStartDay\.value = "1"/.test(quotaForm)
+  && /labelled\("device\.quotaCycleDay", cycleStartDay\)/.test(quotaForm),
+  "the quota editor exposes a translated 1–31 cycle-day control");
+check(/Number\.isInteger\(day\)/.test(quotaForm) && /day < 1/.test(quotaForm) && /day > 31/.test(quotaForm)
+  && /args\.push\(rate, String\(day\)\)/.test(quotaForm),
+  "quota saving validates the cycle day and serializes it after the throttle placeholder");
+
 function preferenceSandbox(serialized = "{}", { language = "en", storageUnavailable = false } = {}) {
   let saved = serialized;
   const attributes = {};

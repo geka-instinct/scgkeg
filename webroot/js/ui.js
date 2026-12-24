@@ -601,6 +601,11 @@ function activateTab(name) {
     else tab.removeAttribute("aria-current");
   });
   document.querySelectorAll("section").forEach(section => section.classList.toggle("active", section.id === name));
+  const heading = document.querySelector(`#${name} .page-heading h2`);
+  if (heading) {
+    heading.setAttribute("tabindex", "-1");
+    heading.focus();
+  }
   void refreshPage(name, { freshDevices: false });
 }
 
@@ -1568,10 +1573,6 @@ export async function refreshDeviceDetail() {
   // as a job like the device limits above, not as a read. The script owns the
   // vocabulary: daily/weekly/monthly and throttle/soft-block, and it refuses
   // "block" outright because this engine has no drop path.
-  // Setting a quota writes a policy file and re-evaluates it, so it goes out
-  // as a job like the device limits above, not as a read. The script owns the
-  // vocabulary: daily/weekly/monthly and throttle/soft-block, and it refuses
-  // "block" outright because this engine has no drop path.
   //
   // Every control carries a visible label: this form writes policy, and a
   // placeholder stops naming the field the moment someone types in it.
@@ -1617,12 +1618,20 @@ export async function refreshDeviceDetail() {
   throttle.min = "0";
   throttle.inputMode = "numeric";
   throttle.placeholder = "512";
+  const cycleStartDay = document.createElement("input");
+  cycleStartDay.type = "number";
+  cycleStartDay.min = "1";
+  cycleStartDay.max = "31";
+  cycleStartDay.step = "1";
+  cycleStartDay.inputMode = "numeric";
+  cycleStartDay.value = "1";
   quotaFields.append(
     labelled("device.quotaPeriod", period),
     labelled("device.quotaDown", downMb),
     labelled("device.quotaUp", upMb),
     labelled("device.quotaAction", quotaAction),
-    labelled("device.quotaRate", throttle)
+    labelled("device.quotaRate", throttle),
+    labelled("device.quotaCycleDay", cycleStartDay)
   );
   quota.append(quotaFields);
 
@@ -1659,11 +1668,19 @@ export async function refreshDeviceDetail() {
   setQuota.addEventListener("click", async () => {
     try {
       const args = ["set", record.mac, period.value, megabytes(downMb.value), megabytes(upMb.value), quotaAction.value];
-      if (quotaAction.value === "throttle") {
-        const rate = String(throttle.value ?? "").trim();
-        if (!rate) throw new Error(t("device.quotaNeedRate"));
-        args.push(rate);
+      const dayText = String(cycleStartDay.value ?? "").trim();
+      const day = Number(dayText);
+      if (!/^\d+$/.test(dayText) || !Number.isInteger(day) || day < 1 || day > 31) {
+        throw new Error(t("device.quotaCycleError"));
       }
+      let rate = "0";
+      if (quotaAction.value === "throttle") {
+        rate = String(throttle.value ?? "").trim();
+        if (!rate) throw new Error(t("device.quotaNeedRate"));
+      }
+      // The shell command keeps THROTTLE_KBPS before CYCLE_START_DAY; soft-block
+      // therefore sends the neutral throttle placeholder before the day.
+      args.push(rate, String(day));
       busy(setQuota, true);
       notice(await runJob(t("job.settingQuota"), "quotas.sh", args), "ok");
       await refreshDeviceDetail();
