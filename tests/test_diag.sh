@@ -26,6 +26,13 @@ printf 'SENTINEL_SECRET_TOKEN_VALUE\n' > "$STATE/data/webui.token"
 mkdir -p "$STATE/data/portal"
 printf 'aa:bb:cc:dd:ee:09|SENTINEL-REGISTERED-NAME|1|1|active|SENTINELCOOKIE123456|9999999999\n' \
     > "$STATE/data/portal/clients.tsv"
+# A renamed client: the registry holds the new name, the old log line the
+# old one. A one-character name: only its logged name may vanish, not the
+# letter from the rest of the bundle.
+printf 'aa:bb:cc:dd:ee:0b|RENAMED-NEW-NAME|1|1|active|RENAMEDCOOKIE123456|9999999999\n' \
+    >> "$STATE/data/portal/clients.tsv"
+printf 'aa:bb:cc:dd:ee:0c|Z|1|1|active|SINGLECOOKIE123456|9999999999\n' \
+    >> "$STATE/data/portal/clients.tsv"
 
 # A long log has to be truncated rather than shipped whole.
 i=1
@@ -35,6 +42,19 @@ while [ "$i" -le 900 ]; do
 done
 
 printf 'portal: registered aa:bb:cc:dd:ee:09 (SENTINEL-REGISTERED-NAME) cookie=SENTINELCOOKIE123456\n' \
+    >> "$STATE/log/test.log"
+# Old log lines for a deleted client, a renamed client, a one-character
+# name and a deleted client's cookie: none of these are in the current
+# registry under those values, so only the log itself carries them.
+printf 'portal: registered aa:bb:cc:dd:ee:0a (DELETED-NAME-ONE) on wlan1\n' \
+    >> "$STATE/log/test.log"
+printf 'portal: recorded aa:bb:cc:dd:ee:0b (RENAMED-OLD-NAME); the gate is not armed, it applies on the next arm\n' \
+    >> "$STATE/log/test.log"
+printf 'portal: registered aa:bb:cc:dd:ee:0c (Z) on wlan1\n' \
+    >> "$STATE/log/test.log"
+printf 'portal: registered aa:bb:cc:dd:ee:0d (DELETED-NAME-TWO) cookie=DELETEDCOOKIE123456\n' \
+    >> "$STATE/log/test.log"
+printf 'KEEP-Z-TEXT marker\n' \
     >> "$STATE/log/test.log"
 
 # The bundle must carry the police counters (`tc -s filter ... ingress`):
@@ -91,8 +111,16 @@ assert_contains "$body" "===== End =====" "bundle is closed with a footer"
 assert_not_contains "$body" "SENTINEL_SECRET_TOKEN_VALUE" "the token file is never included"
 assert_not_contains "$body" "SENTINEL-REGISTERED-NAME" "registered portal names are redacted from the bundle"
 assert_not_contains "$body" "SENTINELCOOKIE123456" "portal cookie ids are redacted from the bundle"
-assert_contains "$body" "clients=1" "portal registration count still rides in the bundle"
+assert_contains "$body" "clients=3" "portal registration count still rides in the bundle"
 assert_contains "$body" "[redacted]" "redactions are marked, not silently dropped"
+assert_not_contains "$body" "DELETED-NAME-ONE" "a deleted client's logged name is redacted"
+assert_not_contains "$body" "DELETED-NAME-TWO" "a deleted client's logged name is redacted beside a cookie"
+assert_not_contains "$body" "DELETEDCOOKIE123456" "a deleted client's logged cookie id is redacted"
+assert_not_contains "$body" "RENAMED-OLD-NAME" "a renamed client's old logged name is redacted"
+assert_contains "$body" "aa:bb:cc:dd:ee:0a ([redacted]) on wlan1" "the old registration line stays with its name redacted"
+assert_contains "$body" "aa:bb:cc:dd:ee:0b ([redacted]); the gate is not armed" "the old recorded line stays with its name redacted"
+assert_contains "$body" "aa:bb:cc:dd:ee:0c ([redacted]) on wlan1" "a one-character name is redacted in its log line"
+assert_contains "$body" "KEEP-Z-TEXT" "a one-character name does not redact that letter everywhere else"
 assert_contains "$body" "(skipped: name looks like a secret)" "the skipped secret is named in the bundle"
 
 assert_contains "$body" "line-0900" "recent log lines are included"

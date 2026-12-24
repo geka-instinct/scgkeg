@@ -100,8 +100,12 @@ diag_file() {
 
 # Scrub portal registration names and cookie ids out of the finished
 # bundle. The registry itself is never dumped, but an older module log
-# line can already carry a typed name, so the scrub runs over the whole
-# bundle as the last step. Literal replacement, not regex: a name is
+# line can already carry a typed name or cookie, including for a client
+# that was later renamed or deleted and for a one-character name. So the
+# scrub runs over the whole bundle as the last step: literal replacement
+# of what the current registry holds (names of two characters or more),
+# the parenthesised name in "registered/recorded <mac> (...)" log lines,
+# and "cookie=<id>" values. Literal replacement, not regex: a name is
 # whatever the person typed. Fails closed: no bundle beats a leaky one.
 diag_scrub_portal_secrets() {
     diag_clients="$SCGKEG_DATA_DIR/portal/clients.tsv"
@@ -112,14 +116,71 @@ diag_scrub_portal_secrets() {
         printf 'placeholder||||||\n' > "$DIAG_TMP.secrets" 2>/dev/null || return 1
     fi
     "$SCGKEG_AWK" -F'|' '
+        function close_pos(tail,    i, first, after) {
+            first = 0
+            for (i = 1; i <= length(tail); i++) {
+                if (substr(tail, i, 1) != ")") continue
+                if (first == 0) first = i
+                after = substr(tail, i + 1)
+                if (after == "" || after ~ /^ on / || after ~ /^ cookie=/ || after ~ /^;/) return i
+            }
+            return first
+        }
+        function scrub_names(line,    out, r1, r2, pos, kwlen, rest, tail, c) {
+            out = ""
+            while (1) {
+                r1 = index(line, "registered ")
+                r2 = index(line, "recorded ")
+                if (r1 > 0 && (r2 == 0 || r1 <= r2)) { pos = r1; kwlen = 11 }
+                else if (r2 > 0) { pos = r2; kwlen = 9 }
+                else { out = out line; break }
+                rest = substr(line, pos + kwlen)
+                if (length(rest) >= 20 &&
+                    substr(rest, 1, 17) ~ /^[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]$/ &&
+                    substr(rest, 18, 2) == " (") {
+                    tail = substr(rest, 20)
+                    c = close_pos(tail)
+                    out = out substr(line, 1, pos + kwlen - 1) substr(rest, 1, 19) "[redacted]"
+                    if (c > 0) line = substr(tail, c)
+                    else line = ""
+                    continue
+                }
+                out = out substr(line, 1, pos + kwlen - 1)
+                line = rest
+            }
+            return out
+        }
+        function scrub_cookie_values(line,    out, p, prefix, after, i, c) {
+            out = ""
+            while ((p = index(line, "cookie=")) > 0) {
+                prefix = substr(line, 1, p + 6)
+                after = substr(line, p + 7)
+                i = 0
+                while (i < length(after)) {
+                    c = substr(after, i + 1, 1)
+                    if (c !~ /[A-Za-z0-9_-]/) break
+                    i++
+                }
+                if (i > 0) {
+                    out = out prefix "[redacted]"
+                    line = substr(after, i + 1)
+                } else {
+                    out = out prefix
+                    line = after
+                }
+            }
+            return out line
+        }
         FNR == NR {
             if (length($2) >= 2) secret[++n] = $2
             if (length($6) >= 8) secret[++n] = $6
             next
         }
         {
-            line = $0
+            line = scrub_names($0)
+            line = scrub_cookie_values(line)
             for (i = 1; i <= n; i++) {
+                if (secret[i] == "") continue
                 out = ""
                 while ((at = index(line, secret[i])) > 0) {
                     out = out substr(line, 1, at - 1) "[redacted]"
