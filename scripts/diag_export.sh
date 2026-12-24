@@ -98,6 +98,43 @@ diag_file() {
     fi
 }
 
+# Scrub portal registration names and cookie ids out of the finished
+# bundle. The registry itself is never dumped, but an older module log
+# line can already carry a typed name, so the scrub runs over the whole
+# bundle as the last step. Literal replacement, not regex: a name is
+# whatever the person typed. Fails closed: no bundle beats a leaky one.
+diag_scrub_portal_secrets() {
+    diag_clients="$SCGKEG_DATA_DIR/portal/clients.tsv"
+    diag_secrets="$DIAG_TMP.secrets"
+    if [ -s "$diag_clients" ]; then
+        diag_secrets=$diag_clients
+    else
+        printf 'placeholder||||||\n' > "$DIAG_TMP.secrets" 2>/dev/null || return 1
+    fi
+    "$SCGKEG_AWK" -F'|' '
+        FNR == NR {
+            if (length($2) >= 2) secret[++n] = $2
+            if (length($6) >= 8) secret[++n] = $6
+            next
+        }
+        {
+            line = $0
+            for (i = 1; i <= n; i++) {
+                out = ""
+                while ((at = index(line, secret[i])) > 0) {
+                    out = out substr(line, 1, at - 1) "[redacted]"
+                    line = substr(line, at + length(secret[i]))
+                }
+                line = out line
+            }
+            print line
+        }' "$diag_secrets" "$DIAG_TMP" > "$DIAG_TMP.redacted" 2>/dev/null || return 1
+    [ -s "$DIAG_TMP.redacted" ] || return 1
+    "$SCGKEG_MV" -f "$DIAG_TMP.redacted" "$DIAG_TMP" 2>/dev/null || return 1
+    "$SCGKEG_RM" -f "$DIAG_TMP.secrets" 2>/dev/null || true
+    return 0
+}
+
 diag_module_prop() {
     prop_key=$1
     [ -f "$SCGKEG_ROOT/module.prop" ] || return 0
@@ -147,7 +184,7 @@ DIAG_TMP="$OUT_FILE.part"
     printf 'State dir: %s\n' "$SCGKEG_STATE_DIR"
     printf '\nThis file contains the IP and MAC addresses of hotspot clients,\n'
     printf 'interface names, kernel and tc state, and module logs. Nothing is\n'
-    printf 'redacted beyond obvious secrets (the WebUI token file is skipped).\n'
+    printf 'redacted beyond obvious secrets and portal registration names/cookies.\n'
     printf 'Review it before sending it to anyone you do not trust.\n'
     printf 'Log files are included as the last %s lines only (SCGKEG_DIAG_LINES).\n' "$DIAG_LINES_MAX"
 } >> "$DIAG_TMP"
@@ -384,6 +421,12 @@ fi
     printf '\n===== End =====\n'
     printf 'Bundle lines: %s\n' "$("$SCGKEG_WC" -l < "$DIAG_TMP" 2>/dev/null | "$SCGKEG_TR" -d ' ')"
 } >> "$DIAG_TMP"
+
+if ! diag_scrub_portal_secrets; then
+    "$SCGKEG_RM" -f "$DIAG_TMP" "$DIAG_TMP.redacted" "$DIAG_TMP.secrets" 2>/dev/null || true
+    printf 'diag_export.sh: could not redact portal registration data; no bundle written\n' >&2
+    exit 1
+fi
 
 if ! "$SCGKEG_MV" -f "$DIAG_TMP" "$OUT_FILE" 2>/dev/null; then
     printf 'diag_export.sh: cannot write %s\n' "$OUT_FILE" >&2

@@ -1531,9 +1531,9 @@ portal_register() {
                 $IPT6 -I "$CHAIN6" "$_pos6" -m mac --mac-source "$_r_mac" -j ACCEPT || return 1
             fi
         fi
-        portal_log "registered $_r_mac${_r_label:+ ($_r_label)} on $_ri"
+        portal_log "registered $_r_mac on $_ri"
     else
-        portal_log "recorded $_r_mac${_r_label:+ ($_r_label)}; the gate is not armed, it applies on the next arm"
+        portal_log "recorded $_r_mac; the gate is not armed, it applies on the next arm"
     fi
     printf '%s\n' "$_r_cookie"
     return 0
