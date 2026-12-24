@@ -1131,11 +1131,12 @@ function prefsApi() {
   };
 }
 
-function updateDockScrollCue() {
+function updateHorizontalNavCue() {
   const nav = document.querySelector(".app-nav");
   const sidebar = nav?.closest(".sidebar");
   if (!nav || !sidebar) return;
-  if (prefsApi().get().navigation !== "dock" || nav.scrollWidth <= nav.clientWidth + 1) {
+  const navigation = prefsApi().get().navigation;
+  if ((navigation !== "dock" && navigation !== "lanes") || nav.scrollWidth <= nav.clientWidth + 1) {
     sidebar.dataset.navMore = "none";
     return;
   }
@@ -1171,7 +1172,7 @@ function paintPrefControls() {
   document.querySelectorAll("[data-effects-choice]").forEach(button => {
     button.setAttribute("aria-pressed", button.dataset.effectsChoice === prefs.effects ? "true" : "false");
   });
-  updateDockScrollCue();
+  updateHorizontalNavCue();
 }
 
 function announceSaved() {
@@ -1875,8 +1876,8 @@ function bind() {
   renderMaintenance();
   const navigation = document.querySelector(".app-nav");
   if (navigation) {
-    navigation.addEventListener("scroll", updateDockScrollCue, { passive: true });
-    window.addEventListener("resize", updateDockScrollCue);
+    navigation.addEventListener("scroll", updateHorizontalNavCue, { passive: true });
+    window.addEventListener("resize", updateHorizontalNavCue);
   }
 
   // Reads that only print. Each one is a single runStatus call, so a read

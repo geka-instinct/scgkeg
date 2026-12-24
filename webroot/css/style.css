@@ -1431,11 +1431,95 @@ html[dir="rtl"][data-navigation="dock"] .sidebar[data-nav-more="both"]::after { 
 html[dir="rtl"][data-navigation="dock"] .sidebar[data-nav-more="start"]::before,
 html[dir="rtl"][data-navigation="dock"] .sidebar[data-nav-more="both"]::before { content: "›"; }
 
+/* Horizontal scroll fades live behind the tabs, so a selected tab stays fully legible. */
+html[data-navigation="lanes"] .app-nav,
+html[data-navigation="dock"] .app-nav { position: relative; isolation: isolate; }
+html[data-navigation="lanes"] .app-nav .tab,
+html[data-navigation="dock"] .app-nav .tab { position: relative; z-index: 2; }
+html[data-navigation="lanes"] .sidebar[data-nav-more="start"] .app-nav::before,
+html[data-navigation="lanes"] .sidebar[data-nav-more="both"] .app-nav::before,
+html[data-navigation="dock"] .sidebar[data-nav-more="start"] .app-nav::before,
+html[data-navigation="dock"] .sidebar[data-nav-more="both"] .app-nav::before {
+  content: "";
+  position: sticky;
+  inset-block: 0;
+  inset-inline-start: 0;
+  display: block;
+  flex: 0 0 20px;
+  align-self: stretch;
+  width: 20px;
+  min-height: 54px;
+  margin-inline-end: -20px;
+  z-index: 1;
+  background: linear-gradient(to right, var(--accent-soft), transparent);
+  pointer-events: none;
+}
+html[dir="rtl"][data-navigation="lanes"] .sidebar[data-nav-more="start"] .app-nav::before,
+html[dir="rtl"][data-navigation="lanes"] .sidebar[data-nav-more="both"] .app-nav::before,
+html[dir="rtl"][data-navigation="dock"] .sidebar[data-nav-more="start"] .app-nav::before,
+html[dir="rtl"][data-navigation="dock"] .sidebar[data-nav-more="both"] .app-nav::before { background: linear-gradient(to left, var(--accent-soft), transparent); }
+html[data-navigation="lanes"] .sidebar[data-nav-more="end"] .app-nav::after,
+html[data-navigation="lanes"] .sidebar[data-nav-more="both"] .app-nav::after,
+html[data-navigation="dock"] .sidebar[data-nav-more="end"] .app-nav::after,
+html[data-navigation="dock"] .sidebar[data-nav-more="both"] .app-nav::after {
+  content: "";
+  position: sticky;
+  inset-block: 0;
+  inset-inline-end: 0;
+  display: block;
+  flex: 0 0 20px;
+  align-self: stretch;
+  width: 20px;
+  min-height: 54px;
+  margin-inline-start: -20px;
+  z-index: 1;
+  background: linear-gradient(to left, var(--accent-soft), transparent);
+  pointer-events: none;
+}
+html[dir="rtl"][data-navigation="lanes"] .sidebar[data-nav-more="end"] .app-nav::after,
+html[dir="rtl"][data-navigation="lanes"] .sidebar[data-nav-more="both"] .app-nav::after,
+html[dir="rtl"][data-navigation="dock"] .sidebar[data-nav-more="end"] .app-nav::after,
+html[dir="rtl"][data-navigation="dock"] .sidebar[data-nav-more="both"] .app-nav::after { background: linear-gradient(to right, var(--accent-soft), transparent); }
+
 /* The Selector pattern uses the existing native section select for every identity. */
 html[data-navigation="selector"] .app-nav { display: block; overflow: visible; border: 0; background: transparent; }
 html[data-navigation="selector"] .app-nav .tab { display: none; }
 html[data-navigation="selector"] .single-nav-select { display: block; width: 100%; min-height: 46px; border: 1px solid var(--accent); border-radius: var(--radius-sm); background: var(--panel-raised); color: var(--text); font: inherit; font-weight: 700; }
 html[data-design="terminal"][data-navigation="selector"] .single-nav-select { font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace; }
+
+/* Desktop navigation geometry must win over identity-level sidebar layouts. */
+@media (min-width: 861px) {
+  html[data-design][data-navigation="tabs"] .app-shell,
+  html[data-design][data-navigation="selector"] .app-shell { display: grid; grid-template-columns: 236px minmax(0, 1fr); min-height: 100vh; }
+  html[data-design][data-navigation="tabs"] .app-shell > .sidebar,
+  html[data-design][data-navigation="selector"] .app-shell > .sidebar {
+    position: sticky; top: 0; inset-block-end: auto; z-index: auto; display: flex; flex-direction: column; flex-wrap: nowrap; align-items: stretch; justify-content: flex-start;
+    gap: 18px; width: auto; height: 100vh; max-height: 100vh; overflow-y: auto; overflow-x: hidden;
+    margin: 0; padding: 20px 14px; border: 0; border-inline-end: 1px solid var(--line); border-radius: 0;
+    background: var(--panel-raised); box-shadow: none;
+  }
+  html[data-design][data-navigation="tabs"] .app-shell > .sidebar > .app-nav {
+    order: 0; display: flex; flex: 0 0 auto; flex-direction: column; flex-wrap: nowrap; width: auto; min-width: 0; max-width: none;
+    margin: 0; padding: 0; overflow: visible; border: 0; border-radius: 0; background: transparent;
+  }
+  html[data-design][data-navigation="tabs"] .app-shell > .sidebar > .app-nav .tab { flex: 0 0 auto; }
+  html[data-design][data-navigation="selector"] .app-shell > .sidebar > .app-nav {
+    order: 0; display: block; flex: 0 0 auto; width: auto; min-width: 0; max-width: none;
+    margin: 0; padding: 0; overflow: visible; border: 0; border-radius: 0; background: transparent;
+  }
+  html[data-design][data-navigation="rail"] .app-shell { display: grid; grid-template-columns: 88px minmax(0, 1fr); min-height: 100vh; }
+  html[data-design][data-navigation="rail"] .app-shell > .sidebar {
+    position: sticky; top: 0; inset-block-end: auto; z-index: auto; display: flex; flex-direction: column; flex-wrap: nowrap; align-items: stretch; justify-content: flex-start;
+    gap: 14px; width: auto; height: 100vh; max-height: 100vh; overflow-y: auto; overflow-x: hidden;
+    margin: 0; padding: 14px 7px; border: 0; border-inline-end: 1px solid var(--line); border-radius: 0;
+    background: var(--panel-raised); box-shadow: none;
+  }
+  html[data-design][data-navigation="rail"] .app-shell > .sidebar > .app-nav {
+    order: 0; display: flex; flex: 0 0 auto; flex-direction: column; flex-wrap: nowrap; width: auto; min-width: 0; max-width: none;
+    margin: 0; padding: 0; overflow: visible; border: 0; border-radius: 0; background: transparent;
+  }
+  html[data-design][data-navigation="rail"] .app-shell > .sidebar > .app-nav .tab { flex: 0 0 auto; }
+}
 
 @media (max-width: 860px) {
   html[data-navigation="tabs"] .app-shell,
