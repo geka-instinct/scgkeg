@@ -117,6 +117,16 @@ run_script portal.sh down >/dev/null 2>&1
 assert_eq "$?" "0" "down is idempotent"
 assert_eq "$(count_log '-P ')" "0" "the second down writes no policy rule either"
 
+# preview down with no iptables must not hang: preview installed no gate
+reset_env
+run_script portal.sh arm preview >/dev/null 2>&1
+assert_contains "$(cat "$RUN/portal.state" 2>/dev/null)" "preview|$IFACE|$GW" "preview record is written"
+env SCGKEG_IPTABLES="$BIN/nonexistent" "$TEST_SH" "$PORTAL" down >/dev/null 2>&1
+assert_eq "$?" "0" "preview down succeeds when iptables is missing"
+[ -f "$RUN/portal.state" ] && fail "preview down with missing iptables leaves state behind" || pass "preview down with missing iptables clears state"
+[ -f "$RUN/portal.pid" ] && fail "preview down with missing iptables leaves the pid file" || pass "preview down with missing iptables stops the server"
+assert_contains "$(cat "$SCGKEG_LOG_FILE" 2>/dev/null)" "preview installed no rules" "the log explains preview teardown without iptables"
+
 # a failed removal must be reported, not hidden: down fails, leaves the chain
 # and keeps the state record and server for a retry.
 reset_env
@@ -133,6 +143,32 @@ assert_not_contains "$(ipt_show filter)" "SCGKEG_PORTAL" "the retry removes the 
 "$BIN/iptables" -S SCGKEG_PORTAL >/dev/null 2>&1
 assert_eq "$?" "1" "the retry removes the chain"
 [ -f "$RUN/portal.state" ] && fail "retry down leaves no state record" || pass "retry down leaves no state record"
+
+# a missing iptables while armed cannot tell us whether rules remain: keep
+# the state record and server rather than calling cleanup clean.
+reset_env
+run_script portal.sh arm >/dev/null 2>&1
+env SCGKEG_IPTABLES="$BIN/nonexistent" "$TEST_SH" "$PORTAL" down >/dev/null 2>&1
+assert_eq "$?" "1" "down fails when iptables is missing while armed"
+[ -f "$RUN/portal.state" ] && pass "missing iptables keeps the state record" || fail "missing iptables cleared the state record"
+[ -f "$RUN/portal.pid" ] && pass "missing iptables keeps the server pid file" || fail "missing iptables stopped the server"
+assert_contains "$(cat "$SCGKEG_LOG_FILE" 2>/dev/null)" "iptables is unavailable; cannot tell whether portal rules remain" "the log says iptables is unavailable"
+assert_contains "$(ipt_show filter)" "-j SCGKEG_PORTAL" "the armed gate is still there after the missing-binary failure"
+run_script portal.sh down >/dev/null 2>&1
+assert_eq "$?" "0" "down succeeds when iptables returns"
+[ -f "$RUN/portal.state" ] && fail "retry after missing iptables leaves no state record" || pass "retry after missing iptables leaves no state record"
+
+# a failed -S listing is also "cannot tell", not an empty ruleset
+reset_env
+run_script portal.sh arm >/dev/null 2>&1
+env IPT_FAIL="-S" "$TEST_SH" "$PORTAL" down >/dev/null 2>&1
+assert_eq "$?" "1" "down fails when iptables -S fails"
+[ -f "$RUN/portal.state" ] && pass "failed -S keeps the state record" || fail "failed -S cleared the state record"
+[ -f "$RUN/portal.pid" ] && pass "failed -S keeps the server pid file" || fail "failed -S stopped the server"
+assert_contains "$(cat "$SCGKEG_LOG_FILE" 2>/dev/null)" "could not read iptables to tell whether portal rules remain" "the log says iptables could not be read"
+run_script portal.sh down >/dev/null 2>&1
+assert_eq "$?" "0" "down succeeds when iptables listing works again"
+[ -f "$RUN/portal.state" ] && fail "retry after failed -S leaves no state record" || pass "retry after failed -S leaves no state record"
 
 # --- down with the record gone (the crash case) -----------------------------
 

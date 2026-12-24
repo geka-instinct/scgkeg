@@ -636,10 +636,10 @@ portal_drop_jumps() {
     _dj_table="${3:-}"
     if [ -n "$_dj_table" ]; then
         # shellcheck disable=SC2086
-        _dj_list=$($IPT -t "$_dj_table" -S "$_dj_parent" 2>/dev/null || true)
+        _dj_list=$($IPT -t "$_dj_table" -S "$_dj_parent" 2>/dev/null) || return 1
     else
         # shellcheck disable=SC2086
-        _dj_list=$($IPT -S "$_dj_parent" 2>/dev/null || true)
+        _dj_list=$($IPT -S "$_dj_parent" 2>/dev/null) || return 1
     fi
     [ -n "$_dj_list" ] || return 0
     _dj_rules=$(printf '%s\n' "$_dj_list" | "$SCGKEG_GREP" -F -- "-j $_dj_chain" || true)
@@ -663,31 +663,49 @@ portal_drop_jumps() {
     return "$_dj_rc"
 }
 
-# True when any of our chains or jumps is still present in the kernel.
-portal_rules_remain() {
-    if [ -n "${IPT:-}" ]; then
-        # shellcheck disable=SC2086
-        $IPT -S "$CHAIN" >/dev/null 2>&1 && return 0
-        # shellcheck disable=SC2086
-        $IPT -t nat -S "$NAT_CHAIN" >/dev/null 2>&1 && return 0
-        # shellcheck disable=SC2086
-        $IPT -t raw -S "$TRIAL_RAW_CHAIN" >/dev/null 2>&1 && return 0
-        # shellcheck disable=SC2086
-        $IPT -t nat -S "$TRIAL_PROBE_CHAIN" >/dev/null 2>&1 && return 0
-        # shellcheck disable=SC2086
-        $IPT -S "$TRIAL_FWD_CHAIN" >/dev/null 2>&1 && return 0
-        # shellcheck disable=SC2086
-        $IPT -S FORWARD 2>/dev/null | "$SCGKEG_GREP" -Eq -- "-j ($CHAIN|$TRIAL_FWD_CHAIN)( |$)" && return 0
-        # shellcheck disable=SC2086
-        $IPT -t nat -S PREROUTING 2>/dev/null | "$SCGKEG_GREP" -Eq -- "-j ($NAT_CHAIN|$TRIAL_PROBE_CHAIN)( |$)" && return 0
-        # shellcheck disable=SC2086
-        $IPT -t raw -S PREROUTING 2>/dev/null | "$SCGKEG_GREP" -Eq -- "-j $TRIAL_RAW_CHAIN( |$)" && return 0
+# portal_rules_state answers three ways: 0 = one of our chains or jumps is
+# present, 1 = verified absent, 2 = cannot tell (iptables is unavailable or a
+# listing failed). Only 1 permits teardown to forget the state record.
+portal_rules_state() {
+    if [ -z "${IPT:-}" ]; then
+        return 2
     fi
+    # Full-table listings prove the binary and tables can be read. Without
+    # them an empty answer is not evidence of absence.
+    # shellcheck disable=SC2086
+    _rs_filter=$($IPT -S 2>/dev/null) || return 2
+    # shellcheck disable=SC2086
+    _rs_nat=$($IPT -t nat -S 2>/dev/null) || return 2
+    # shellcheck disable=SC2086
+    _rs_raw=$($IPT -t raw -S 2>/dev/null) || return 2
+    printf '%s\n' "$_rs_filter" | "$SCGKEG_GREP" -Eq -- "^-N ($CHAIN|$TRIAL_FWD_CHAIN)$" && return 0
+    printf '%s\n' "$_rs_nat" | "$SCGKEG_GREP" -Eq -- "^-N ($NAT_CHAIN|$TRIAL_PROBE_CHAIN)$" && return 0
+    printf '%s\n' "$_rs_raw" | "$SCGKEG_GREP" -Eq -- "^-N $TRIAL_RAW_CHAIN$" && return 0
+    # The test mock's full listing only names chains that have rules; a
+    # targeted listing also sees a chain left empty by a partial removal.
+    for _rs_chain in "$CHAIN" "$TRIAL_FWD_CHAIN"; do
+        # shellcheck disable=SC2086
+        $IPT -S "$_rs_chain" >/dev/null 2>&1 && return 0
+    done
+    for _rs_chain in "$NAT_CHAIN" "$TRIAL_PROBE_CHAIN"; do
+        # shellcheck disable=SC2086
+        $IPT -t nat -S "$_rs_chain" >/dev/null 2>&1 && return 0
+    done
+    # shellcheck disable=SC2086
+    $IPT -t raw -S "$TRIAL_RAW_CHAIN" >/dev/null 2>&1 && return 0
+    printf '%s\n' "$_rs_filter" | "$SCGKEG_GREP" -Eq -- "-j ($CHAIN|$TRIAL_FWD_CHAIN)( |$)" && return 0
+    printf '%s\n' "$_rs_nat" | "$SCGKEG_GREP" -Eq -- "-j ($NAT_CHAIN|$TRIAL_PROBE_CHAIN)( |$)" && return 0
+    printf '%s\n' "$_rs_raw" | "$SCGKEG_GREP" -Eq -- "-j $TRIAL_RAW_CHAIN( |$)" && return 0
     if [ -n "${IPT6:-}" ]; then
         # shellcheck disable=SC2086
-        $IPT6 -S "$CHAIN6" >/dev/null 2>&1 && return 0
+        _rs_filter6=$($IPT6 -S 2>/dev/null) || return 2
+        printf '%s\n' "$_rs_filter6" | "$SCGKEG_GREP" -Eq -- "^-N $CHAIN6$" && return 0
         # shellcheck disable=SC2086
-        $IPT6 -S FORWARD 2>/dev/null | "$SCGKEG_GREP" -Eq -- "-j $CHAIN6( |$)" && return 0
+        $IPT6 -S "$CHAIN6" >/dev/null 2>&1 && return 0
+        printf '%s\n' "$_rs_filter6" | "$SCGKEG_GREP" -Eq -- "-j $CHAIN6( |$)" && return 0
+    elif [ -f "$V6_FILE" ] && [ "$("$SCGKEG_CAT" "$V6_FILE" 2>/dev/null)" = enforced ]; then
+        # IPv6 was enforced earlier and ip6tables cannot be read now.
+        return 2
     fi
     return 1
 }
@@ -755,9 +773,22 @@ portal_remove_rules() {
         # shellcheck disable=SC2086
         $IPT6 -X "$CHAIN6" 2>/dev/null || true
     fi
-    if [ "$_rr_rc" -ne 0 ] || portal_rules_remain; then
+    if [ -z "${IPT:-}" ]; then
+        portal_log "iptables is unavailable; cannot tell whether portal rules remain on ${_iface:-unknown}; keeping the state record for retry"
+        return 1
+    fi
+    portal_rules_state
+    _rr_state=$?
+    if [ "$_rr_state" -eq 0 ]; then
         portal_log "could not remove all portal rules on ${_iface:-unknown}; keeping the state record for retry"
         return 1
+    fi
+    if [ "$_rr_state" -eq 2 ]; then
+        portal_log "could not read iptables to tell whether portal rules remain on ${_iface:-unknown}; keeping the state record for retry"
+        return 1
+    fi
+    if [ "$_rr_rc" -ne 0 ]; then
+        portal_log "some rule deletes failed on ${_iface:-unknown}, but iptables verifies no portal rules remain"
     fi
     return 0
 }
@@ -792,12 +823,16 @@ portal_sweep() {
     _sw_iface=$(portal_state_field iface 2>/dev/null) || _sw_iface=""
     [ -n "$_sw_iface" ] || _sw_iface=$(portal_iface 2>/dev/null) || _sw_iface=""
     IPT6=$(portal_ip6tables_resolve) || IPT6=""
-    # shellcheck disable=SC2086
-    if { [ -n "${IPT:-}" ] && { $IPT -S "$CHAIN" >/dev/null 2>&1 || $IPT -t nat -S "$NAT_CHAIN" >/dev/null 2>&1 || $IPT -t raw -S "$TRIAL_RAW_CHAIN" >/dev/null 2>&1 || $IPT -t nat -S "$TRIAL_PROBE_CHAIN" >/dev/null 2>&1 || $IPT -S "$TRIAL_FWD_CHAIN" >/dev/null 2>&1; }; } ||
-       { [ -n "$IPT6" ] && $IPT6 -S "$CHAIN6" >/dev/null 2>&1; }; then
+    portal_rules_state
+    _sw_state=$?
+    if [ "$_sw_state" -eq 0 ]; then
         portal_log "found leftover SCGKEG_PORTAL rules with no state record; removing them"
         portal_remove_rules "$_sw_iface" || return 1
         return 0
+    fi
+    if [ "$_sw_state" -eq 2 ]; then
+        portal_log "cannot tell whether leftover portal rules remain with no state record; iptables is unavailable or unreadable"
+        return 1
     fi
     return 1
 }
@@ -916,12 +951,17 @@ portal_down() {
     IPT=$(portal_iptables_resolve) || IPT=""
     _down_iface=$(portal_state_field iface 2>/dev/null) || _down_iface=""
     [ -n "$_down_iface" ] || _down_iface=$(portal_iface) || _down_iface=""
+    _down_state=$(portal_state_field state 2>/dev/null) || _down_state=""
     # The trial is cleared first, through its own path: it snapshots the rules
     # and the counters before they are removed. Doing this after remove_rules
     # wrote a snapshot of nothing, which is the one thing the next failed test
     # needs to read.
     portal_trial_clear
-    if ! portal_remove_rules "$_down_iface"; then
+    # A preview installs no gate, so with no iptables to read there is nothing
+    # to verify and its teardown must not hang forever on an absent binary.
+    if [ -z "$IPT" ] && [ "$_down_state" = preview ]; then
+        portal_log "iptables is unavailable; preview installed no rules, clearing the preview record"
+    elif ! portal_remove_rules "$_down_iface"; then
         portal_log "portal_down is keeping the state record and server for retry"
         return 1
     fi
