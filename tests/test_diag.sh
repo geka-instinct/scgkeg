@@ -54,6 +54,12 @@ printf 'portal: registered aa:bb:cc:dd:ee:0c (Z) on wlan1\n' \
     >> "$STATE/log/test.log"
 printf 'portal: registered aa:bb:cc:dd:ee:0d (DELETED-NAME-TWO) cookie=DELETEDCOOKIE123456\n' \
     >> "$STATE/log/test.log"
+# Names may contain the same ") on ", ");" or ") cookie=" suffixes the
+# parser looks for: the whole logged name must still be redacted.
+printf 'portal: registered aa:bb:cc:dd:ee:0e (TRICKY-ON) on LEAK-ON) on wlan1\n' \
+    >> "$STATE/log/test.log"
+printf 'portal: recorded aa:bb:cc:dd:ee:0f (TRICKY-SEMI); LEAK-SEMI); the gate is not armed, it applies on the next arm\n' \
+    >> "$STATE/log/test.log"
 printf 'KEEP-Z-TEXT marker\n' \
     >> "$STATE/log/test.log"
 
@@ -121,6 +127,12 @@ assert_contains "$body" "aa:bb:cc:dd:ee:0a ([redacted]) on wlan1" "the old regis
 assert_contains "$body" "aa:bb:cc:dd:ee:0b ([redacted]); the gate is not armed" "the old recorded line stays with its name redacted"
 assert_contains "$body" "aa:bb:cc:dd:ee:0c ([redacted]) on wlan1" "a one-character name is redacted in its log line"
 assert_contains "$body" "KEEP-Z-TEXT" "a one-character name does not redact that letter everywhere else"
+assert_not_contains "$body" "TRICKY-ON" "a logged name containing ') on ' is redacted in full"
+assert_not_contains "$body" "LEAK-ON" "the part after an embedded ') on ' is redacted too"
+assert_contains "$body" "aa:bb:cc:dd:ee:0e ([redacted]) on wlan1" "the delimiter-shaped name keeps only the log suffix"
+assert_not_contains "$body" "TRICKY-SEMI" "a logged name containing ');' is redacted in full"
+assert_not_contains "$body" "LEAK-SEMI" "the part after an embedded ');' is redacted too"
+assert_contains "$body" "aa:bb:cc:dd:ee:0f ([redacted]); the gate is not armed" "the delimiter-shaped recorded line keeps its suffix"
 assert_contains "$body" "(skipped: name looks like a secret)" "the skipped secret is named in the bundle"
 
 assert_contains "$body" "line-0900" "recent log lines are included"

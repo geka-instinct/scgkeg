@@ -116,15 +116,19 @@ diag_scrub_portal_secrets() {
         printf 'placeholder||||||\n' > "$DIAG_TMP.secrets" 2>/dev/null || return 1
     fi
     "$SCGKEG_AWK" -F'|' '
-        function close_pos(tail,    i, first, after) {
+        function close_pos(tail,    i, first, last, after) {
+            # A name may itself contain ") on ", ") cookie=" or ");" because
+            # portal_sanitize_name allows them. The real closing paren is the
+            # last one followed by a log suffix, not the first.
             first = 0
+            last = 0
             for (i = 1; i <= length(tail); i++) {
                 if (substr(tail, i, 1) != ")") continue
                 if (first == 0) first = i
                 after = substr(tail, i + 1)
-                if (after == "" || after ~ /^ on / || after ~ /^ cookie=/ || after ~ /^;/) return i
+                if (after == "" || after ~ /^ on / || after ~ /^ cookie=/ || after ~ /^;/) last = i
             }
-            return first
+            return (last > 0 ? last : first)
         }
         function scrub_names(line,    out, r1, r2, pos, kwlen, rest, tail, c) {
             out = ""
