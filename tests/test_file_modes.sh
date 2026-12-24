@@ -77,7 +77,20 @@ staged_boot_ok() {
 # A clean installed root passes, and the doctor names the counts.
 doc=$(staged_doctor 2>&1); rc=$?
 assert_eq "$rc" "0" "doctor passes on a clean installed root"
-assert_contains "$doc" "OK   file-modes: 34 executable(s) at 0755" "doctor counts the executables it checked"
+# The count is derived from the staged tree with the same file sets the
+# boot repair walks (root scripts + bin/tc, scripts/*.sh, tests/mocks/*,
+# webroot-portal/cgi-bin/*), so a new script or CGI cannot silently fall
+# out of the doctor's list the way portal.sh and cgi-bin/register did.
+expected_doctor_exec=0
+for f in "$STAGE/post-fs-data.sh" "$STAGE/service.sh" "$STAGE/uninstall.sh" \
+    "$STAGE/action.sh" "$STAGE/build.sh" "$STAGE/bin/tc"; do
+    [ -f "$f" ] && expected_doctor_exec=$((expected_doctor_exec + 1))
+done
+for f in "$STAGE"/scripts/*.sh "$STAGE"/tests/mocks/* \
+    "$STAGE"/webroot-portal/cgi-bin/*; do
+    [ -f "$f" ] && expected_doctor_exec=$((expected_doctor_exec + 1))
+done
+assert_contains "$doc" "OK   file-modes: $expected_doctor_exec executable(s) at 0755" "doctor counts the executables it checked"
 assert_contains "$doc" "OK   state-modes: 11 state path(s) at 0700/0600" "doctor counts the state paths it checked"
 
 # A file that is not shipped (build.sh) is skipped when absent, not failed.
@@ -144,6 +157,23 @@ assert_eq "$rc" "0" "doctor passes once bin/tc is executable"
 rm -f "$STAGE/bin/tc"
 doc=$(staged_doctor 2>&1); rc=$?
 assert_eq "$rc" "0" "doctor passes when bin/tc is absent"
+
+# The portal CGI and portal.sh were missing from the doctor's hand-written
+# list: a register CGI stripped to 644 (busybox httpd then refuses to run
+# it, so registration silently never works) passed the doctor clean. The
+# doctor must fail on both, naming the file and both modes.
+chmod 0644 "$STAGE/webroot-portal/cgi-bin/register"
+doc=$(staged_doctor 2>&1); rc=$?
+assert_eq "$rc" "1" "doctor fails when the portal register CGI loses its exec bit"
+assert_contains "$doc" "FAIL file-modes: webroot-portal/cgi-bin/register is 644, expected 0755" "doctor names the register CGI and both modes"
+chmod 0755 "$STAGE/webroot-portal/cgi-bin/register"
+chmod 0644 "$STAGE/scripts/portal.sh"
+doc=$(staged_doctor 2>&1); rc=$?
+assert_eq "$rc" "1" "doctor fails when portal.sh loses its exec bit"
+assert_contains "$doc" "FAIL file-modes: scripts/portal.sh is 644, expected 0755" "doctor names portal.sh and both modes"
+chmod 0755 "$STAGE/scripts/portal.sh"
+doc=$(staged_doctor 2>&1); rc=$?
+assert_eq "$rc" "0" "doctor passes once the portal files are executable again"
 
 # State files: a 644 state file fails, and the boot repair fixes it.
 chmod 0644 "$MST/data/global.conf"

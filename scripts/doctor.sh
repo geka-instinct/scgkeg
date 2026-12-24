@@ -82,18 +82,19 @@ check_file_modes() {
     mode_checked=0
     mode_readable=0
     mode_bad=0
-    for rel in post-fs-data.sh service.sh uninstall.sh action.sh build.sh \
-        bin/tc \
-        scripts/common.sh scripts/hotspot.sh scripts/qos_engine.sh \
-        scripts/device_manager.sh scripts/timers.sh scripts/proof.sh \
-        scripts/offload.sh scripts/analytics.sh scripts/database.sh \
-        scripts/doctor.sh scripts/diag_export.sh scripts/webui_job.sh \
-        scripts/quotas.sh scripts/connectivity.sh scripts/discovery.sh scripts/datapath_probe.sh \
-        tests/mocks/ip tests/mocks/tc tests/mocks/iw tests/mocks/id \
-        tests/mocks/getprop tests/mocks/uname tests/mocks/logcat \
-        tests/mocks/dmesg tests/mocks/ksud tests/mocks/ping tests/mocks/settings \
-        tests/mocks/dumpsys tests/mocks/magisk; do
-        [ -f "$ROOTDIR/$rel" ] || continue
+    # Walk the same file sets build.sh packages at 0755 and the boot repair
+    # in post-fs-data.sh ensures, instead of a hand-written list: the list
+    # drifted and silently missed scripts/portal.sh, scripts/webui_status.sh,
+    # scripts/versioncode.sh, tests/mocks/iptables and both portal CGIs —
+    # a register CGI stripped to 644 (busybox httpd refuses to run it, so
+    # registration never works) passed this check clean.
+    for path in "$ROOTDIR/post-fs-data.sh" "$ROOTDIR/service.sh" \
+        "$ROOTDIR/uninstall.sh" "$ROOTDIR/action.sh" "$ROOTDIR/build.sh" \
+        "$ROOTDIR/bin/tc" \
+        "$ROOTDIR"/scripts/*.sh "$ROOTDIR"/tests/mocks/* \
+        "$ROOTDIR"/webroot-portal/cgi-bin/*; do
+        [ -f "$path" ] || continue
+        rel=${path#"$ROOTDIR"/}
         mode_checked=$((mode_checked + 1))
         mode=$(scgkeg_file_mode "$ROOTDIR/$rel" 2>/dev/null || true)
         if [ -z "$mode" ]; then continue; fi
