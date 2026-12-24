@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#111827">
+  <meta name="theme-color" content="#0a1110">
   <title>SCGKEG Control Center</title>
   <!-- prefs.js is a classic script before the stylesheet on purpose: the
        theme, the language and the text direction must be on <html> before
@@ -15,11 +15,22 @@
 <body>
 <div class="app-shell">
   <aside class="sidebar">
-    <a id="brandHome" class="brand" href="#dashboard" aria-label="SCGKEG Control Center">
-      <span class="brand-mark" aria-hidden="true">S</span>
-      <span class="brand-name">SCGKEG</span>
+    <a id="brandHome" class="brand" href="#dashboard" data-i18n-aria-label="app.title" aria-label="SCGKEG Signal Console">
+      <span class="brand-mark" aria-hidden="true"><svg class="brand-symbol" viewBox="0 0 32 32" fill="none"><path d="M4.5 18h5l4.2-9.5 6.2 15 4.2-10h3.4" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/><circle cx="27.5" cy="13.5" r="2" fill="currentColor"/></svg></span>
+      <span class="brand-copy"><span class="brand-name">SCGKEG</span><span class="brand-caption" data-i18n="brand.caption">SIGNAL / NETWORK CONTROL</span></span>
     </a>
     <nav class="tabs app-nav" data-i18n-aria-label="nav.sections" aria-label="Sections">
+      <select class="single-nav-select" data-tab-select data-i18n-aria-label="nav.sections" aria-label="Sections">
+        <option value="dashboard" data-i18n="tab.dashboard">Overview</option>
+        <option value="bandwidth" data-i18n="tab.bandwidth">Bandwidth</option>
+        <option value="devices" data-i18n="tab.devices">Devices</option>
+        <option value="portal" data-i18n="tab.portal">Portal</option>
+        <option value="analytics" data-i18n="tab.analytics">Traffic</option>
+        <option value="quotas" data-i18n="tab.quotas">Quotas</option>
+        <option value="admin" data-i18n="tab.admin">Diagnostics</option>
+        <option value="settings" data-i18n="tab.settings">Settings</option>
+        <option value="display" data-i18n="tab.display">Appearance</option>
+      </select>
       <button class="tab active" type="button" data-tab="dashboard" aria-controls="dashboard" aria-current="page"><span class="nav-icon" aria-hidden="true">⌂</span><span data-i18n="tab.dashboard">Overview</span></button>
       <button class="tab" type="button" data-tab="bandwidth" aria-controls="bandwidth"><span class="nav-icon" aria-hidden="true">↕</span><span data-i18n="tab.bandwidth">Bandwidth</span></button>
       <button class="tab" type="button" data-tab="devices" aria-controls="devices"><span class="nav-icon" aria-hidden="true">▦</span><span data-i18n="tab.devices">Devices</span></button>
@@ -35,8 +46,8 @@
   <div class="workspace">
     <header class="app-header">
       <div class="header-copy">
-        <h1 data-i18n="app.title">SCGKEG Control Center</h1>
-        <p class="header-meta"><span data-i18n="app.subtitle">Hotspot traffic control · GEKA</span><a class="handle" href="https://t.me/GEKA_EP" target="_blank" rel="noreferrer">@GEKA_EP</a></p>
+        <h1><span class="title-current" data-i18n="app.title">SCGKEG Signal Console</span><span class="title-legacy" data-i18n="app.title.legacy">SCGKEG Control Center</span></h1>
+        <p class="header-meta"><span class="subtitle-current" data-i18n="app.subtitle">Precise hotspot control · GEKA</span><span class="subtitle-legacy" data-i18n="app.subtitle.legacy">Hotspot traffic control · GEKA</span><a class="handle" href="https://t.me/GEKA_EP" target="_blank" rel="noreferrer">@GEKA_EP</a></p>
       </div>
       <div class="refresh-bar">
         <button id="refreshAll" type="button" class="refresh-button" data-i18n="common.refresh">Refresh</button>
@@ -413,6 +424,68 @@
           <option value="ar" data-i18n="display.lang.ar">العربية</option>
         </select>
         <p class="hint" data-i18n="display.langHint">Applies immediately.</p>
+      </div>
+      <div class="field">
+        <span class="field-label" id="designChoicesLabel" data-i18n="display.design">Visual design</span>
+        <div class="design-grid" id="designChoices" role="group" aria-labelledby="designChoicesLabel">
+          <button type="button" class="design-choice" data-design-choice="legacy" aria-pressed="false">
+            <span class="design-preview design-preview-legacy" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+            <span class="design-choice-name" data-i18n="display.design.legacy">Legacy Interface</span>
+            <span class="design-choice-desc" data-i18n="display.design.legacyHint">The familiar SCGKEG look, with its original blue palette and classic layout.</span>
+          </button>
+          <button type="button" class="design-choice" data-design-choice="signal" aria-pressed="false">
+            <span class="design-preview design-preview-signal" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+            <span class="design-choice-name" data-i18n="display.design.signal">Signal Console</span>
+            <span class="design-choice-desc" data-i18n="display.design.signalHint">Layered command center with restrained signal-lime accents.</span>
+          </button>
+          <button type="button" class="design-choice" data-design-choice="prism" aria-pressed="false">
+            <span class="design-preview design-preview-prism" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+            <span class="design-choice-name" data-i18n="display.design.prism">Prism Glass</span>
+            <span class="design-choice-desc" data-i18n="display.design.prismHint">Floating glass layers, cool light, and luminous depth.</span>
+          </button>
+          <button type="button" class="design-choice" data-design-choice="field" aria-pressed="false">
+            <span class="design-preview design-preview-field" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+            <span class="design-choice-name" data-i18n="display.design.field">Field Manual</span>
+            <span class="design-choice-desc" data-i18n="display.design.fieldHint">Warm editorial structure, paper tones, and quiet typography.</span>
+          </button>
+          <button type="button" class="design-choice" data-design-choice="terminal" aria-pressed="false">
+            <span class="design-preview design-preview-terminal" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+            <span class="design-choice-name" data-i18n="display.design.terminal">Terminal Grid</span>
+            <span class="design-choice-desc" data-i18n="display.design.terminalHint">Dense technical console with crisp grids and monospaced signals.</span>
+          </button>
+        </div>
+        <p class="hint" data-i18n="display.designHint">Choose a visual identity, then pair it with any navigation style.</p>
+      </div>
+      <div class="field">
+        <span class="field-label" id="navigationChoicesLabel" data-i18n="display.navigation">Navigation style</span>
+        <div class="navigation-choice-grid" id="navigationChoices" role="group" aria-labelledby="navigationChoicesLabel">
+          <button type="button" class="navigation-choice" data-navigation-choice="tabs" aria-pressed="false">
+            <span class="navigation-choice-icon" aria-hidden="true">▤</span>
+            <span class="navigation-choice-name" data-i18n="display.navigation.tabs">Tabs</span>
+            <span class="navigation-choice-desc" data-i18n="display.navigation.tabsHint">Keep the familiar sidebar on desktop and three-column tabs on phones.</span>
+          </button>
+          <button type="button" class="navigation-choice" data-navigation-choice="rail" aria-pressed="false">
+            <span class="navigation-choice-icon" aria-hidden="true">▥</span>
+            <span class="navigation-choice-name" data-i18n="display.navigation.rail">Rail</span>
+            <span class="navigation-choice-desc" data-i18n="display.navigation.railHint">A compact vertical rail with icons and section labels.</span>
+          </button>
+          <button type="button" class="navigation-choice" data-navigation-choice="lanes" aria-pressed="false">
+            <span class="navigation-choice-icon" aria-hidden="true">▰</span>
+            <span class="navigation-choice-name" data-i18n="display.navigation.lanes">Lanes</span>
+            <span class="navigation-choice-desc" data-i18n="display.navigation.lanesHint">Horizontal rows of soft chips; scrollable on phones.</span>
+          </button>
+          <button type="button" class="navigation-choice" data-navigation-choice="dock" aria-pressed="false">
+            <span class="navigation-choice-icon" aria-hidden="true">▔</span>
+            <span class="navigation-choice-name" data-i18n="display.navigation.dock">Dock</span>
+            <span class="navigation-choice-desc" data-i18n="display.navigation.dockHint">A fixed bottom dock with a cue when more sections are off-screen.</span>
+          </button>
+          <button type="button" class="navigation-choice" data-navigation-choice="selector" aria-pressed="false">
+            <span class="navigation-choice-icon" aria-hidden="true">⌄</span>
+            <span class="navigation-choice-name" data-i18n="display.navigation.selector">Selector</span>
+            <span class="navigation-choice-desc" data-i18n="display.navigation.selectorHint">A single native menu for moving between sections.</span>
+          </button>
+        </div>
+        <p class="hint" data-i18n="display.navigationHint">Independent of visual identity: any style works with all five designs.</p>
       </div>
       <div class="field">
         <span class="field-label" data-i18n="display.theme">Theme</span>

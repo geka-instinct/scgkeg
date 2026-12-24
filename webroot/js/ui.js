@@ -593,8 +593,10 @@ function startLightRefresh() {
 
 function activateTab(name) {
   const current = document.querySelector("section.active")?.id;
-  if (current === name) return;
   const marked = tabForSection(name);
+  const sectionSelect = document.querySelector("[data-tab-select]");
+  if (sectionSelect && Array.from(sectionSelect.options).some(option => option.value === marked)) sectionSelect.value = marked;
+  if (current === name) return;
   document.querySelectorAll(".tab").forEach(tab => {
     const active = tab.dataset.tab === marked;
     tab.classList.toggle("active", active);
@@ -1118,15 +1120,38 @@ async function refreshEnvironment() {
 }
 
 /* ---------- display settings ---------- */
-// Theme, language and glass effects are page state, kept in this app's own
+// Theme, language, visual identity, navigation pattern and glass effects are page state, kept in this app's own
 // browser storage by prefs.js. Nothing here writes a module config file:
 // display preferences are not module settings, and database.sh only accepts
 // the module's own files.
 function prefsApi() {
   return globalThis.__scgkegPrefs || {
-    get: () => ({ theme: "dark", lang: "en", effects: "reduced", refreshSeconds: 30 }),
+    get: () => ({ theme: "dark", lang: "en", design: "legacy", navigation: "tabs", effects: "reduced", refreshSeconds: 30 }),
     set: () => ({})
   };
+}
+
+function updateHorizontalNavCue() {
+  const nav = document.querySelector(".app-nav");
+  const sidebar = nav?.closest(".sidebar");
+  if (!nav || !sidebar) return;
+  const navigation = prefsApi().get().navigation;
+  if ((navigation !== "dock" && navigation !== "lanes") || nav.scrollWidth <= nav.clientWidth + 1) {
+    sidebar.dataset.navMore = "none";
+    return;
+  }
+  const tabs = nav.querySelectorAll(".tab");
+  if (tabs.length < 2) {
+    sidebar.dataset.navMore = "none";
+    return;
+  }
+  const navRect = nav.getBoundingClientRect();
+  const firstRect = tabs[0].getBoundingClientRect();
+  const lastRect = tabs[tabs.length - 1].getBoundingClientRect();
+  const rtl = document.documentElement.dir === "rtl";
+  const canScrollStart = rtl ? firstRect.right > navRect.right + 1 : firstRect.left < navRect.left - 1;
+  const canScrollEnd = rtl ? lastRect.left < navRect.left - 1 : lastRect.right > navRect.right + 1;
+  sidebar.dataset.navMore = canScrollStart && canScrollEnd ? "both" : canScrollEnd ? "end" : canScrollStart ? "start" : "none";
 }
 
 function paintPrefControls() {
@@ -1138,9 +1163,16 @@ function paintPrefControls() {
   document.querySelectorAll("[data-theme-choice]").forEach(button => {
     button.setAttribute("aria-pressed", button.dataset.themeChoice === prefs.theme ? "true" : "false");
   });
+  document.querySelectorAll("[data-design-choice]").forEach(button => {
+    button.setAttribute("aria-pressed", button.dataset.designChoice === prefs.design ? "true" : "false");
+  });
+  document.querySelectorAll("[data-navigation-choice]").forEach(button => {
+    button.setAttribute("aria-pressed", button.dataset.navigationChoice === prefs.navigation ? "true" : "false");
+  });
   document.querySelectorAll("[data-effects-choice]").forEach(button => {
     button.setAttribute("aria-pressed", button.dataset.effectsChoice === prefs.effects ? "true" : "false");
   });
+  updateHorizontalNavCue();
 }
 
 function announceSaved() {
@@ -1172,6 +1204,22 @@ function bindDisplaySettings() {
   document.querySelectorAll("[data-theme-choice]").forEach(button => {
     button.addEventListener("click", () => {
       prefsApi().set({ theme: button.dataset.themeChoice });
+      paintPrefControls();
+      redrawLast();
+      announceSaved();
+    });
+  });
+  document.querySelectorAll("[data-design-choice]").forEach(button => {
+    button.addEventListener("click", () => {
+      prefsApi().set({ design: button.dataset.designChoice });
+      paintPrefControls();
+      redrawLast();
+      announceSaved();
+    });
+  });
+  document.querySelectorAll("[data-navigation-choice]").forEach(button => {
+    button.addEventListener("click", () => {
+      prefsApi().set({ navigation: button.dataset.navigationChoice });
       paintPrefControls();
       redrawLast();
       announceSaved();
@@ -1826,6 +1874,11 @@ async function renderMaintenance() {
 function bind() {
   bindDisplaySettings();
   renderMaintenance();
+  const navigation = document.querySelector(".app-nav");
+  if (navigation) {
+    navigation.addEventListener("scroll", updateHorizontalNavCue, { passive: true });
+    window.addEventListener("resize", updateHorizontalNavCue);
+  }
 
   // Reads that only print. Each one is a single runStatus call, so a read
   // never queues behind a job and never changes anything on the device.
@@ -1917,6 +1970,10 @@ function bind() {
     activateTab("dashboard");
   });
   document.querySelectorAll(".tab").forEach(tab => tab.addEventListener("click", () => activateTab(tab.dataset.tab)));
+  document.querySelector("[data-tab-select]")?.addEventListener("change", event => {
+    const target = Array.from(document.querySelectorAll("section")).find(section => section.id === event.currentTarget.value);
+    if (target) activateTab(target.id);
+  });
 
   $("refreshClients")?.addEventListener("click", () => refreshPage("devices"));
   $("refreshQuotas")?.addEventListener("click", () => refreshPage("quotas"));
