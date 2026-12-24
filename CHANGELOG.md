@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## v1.5.2 (2026-12-24)
+
+### Improved
+
+- **A lighter WebUI when effects are reduced.** Reduced effects now disables backdrop sampling entirely (`backdrop-filter: none` on the header, glass and cards), not only blur; automatic light refresh skips a tick while a bridge call is in flight, so refreshes cannot overlap a running command; and a saved legacy "Full" choice is migrated once to Reduced, with any later explicit Full choice kept.
+
+- **Narrow screens at 412px.** The navigation becomes a three-column grid with wrapping labels and inner grids collapse to one column, so tabs and cards no longer overflow horizontally.
+
+### Fixed
+
+- **Diagnostic export redacts portal registration data.** Registration names and cookie IDs are scrubbed from the whole bundle as the last step, using literal replacement; the portal log records registrations by MAC only. If the scrub fails, no bundle is written.
+
+- **The doctor's file-mode check no longer misses packaged scripts.** `check_file_modes` walks the same globs the build packages at 0755 and boot repair enforces, covering `portal.sh`, `webui_status.sh`, `versioncode.sh`, `tests/mocks/iptables` and both portal CGIs; a register CGI stripped to 644 is now reported instead of passing clean.
+
 ## v1.5.1 (2026-12-24)
 
 ### Added
