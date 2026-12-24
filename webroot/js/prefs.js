@@ -21,7 +21,7 @@
   var LANGS = ["en", "ar"];
   var EFFECTS = ["full", "reduced"];
   var REFRESH_SECONDS = [0, 15, 30, 60];
-  var THEME_COLOR = { dark: "#111827", light: "#eef2f8", amoled: "#000000" };
+  var THEME_COLOR = { dark: "#0a1110", light: "#f0f4eb", amoled: "#000000" };
 
   function pick(value, allowed, fallback) {
     return allowed.indexOf(value) === -1 ? fallback : value;

@@ -31,8 +31,9 @@ export default {
   "common.bridgeLine": "{manager} · جسر {callForm} ({returnShape})",
 
   // --- header and navigation ------------------------------------------
-  "app.title": "مركز تحكم SCGKEG",
-  "app.subtitle": "التحكم في حركة بيانات نقطة الاتصال · GEKA",
+  "app.title": "SCGKEG · لوحة الشبكة",
+  "app.subtitle": "تحكم دقيق في نقطة الاتصال · GEKA",
+  "brand.caption": "إشارة / تحكم بالشبكة",
   "app.channel": "قناة تليجرام",
   "nav.sections": "الأقسام",
   "tab.dashboard": "اللوحة",

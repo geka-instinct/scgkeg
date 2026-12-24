@@ -29,8 +29,9 @@ export default {
   "common.bridgeLine": "{manager} · {callForm} bridge ({returnShape})",
 
   // --- header and navigation ------------------------------------------
-  "app.title": "SCGKEG Control Center",
-  "app.subtitle": "Hotspot traffic control · GEKA",
+  "app.title": "SCGKEG Signal Console",
+  "app.subtitle": "Precise hotspot control · GEKA",
+  "brand.caption": "SIGNAL / NETWORK CONTROL",
   "app.channel": "Telegram channel",
   "nav.sections": "Sections",
   "tab.dashboard": "Dashboard",
