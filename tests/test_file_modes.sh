@@ -93,6 +93,18 @@ done
 assert_contains "$doc" "OK   file-modes: $expected_doctor_exec executable(s) at 0755" "doctor counts the executables it checked"
 assert_contains "$doc" "OK   state-modes: 11 state path(s) at 0700/0600" "doctor counts the state paths it checked"
 
+# Unreadable modes fail closed: when neither stat nor ls works the doctor
+# cannot see the executable bits, and an unchecked mode is a failure, not
+# a warning that lets the run pass.
+doc=$(SCGKEG_STAT=/nonexistent/stat SCGKEG_LS=/nonexistent/ls staged_doctor 2>&1); rc=$?
+assert_eq "$rc" "1" "doctor fails when file modes cannot be read"
+assert_contains "$doc" "FAIL file-modes: scripts/doctor.sh: mode could not be read, expected 0755" "doctor names an unreadable file mode as a failure"
+assert_not_contains "$doc" "OK   file-modes:" "no clean bill of health when modes are unreadable"
+assert_not_contains "$doc" "executable bits not checked" "unreadable modes are not downgraded to a warning"
+assert_contains "$doc" "FAIL state-modes: directory $MST/config: mode could not be read, expected 0700" "doctor names an unreadable state mode as a failure"
+doc=$(staged_doctor 2>&1); rc=$?
+assert_eq "$rc" "0" "doctor passes again once modes are readable"
+
 # A file that is not shipped (build.sh) is skipped when absent, not failed.
 rm -f "$STAGE/build.sh"
 doc=$(staged_doctor 2>&1); rc=$?

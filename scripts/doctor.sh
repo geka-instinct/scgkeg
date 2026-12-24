@@ -80,7 +80,6 @@ check_file_modes() {
     # when present, so an installed module never fails on them.
     [ "${SCGKEG_DOCTOR_CHECK_MODES:-1}" = "0" ] && return
     mode_checked=0
-    mode_readable=0
     mode_bad=0
     # Walk the same file sets build.sh packages at 0755 and the boot repair
     # in post-fs-data.sh ensures, instead of a hand-written list: the list
@@ -97,16 +96,17 @@ check_file_modes() {
         rel=${path#"$ROOTDIR"/}
         mode_checked=$((mode_checked + 1))
         mode=$(scgkeg_file_mode "$ROOTDIR/$rel" 2>/dev/null || true)
-        if [ -z "$mode" ]; then continue; fi
-        mode_readable=$((mode_readable + 1))
+        if [ -z "$mode" ]; then
+            # Fail closed: an unreadable mode is not a pass. A doctor that
+            # cannot see the bits has not shown the file is executable.
+            mode_bad=$((mode_bad + 1))
+            bad file-modes "$rel: mode could not be read, expected 0755 — run post-fs-data.sh (or reboot) to repair it"
+            continue
+        fi
         if [ "$mode" = "755" ]; then continue; fi
         mode_bad=$((mode_bad + 1))
         bad file-modes "$rel is $mode, expected 0755 — run post-fs-data.sh (or reboot) to repair it"
     done
-    if [ "$mode_checked" -gt 0 ] && [ "$mode_readable" -eq 0 ]; then
-        warn file-modes "file modes could not be read (no usable stat or ls); executable bits not checked"
-        return
-    fi
     [ "$mode_checked" -eq 0 ] || [ "$mode_bad" -gt 0 ] || ok file-modes "$mode_checked executable(s) at 0755"
 }
 
@@ -125,7 +125,11 @@ check_state_modes() {
         [ -d "$dir" ] || continue
         state_checked=$((state_checked + 1))
         mode=$(scgkeg_file_mode "$dir" 2>/dev/null || true)
-        [ -n "$mode" ] || continue
+        if [ -z "$mode" ]; then
+            state_bad=$((state_bad + 1))
+            bad state-modes "directory $dir: mode could not be read, expected 0700"
+            continue
+        fi
         if [ "$mode" != "700" ]; then
             state_bad=$((state_bad + 1))
             bad state-modes "directory $dir is $mode, expected 0700"
@@ -141,7 +145,11 @@ check_state_modes() {
         [ -f "$file" ] || continue
         state_checked=$((state_checked + 1))
         mode=$(scgkeg_file_mode "$file" 2>/dev/null || true)
-        [ -n "$mode" ] || continue
+        if [ -z "$mode" ]; then
+            state_bad=$((state_bad + 1))
+            bad state-modes "$file: mode could not be read, expected 0600"
+            continue
+        fi
         if [ "$mode" != "600" ]; then
             state_bad=$((state_bad + 1))
             bad state-modes "$file is $mode, expected 0600"
