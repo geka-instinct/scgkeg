@@ -667,3 +667,342 @@ html[data-theme="light"] .app-header::after { opacity: 0.42; }
 @media (prefers-reduced-motion: reduce) {
   button:hover:not(:disabled) { transform: none; }
 }
+
+
+/* Four design families. Each changes palette, layout character, typography,
+ * and component geometry; the existing dark/light/AMOLED choice remains an
+ * independent surface-contrast preference. All previews and effects are CSS. */
+.design-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.design-choice {
+  display: grid;
+  grid-template-columns: 76px minmax(0, 1fr);
+  grid-template-rows: auto 1fr;
+  align-items: center;
+  gap: 4px 12px;
+  width: 100%;
+  min-height: 104px;
+  padding: 11px;
+  border-color: var(--line);
+  background: var(--panel-raised);
+  text-align: start;
+  white-space: normal;
+}
+.design-choice[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: linear-gradient(135deg, var(--accent-soft), var(--panel-raised) 76%);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+.design-preview {
+  display: grid;
+  grid-column: 1;
+  grid-row: 1 / 3;
+  grid-template-columns: 24% 1fr;
+  grid-template-rows: 1fr 17% 17%;
+  gap: 4px;
+  width: 76px;
+  aspect-ratio: 1.12;
+  padding: 7px;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+}
+.design-preview i { display: block; min-width: 0; min-height: 0; border-radius: 4px; }
+.design-preview i:nth-child(1) { grid-column: 1; grid-row: 1 / 4; }
+.design-preview i:nth-child(2) { grid-column: 2; grid-row: 1; }
+.design-preview i:nth-child(3) { grid-column: 2; grid-row: 2; }
+.design-preview i:nth-child(4) { grid-column: 2; grid-row: 3; }
+.design-preview-signal { background: #0c1711; border-color: #405640; }
+.design-preview-signal i:nth-child(1) { background: linear-gradient(180deg, #c2fb69, #213e2c); }
+.design-preview-signal i:nth-child(2) { background: linear-gradient(90deg, #c2fb69 0 36%, #304137 36%); }
+.design-preview-signal i:nth-child(3), .design-preview-signal i:nth-child(4) { background: #203129; }
+.design-preview-prism { background: radial-gradient(circle at 82% 14%, #988aff, transparent 40%), linear-gradient(135deg, #183d59, #27244a); border-color: #7285bb; }
+.design-preview-prism i { border: 1px solid rgba(220, 246, 255, 0.28); background: rgba(139, 227, 244, 0.35); box-shadow: inset 0 1px rgba(255, 255, 255, 0.36); }
+.design-preview-prism i:nth-child(1) { background: linear-gradient(180deg, rgba(196, 225, 255, 0.7), rgba(92, 114, 190, 0.35)); }
+.design-preview-field { background: #f3ead8; border-color: #c8b598; }
+.design-preview-field i { border-radius: 2px; }
+.design-preview-field i:nth-child(1) { background: linear-gradient(180deg, #a86737, #6c553b); }
+.design-preview-field i:nth-child(2) { background: linear-gradient(90deg, #6a754a 0 42%, #dfd2bb 42%); }
+.design-preview-field i:nth-child(3) { background: #dfd2bb; }
+.design-preview-field i:nth-child(4) { background: #c8b598; }
+.design-preview-terminal { background-color: #07140c; background-image: linear-gradient(rgba(104, 255, 151, 0.1) 1px, transparent 1px), linear-gradient(90deg, rgba(104, 255, 151, 0.1) 1px, transparent 1px); background-size: 8px 8px; border-color: #347149; }
+.design-preview-terminal i { border: 1px solid rgba(112, 240, 161, 0.42); border-radius: 1px; background: rgba(112, 240, 161, 0.19); }
+.design-preview-terminal i:nth-child(1) { background: linear-gradient(180deg, #70f0a1, #153922); }
+.design-choice-name { align-self: end; font-weight: 800; }
+.design-choice-desc { align-self: start; color: var(--muted); font-size: 12px; line-height: 1.38; }
+
+/* Prism Glass — floating glass planes, blue-violet light, generous rounded
+ * geometry. Reduced-effects users still get opaque, inexpensive surfaces. */
+html[data-design="prism"] {
+  --radius: 24px;
+  --radius-sm: 15px;
+  --bg: #0c1325;
+  --bg-grad-a: #16294d;
+  --bg-grad-b: #35264b;
+  --panel: rgba(19, 27, 53, 0.78);
+  --panel-raised: #17213a;
+  --line: rgba(184, 210, 255, 0.19);
+  --text: #edf3ff;
+  --muted: #a9b6d0;
+  --accent: #79dce9;
+  --accent-strong: #c2f4ff;
+  --accent-soft: rgba(121, 220, 233, 0.15);
+  --on-accent: #102033;
+  --glass-bg: rgba(20, 31, 62, 0.72);
+  --glass-bg-strong: rgba(30, 42, 78, 0.92);
+  --glass-border: rgba(190, 219, 255, 0.23);
+  --glass-highlight: rgba(244, 250, 255, 0.12);
+  --glass-shadow: rgba(3, 7, 24, 0.58);
+  --chart-1: #79dce9;
+  --chart-2: #a797ff;
+  --chart-grid: rgba(185, 202, 255, 0.16);
+  --chart-text: #a9b6d0;
+}
+html[data-theme="light"][data-design="prism"] {
+  --bg: #f4f8fc;
+  --bg-grad-a: #d9edf4;
+  --bg-grad-b: #e9e4f7;
+  --panel: rgba(255, 255, 255, 0.76);
+  --panel-raised: #f7fbff;
+  --line: #cedbe8;
+  --text: #182639;
+  --muted: #53677f;
+  --accent: #287f96;
+  --accent-strong: #1c6478;
+  --accent-soft: rgba(40, 127, 150, 0.12);
+  --on-accent: #ffffff;
+  --glass-bg: rgba(255, 255, 255, 0.74);
+  --glass-bg-strong: rgba(248, 252, 255, 0.94);
+  --glass-border: rgba(103, 134, 169, 0.25);
+  --glass-highlight: rgba(255, 255, 255, 0.94);
+  --glass-shadow: rgba(45, 65, 99, 0.17);
+  --chart-1: #287f96;
+  --chart-2: #725ab4;
+  --chart-text: #53677f;
+}
+html[data-theme="amoled"][data-design="prism"] {
+  --bg: #000000;
+  --bg-grad-a: #0b1020;
+  --bg-grad-b: #171025;
+  --panel-raised: #0a0d18;
+  --line: rgba(190, 219, 255, 0.16);
+  --accent: #79dce9;
+  --accent-strong: #c2f4ff;
+  --accent-soft: rgba(121, 220, 233, 0.15);
+  --glass-bg: rgba(255, 255, 255, 0.035);
+  --glass-bg-strong: rgba(255, 255, 255, 0.065);
+  --glass-border: rgba(190, 219, 255, 0.19);
+  --glass-highlight: rgba(255, 255, 255, 0.07);
+  --chart-1: #79dce9;
+  --chart-2: #a797ff;
+}
+html[data-design="prism"] body {
+  background: radial-gradient(ellipse 640px 520px at 82% 0%, rgba(120, 138, 255, 0.18), transparent 70%), radial-gradient(ellipse 700px 480px at 8% 2%, rgba(77, 207, 224, 0.12), transparent 70%), linear-gradient(150deg, var(--bg), var(--bg-grad-a) 52%, var(--bg));
+  background-attachment: scroll;
+}
+html[data-design="prism"] .sidebar {
+  margin-block: 12px;
+  margin-inline-start: 12px;
+  height: calc(100vh - 24px);
+  border: 1px solid var(--glass-border);
+  border-radius: 24px;
+  background: linear-gradient(160deg, var(--glass-bg-strong), var(--panel-raised));
+}
+html[data-design="prism"] .app-header {
+  margin: 10px 16px 0;
+  border: 1px solid var(--glass-border);
+  border-radius: 20px;
+  box-shadow: 0 10px 28px -20px var(--glass-shadow), inset 0 1px 0 var(--glass-highlight);
+}
+html[data-design="prism"] .app-header::after {
+  background: repeating-radial-gradient(circle at 50% 50%, transparent 0 13px, rgba(121, 220, 233, 0.15) 13.5px 14.5px, transparent 15px 28px);
+}
+html[data-design="prism"] .card {
+  border-color: var(--glass-border);
+  border-radius: 22px;
+  background: linear-gradient(145deg, var(--glass-bg-strong), var(--glass-bg) 72%, var(--panel-raised));
+  box-shadow: 0 18px 42px -30px var(--glass-shadow), inset 0 1px 0 var(--glass-highlight);
+}
+html[data-design="prism"] .app-nav .tab.active { background: linear-gradient(100deg, var(--accent-soft), rgba(167, 151, 255, 0.08)); }
+html[data-design="prism"] button { border-radius: 999px; }
+html[data-design="prism"] input, html[data-design="prism"] select { border-radius: 13px; }
+
+/* Field Manual — a quiet editorial hierarchy, ink-like borders and paper
+ * surfaces. Headings shift to a bookish voice; cards lose the floating glow. */
+html[data-design="field"] {
+  --radius: 5px;
+  --radius-sm: 4px;
+  --bg: #17130f;
+  --bg-grad-a: #382b20;
+  --bg-grad-b: #302e24;
+  --panel: rgba(34, 29, 23, 0.9);
+  --panel-raised: #211c16;
+  --line: rgba(225, 203, 172, 0.2);
+  --text: #f1e8d9;
+  --muted: #bcae99;
+  --accent: #dfa76b;
+  --accent-strong: #f1c792;
+  --accent-soft: rgba(223, 167, 107, 0.13);
+  --on-accent: #2b1d0f;
+  --glass-bg: #241f18;
+  --glass-bg-strong: #292219;
+  --glass-border: rgba(225, 203, 172, 0.2);
+  --glass-highlight: transparent;
+  --glass-shadow: rgba(10, 7, 3, 0.22);
+  --code-bg: #17130f;
+  --pre-bg: #17130f;
+  --chart-1: #dfa76b;
+  --chart-2: #91a06b;
+  --chart-grid: rgba(225, 203, 172, 0.15);
+  --chart-text: #bcae99;
+}
+html[data-theme="light"][data-design="field"] {
+  --bg: #f4efe4;
+  --bg-grad-a: #e8decb;
+  --bg-grad-b: #e3e3d2;
+  --panel: rgba(255, 251, 243, 0.9);
+  --panel-raised: #fffaf0;
+  --line: #d8cdb9;
+  --text: #2e291f;
+  --muted: #736a5b;
+  --accent: #8d5d31;
+  --accent-strong: #704822;
+  --accent-soft: rgba(141, 93, 49, 0.12);
+  --on-accent: #ffffff;
+  --glass-bg: #fffaf0;
+  --glass-bg-strong: #fffdf8;
+  --glass-border: #d8cdb9;
+  --glass-highlight: #ffffff;
+  --glass-shadow: rgba(74, 57, 35, 0.12);
+  --code-bg: #eae2d3;
+  --pre-bg: #eee7d9;
+  --chart-1: #8d5d31;
+  --chart-2: #596b3c;
+  --chart-grid: #d8cdb9;
+  --chart-text: #736a5b;
+}
+html[data-theme="amoled"][data-design="field"] {
+  --bg: #000000;
+  --line: rgba(226, 190, 143, 0.2);
+  --accent: #dfa76b;
+  --accent-strong: #f1c792;
+  --accent-soft: rgba(223, 167, 107, 0.13);
+  --glass-bg: rgba(255, 255, 255, 0.035);
+  --glass-bg-strong: rgba(255, 255, 255, 0.055);
+  --glass-border: rgba(226, 190, 143, 0.19);
+  --glass-highlight: rgba(255, 255, 255, 0.045);
+  --chart-1: #dfa76b;
+  --chart-2: #a8b47a;
+}
+html[data-design="field"] body { background: linear-gradient(180deg, var(--bg-grad-a), var(--bg) 340px); background-attachment: scroll; }
+html[data-design="field"] .sidebar { border-inline-end-width: 2px; background: var(--panel-raised); }
+html[data-design="field"] .brand-mark { border-radius: 4px; box-shadow: none; }
+html[data-design="field"] .app-nav .tab { border-radius: 0; border-inline-start: 1px solid var(--line); }
+html[data-design="field"] .app-nav .tab.active { background: transparent; border-inline-start: 3px solid var(--accent); color: var(--text); box-shadow: none; }
+html[data-design="field"] .app-header { background: var(--panel-raised); box-shadow: none; backdrop-filter: none; -webkit-backdrop-filter: none; }
+html[data-design="field"] .app-header::after { display: none; }
+html[data-design="field"] .page-heading { padding-block-end: 16px; border-block-end: 1px solid var(--line); }
+html[data-design="field"] .page-heading h2, html[data-design="field"] .card > h2, html[data-design="field"] .control-panel h3 { font-family: Georgia, "Times New Roman", serif; font-weight: 500; letter-spacing: 0; }
+html[data-design="field"] .card { border-radius: 4px; background: var(--panel-raised); box-shadow: none; }
+html[data-design="field"] .grid > .card { border-block-start: 2px solid var(--accent); }
+html[data-design="field"] .control-panel { border-radius: 4px; box-shadow: none; }
+html[data-design="field"] button.primary { border-radius: 4px; box-shadow: none; }
+html[data-design="field"] th { border-block-end: 2px solid var(--accent); }
+
+/* Terminal Grid — compact, square-edged and data-forward, with a quiet grid
+ * and monospaced readings. No animation or backdrop sampling is required. */
+html[data-design="terminal"] {
+  --radius: 3px;
+  --radius-sm: 3px;
+  --bg: #050f08;
+  --bg-grad-a: #071d12;
+  --bg-grad-b: #0a2115;
+  --panel: rgba(10, 24, 15, 0.92);
+  --panel-raised: #0d1a11;
+  --line: rgba(117, 227, 150, 0.23);
+  --text: #e0f9e7;
+  --muted: #8eb39a;
+  --accent: #70f0a1;
+  --accent-strong: #b5ffca;
+  --accent-soft: rgba(112, 240, 161, 0.13);
+  --on-accent: #08150d;
+  --glass-bg: #0d1a11;
+  --glass-bg-strong: #101f14;
+  --glass-border: rgba(117, 227, 150, 0.25);
+  --glass-highlight: transparent;
+  --glass-shadow: rgba(0, 0, 0, 0.32);
+  --code-bg: #07130b;
+  --pre-bg: #050d08;
+  --chart-1: #70f0a1;
+  --chart-2: #6bc7b0;
+  --chart-grid: rgba(117, 227, 150, 0.17);
+  --chart-text: #8eb39a;
+}
+html[data-theme="light"][data-design="terminal"] {
+  --bg: #eef7ef;
+  --bg-grad-a: #dcefe0;
+  --bg-grad-b: #e3f0e8;
+  --panel: rgba(255, 255, 255, 0.9);
+  --panel-raised: #f8fff9;
+  --line: #c7ddcc;
+  --text: #193321;
+  --muted: #526f5a;
+  --accent: #197449;
+  --accent-strong: #125d39;
+  --accent-soft: rgba(25, 116, 73, 0.11);
+  --on-accent: #ffffff;
+  --glass-bg: #f8fff9;
+  --glass-bg-strong: #ffffff;
+  --glass-border: #c7ddcc;
+  --glass-highlight: #ffffff;
+  --glass-shadow: rgba(31, 70, 43, 0.12);
+  --code-bg: #e2efe5;
+  --pre-bg: #e9f3eb;
+  --chart-1: #197449;
+  --chart-2: #267b89;
+  --chart-grid: #c7ddcc;
+  --chart-text: #526f5a;
+}
+html[data-theme="amoled"][data-design="terminal"] {
+  --bg: #000000;
+  --line: rgba(117, 227, 150, 0.2);
+  --accent: #70f0a1;
+  --accent-strong: #b5ffca;
+  --accent-soft: rgba(112, 240, 161, 0.13);
+  --glass-bg: rgba(255, 255, 255, 0.03);
+  --glass-bg-strong: rgba(255, 255, 255, 0.045);
+  --glass-border: rgba(117, 227, 150, 0.2);
+  --chart-1: #70f0a1;
+  --chart-2: #6bc7b0;
+}
+html[data-design="terminal"] body { background-color: var(--bg); background-image: repeating-linear-gradient(0deg, rgba(112, 240, 161, 0.035) 0 1px, transparent 1px 34px), repeating-linear-gradient(90deg, rgba(112, 240, 161, 0.035) 0 1px, transparent 1px 34px), linear-gradient(180deg, var(--bg-grad-a), var(--bg) 320px); background-attachment: scroll; }
+html[data-theme="light"][data-design="terminal"] body { background-image: repeating-linear-gradient(0deg, rgba(25, 116, 73, 0.035) 0 1px, transparent 1px 34px), repeating-linear-gradient(90deg, rgba(25, 116, 73, 0.035) 0 1px, transparent 1px 34px), linear-gradient(180deg, var(--bg-grad-a), var(--bg) 320px); }
+html[data-design="terminal"] .app-shell { grid-template-columns: 224px minmax(0, 1fr); }
+html[data-design="terminal"] .brand-name, html[data-design="terminal"] .metric, html[data-design="terminal"] .stamp, html[data-design="terminal"] .age, html[data-design="terminal"] code, html[data-design="terminal"] pre, html[data-design="terminal"] .nav-icon { font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace; }
+html[data-design="terminal"] .app-nav .tab { border-radius: 2px; border-inline-start: 1px solid var(--line); }
+html[data-design="terminal"] .app-nav .tab.active { border-inline-start: 3px solid var(--accent); box-shadow: none; }
+html[data-design="terminal"] .app-header { border-block-end: 1px solid var(--accent); box-shadow: none; }
+html[data-design="terminal"] .app-header::after { display: none; }
+html[data-design="terminal"] .card { border-radius: 3px; box-shadow: none; }
+html[data-design="terminal"] .grid > .card { border-block-start: 2px solid var(--accent); }
+html[data-design="terminal"] .control-panel { border-radius: 3px; box-shadow: none; }
+html[data-design="terminal"] button:hover:not(:disabled) { transform: none; }
+
+html[data-effects="reduced"][data-design] {
+  --glass-bg: var(--panel-raised);
+  --glass-bg-strong: var(--panel-raised);
+  --glass-highlight: transparent;
+}
+html[data-theme="amoled"][data-design] body { background: #000000; }
+html[data-theme="amoled"][data-design="field"],
+html[data-theme="amoled"][data-design="terminal"] { --panel-raised: #090d09; }
+
+@media (max-width: 860px) {
+  .app-shell { grid-template-columns: 1fr; }
+  html[data-design="prism"] .sidebar { margin: 0; height: auto; border-radius: 0; border-inline: 0; border-block-start: 0; background: linear-gradient(90deg, var(--panel-raised), var(--bg)); }
+  html[data-design="prism"] .app-header { margin: 0; border-radius: 0; border-inline: 0; border-block-start: 0; }
+  html[data-design="terminal"] .app-shell { grid-template-columns: 1fr; }
+}
+@media (max-width: 620px) {
+  .design-grid { grid-template-columns: minmax(0, 1fr); }
+  .design-choice { min-height: 92px; }
+}

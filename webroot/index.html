@@ -415,6 +415,32 @@
         <p class="hint" data-i18n="display.langHint">Applies immediately.</p>
       </div>
       <div class="field">
+        <span class="field-label" id="designChoicesLabel" data-i18n="display.design">Visual design</span>
+        <div class="design-grid" id="designChoices" role="group" aria-labelledby="designChoicesLabel">
+          <button type="button" class="design-choice" data-design-choice="signal" aria-pressed="false">
+            <span class="design-preview design-preview-signal" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+            <span class="design-choice-name" data-i18n="display.design.signal">Signal Console</span>
+            <span class="design-choice-desc" data-i18n="display.design.signalHint">Layered command center with restrained signal-lime accents.</span>
+          </button>
+          <button type="button" class="design-choice" data-design-choice="prism" aria-pressed="false">
+            <span class="design-preview design-preview-prism" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+            <span class="design-choice-name" data-i18n="display.design.prism">Prism Glass</span>
+            <span class="design-choice-desc" data-i18n="display.design.prismHint">Floating glass layers, cool light, and luminous depth.</span>
+          </button>
+          <button type="button" class="design-choice" data-design-choice="field" aria-pressed="false">
+            <span class="design-preview design-preview-field" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+            <span class="design-choice-name" data-i18n="display.design.field">Field Manual</span>
+            <span class="design-choice-desc" data-i18n="display.design.fieldHint">Warm editorial structure, paper tones, and quiet typography.</span>
+          </button>
+          <button type="button" class="design-choice" data-design-choice="terminal" aria-pressed="false">
+            <span class="design-preview design-preview-terminal" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+            <span class="design-choice-name" data-i18n="display.design.terminal">Terminal Grid</span>
+            <span class="design-choice-desc" data-i18n="display.design.terminalHint">Dense technical console with crisp grids and monospaced signals.</span>
+          </button>
+        </div>
+        <p class="hint" data-i18n="display.designHint">Each choice changes the visual language across the whole interface.</p>
+      </div>
+      <div class="field">
         <span class="field-label" data-i18n="display.theme">Theme</span>
         <div class="segmented" id="themeChoices">
           <button type="button" class="seg" data-theme-choice="dark" aria-pressed="false" data-i18n="display.theme.dark">Dark</button>

@@ -406,6 +406,16 @@ export default {
 
   // --- display settings -----------------------------------------------
   "display.title": "المظهر",
+  "display.design": "التصميم البصري",
+  "display.designHint": "كل اختيار بيغيّر اللغة البصرية للواجهة كلها.",
+  "display.design.signal": "Signal Console",
+  "display.design.signalHint": "غرفة تحكم بطبقات ولمسات ليمونية هادية.",
+  "display.design.prism": "Prism Glass",
+  "display.design.prismHint": "طبقات زجاجية عائمة، ألوان باردة وعمق مضيء.",
+  "display.design.field": "Field Manual",
+  "display.design.fieldHint": "تنظيم تحريري دافئ، ألوان ورق وخطوط هادية.",
+  "display.design.terminal": "Terminal Grid",
+  "display.design.terminalHint": "كونسول تقني مكثف، شبكة دقيقة وإشارات أحادية العرض.",
   "display.language": "اللغة",
   "display.lang.en": "English",
   "display.lang.ar": "العربية",

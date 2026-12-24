@@ -404,6 +404,16 @@ export default {
 
   // --- display settings -----------------------------------------------
   "display.title": "Display",
+  "display.design": "Visual design",
+  "display.designHint": "Each choice changes the visual language across the whole interface.",
+  "display.design.signal": "Signal Console",
+  "display.design.signalHint": "Layered command center with restrained signal-lime accents.",
+  "display.design.prism": "Prism Glass",
+  "display.design.prismHint": "Floating glass layers, cool light, and luminous depth.",
+  "display.design.field": "Field Manual",
+  "display.design.fieldHint": "Warm editorial structure, paper tones, and quiet typography.",
+  "display.design.terminal": "Terminal Grid",
+  "display.design.terminalHint": "Dense technical console with crisp grids and monospaced signals.",
   "display.language": "Language",
   "display.lang.en": "English",
   "display.lang.ar": "العربية",

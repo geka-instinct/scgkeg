@@ -1118,13 +1118,13 @@ async function refreshEnvironment() {
 }
 
 /* ---------- display settings ---------- */
-// Theme, language and glass effects are page state, kept in this app's own
+// Theme, language, design family and glass effects are page state, kept in this app's own
 // browser storage by prefs.js. Nothing here writes a module config file:
 // display preferences are not module settings, and database.sh only accepts
 // the module's own files.
 function prefsApi() {
   return globalThis.__scgkegPrefs || {
-    get: () => ({ theme: "dark", lang: "en", effects: "reduced", refreshSeconds: 30 }),
+    get: () => ({ theme: "dark", lang: "en", design: "signal", effects: "reduced", refreshSeconds: 30 }),
     set: () => ({})
   };
 }
@@ -1137,6 +1137,9 @@ function paintPrefControls() {
   if (autoRefresh) autoRefresh.value = String(prefs.refreshSeconds);
   document.querySelectorAll("[data-theme-choice]").forEach(button => {
     button.setAttribute("aria-pressed", button.dataset.themeChoice === prefs.theme ? "true" : "false");
+  });
+  document.querySelectorAll("[data-design-choice]").forEach(button => {
+    button.setAttribute("aria-pressed", button.dataset.designChoice === prefs.design ? "true" : "false");
   });
   document.querySelectorAll("[data-effects-choice]").forEach(button => {
     button.setAttribute("aria-pressed", button.dataset.effectsChoice === prefs.effects ? "true" : "false");
@@ -1172,6 +1175,14 @@ function bindDisplaySettings() {
   document.querySelectorAll("[data-theme-choice]").forEach(button => {
     button.addEventListener("click", () => {
       prefsApi().set({ theme: button.dataset.themeChoice });
+      paintPrefControls();
+      redrawLast();
+      announceSaved();
+    });
+  });
+  document.querySelectorAll("[data-design-choice]").forEach(button => {
+    button.addEventListener("click", () => {
+      prefsApi().set({ design: button.dataset.designChoice });
       paintPrefControls();
       redrawLast();
       announceSaved();
