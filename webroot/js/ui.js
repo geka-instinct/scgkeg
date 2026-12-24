@@ -593,8 +593,10 @@ function startLightRefresh() {
 
 function activateTab(name) {
   const current = document.querySelector("section.active")?.id;
-  if (current === name) return;
   const marked = tabForSection(name);
+  const sectionSelect = document.querySelector("[data-tab-select]");
+  if (sectionSelect && Array.from(sectionSelect.options).some(option => option.value === marked)) sectionSelect.value = marked;
+  if (current === name) return;
   document.querySelectorAll(".tab").forEach(tab => {
     const active = tab.dataset.tab === marked;
     tab.classList.toggle("active", active);
@@ -1928,6 +1930,10 @@ function bind() {
     activateTab("dashboard");
   });
   document.querySelectorAll(".tab").forEach(tab => tab.addEventListener("click", () => activateTab(tab.dataset.tab)));
+  document.querySelector("[data-tab-select]")?.addEventListener("change", event => {
+    const target = Array.from(document.querySelectorAll("section")).find(section => section.id === event.currentTarget.value);
+    if (target) activateTab(target.id);
+  });
 
   $("refreshClients")?.addEventListener("click", () => refreshPage("devices"));
   $("refreshQuotas")?.addEventListener("click", () => refreshPage("quotas"));
