@@ -355,6 +355,48 @@ check(/localStorage/.test(prefs), "the display preferences persist in this app's
 check(!/database\.sh|api\./.test(prefs),
   "the display preferences never touch the module's own config");
 
+function loadPreferences(saved, mobile = false, storage = new Map()) {
+  const attributes = {};
+  if (saved !== null && saved !== undefined) storage.set("scgkeg.webui.settings", saved);
+  const localStorage = {
+    getItem(key) { return storage.has(key) ? storage.get(key) : null; },
+    setItem(key, value) { storage.set(key, value); }
+  };
+  const window = { localStorage, matchMedia: () => ({ matches: mobile }) };
+  const document = {
+    documentElement: { setAttribute(name, value) { attributes[name] = value; } },
+    querySelector() { return null; }
+  };
+  runInNewContext(prefs, { window, document, navigator: { language: "en" } });
+  return { preferences: window.__scgkegPrefs, attributes, storage };
+}
+const freshMobilePreferences = loadPreferences(null, true);
+check(freshMobilePreferences.preferences.get().effects === "reduced",
+  "a fresh mobile profile defaults to reduced effects");
+check(freshMobilePreferences.preferences.get().refreshSeconds === 30,
+  "a fresh profile keeps the current default auto-refresh interval");
+const freshDesktopPreferences = loadPreferences(null, false);
+check(freshDesktopPreferences.preferences.get().effects === "reduced",
+  "a fresh desktop profile also defaults to reduced effects");
+const legacyFullPreferences = loadPreferences(JSON.stringify({ theme: "dark", lang: "en", effects: "full", refreshSeconds: 60 }), true);
+check(legacyFullPreferences.preferences.get().effects === "reduced",
+  "a saved Full choice migrates to Reduced once");
+check(legacyFullPreferences.storage.get("scgkeg.webui.effects-migration") === "reduced-v1",
+  "the one-time effects migration records its version");
+const migratedStored = JSON.parse(legacyFullPreferences.storage.get("scgkeg.webui.settings"));
+check(migratedStored.effects === "reduced" && migratedStored.refreshSeconds === 60,
+  "migration stores Reduced without dropping the saved auto-refresh interval");
+legacyFullPreferences.preferences.set({ effects: "full" });
+const explicitFullPreferences = loadPreferences(null, true, legacyFullPreferences.storage);
+check(explicitFullPreferences.preferences.get().effects === "full",
+  "a later explicit Full choice survives another load");
+check(explicitFullPreferences.preferences.get().refreshSeconds === 60,
+  "later Full choice still preserves the saved auto-refresh interval");
+check(css.includes('html[data-effects="reduced"] .card')
+  && css.includes("backdrop-filter: none;")
+  && css.includes("-webkit-backdrop-filter: none;"),
+  "reduced effects disable backdrop compositing, not just blur");
+
 // --- 7. the lookup itself ------------------------------------------------
 for (const lang of ["en", "ar"]) {
   i18n.setLang(lang);

@@ -59,6 +59,7 @@ let moduleDir = null;
 let bridgeInfo = null;
 let managerLabel = null;
 let stateRoot = null;
+let activeExecCalls = 0;
 // The raw return shape the last callback delivered ("kernelsu-object" for
 // the (errno, stdout, stderr) triple, else the sync-style shape). Read by
 // probeBridge() right after its own probe call, while it is still fresh.
@@ -347,11 +348,20 @@ export async function resolveStateRoot() {
   return stateRoot;
 }
 
+export function bridgeBusy() {
+  return activeExecCalls > 0;
+}
+
 export async function execRaw(command, timeoutMs = TIMEOUT_STATUS_MS) {
-  const info = await probeBridge();
-  if (!info.ok) throw new Error(info.detail);
-  if (info.callForm === "callback") return callbackExec(command, timeoutMs);
-  return syncExec(command);
+  activeExecCalls++;
+  try {
+    const info = await probeBridge();
+    if (!info.ok) throw new Error(info.detail);
+    if (info.callForm === "callback") return await callbackExec(command, timeoutMs);
+    return syncExec(command);
+  } finally {
+    activeExecCalls--;
+  }
 }
 
 function shellQuote(value) {

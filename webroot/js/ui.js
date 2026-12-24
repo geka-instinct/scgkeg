@@ -7,7 +7,7 @@
  * script duplicated the whole controller in api.js/ui.js and drifted).
  */
 
-import api, { assertRate, assertDuration, assertMAC, parseJobStatus, setTranslator } from "./api.js";
+import api, { assertRate, assertDuration, assertMAC, parseJobStatus, setTranslator, bridgeBusy } from "./api.js";
 import { parseDaily, formatBytes, bindResponsive, redrawLast } from "./charts.js";
 import { t, getLang, setLang, applyToDom, enumLabel } from "./i18n.js";
 
@@ -572,6 +572,7 @@ function refreshPage(name, { automatic = false, freshDevices = false } = {}) {
 
 function lightRefresh() {
   if (document.visibilityState !== "visible") return;
+  if (bridgeBusy()) return;
   const section = document.querySelector("section.active");
   if (!section || ["bandwidth", "device", "admin", "settings", "display"].includes(section.id)) return;
   if (document.querySelector('[aria-busy="true"]')) return;

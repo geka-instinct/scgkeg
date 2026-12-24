@@ -24,7 +24,7 @@ copyFileSync(join(projectRoot, "webroot/js/api.js"), apiPath);
 const apiModule = await import(pathToFileURL(apiPath).href);
 const api = apiModule.default;
 const { assertRate, normalizeExecResult, probeBridge, resetBridgeState, resolveStateRoot,
-  startDetached, execRaw, run, runStatus, syncExec, setTranslator } = apiModule;
+  startDetached, execRaw, run, runStatus, syncExec, setTranslator, bridgeBusy } = apiModule;
 
 let passed = 0;
 let failed = 0;
@@ -93,6 +93,22 @@ function kernelSUBridge(shell) {
         const r = shell.runCmd(cmd);
         const cb = globalThis[cbName];
         if (typeof cb === "function") cb(r.code, r.stdout, "");
+        return undefined;
+      }
+      return shell.runCmd(cmd).stdout;
+    }
+  };
+}
+
+function delayedKernelSUBridge(shell, delayMs = 25) {
+  return {
+    exec(cmd, _options, cbName) {
+      if (cbName !== undefined) {
+        const r = shell.runCmd(cmd);
+        setTimeout(() => {
+          const cb = globalThis[cbName];
+          if (typeof cb === "function") cb(r.code, r.stdout, "");
+        }, delayMs);
         return undefined;
       }
       return shell.runCmd(cmd).stdout;
@@ -220,6 +236,17 @@ try {
   contains(detachedCmd, "2>&1", "startDetached: stderr goes to the log file");
   contains(detachedCmd, "< /dev/null", "startDetached: stdin is closed");
   contains(detachedCmd, " & echo ", "startDetached: the command backgrounds and echoes its id");
+
+  // --- 2b. the refresh guard can see a callback command in flight ---------
+  resetBridgeState();
+  const delayedShell = makeShell();
+  globalThis.ksu = delayedKernelSUBridge(delayedShell);
+  info = await probeBridge();
+  eq(info.callForm, "callback", "delayed KernelSU probe: callback form selected");
+  const pendingCall = execRaw("echo delayed");
+  check(bridgeBusy(), "bridgeBusy: true while the callback is pending");
+  await pendingCall;
+  check(!bridgeBusy(), "bridgeBusy: false after the callback settles");
 
   // --- 3. APatch/MMRL object shape --------------------------------------
   resetBridgeState();
@@ -363,6 +390,7 @@ resetBridgeState();
     contains(pageHtml, 'id="brandHome"', "index.html: the brand provides a home navigation target");
     contains(uiSource, 'document.querySelector(\'[aria-busy="true"]\')', "ui.js: polling skips real in-flight actions, not disabled controls");
     contains(uiSource, "running.promise.then(refreshAgain, refreshAgain)", "ui.js: a fresh device request runs after an older coalesced read");
+    contains(uiSource, "if (bridgeBusy()) return;", "ui.js: background refresh skips active bridge work");
     contains(uiSource, "quotaCell", "ui.js: the quota field is rendered, not dropped");
     check(!uiSource.includes("Bridge error"), "ui.js: a failed status read is not reported as a bridge error");
     contains(uiSource, 'service.unavailable', "ui.js: a failed status read says the status is unavailable");
@@ -611,6 +639,7 @@ export function assertMAC(value) { return String(value); }
 export async function run() { return { ok: false, stdout: "", code: 1, stderr: "no device" }; }
 export function parseJobStatus(value) { return value; }
 export function setTranslator() {}
+export function bridgeBusy() { return false; }
 const stubbed = async () => ({ ok: false, stdout: "", code: 1 });
 const base = {
   bridgeInfo: async () => ({ ok: true, manager: "KernelSU", callForm: "callback", returnShape: "object" }),

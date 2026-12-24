@@ -12,6 +12,10 @@
  */
 (function () {
   var KEY = "scgkeg.webui.settings";
+  // Migrate legacy Full once; a later explicit Full choice must persist.
+  var MIGRATION_KEY = "scgkeg.webui.effects-migration";
+  var MIGRATION_VERSION = "reduced-v1";
+  var FORCE_REDUCED_THIS_LOAD = false;
   var DEFAULTS = { theme: "dark", lang: "", effects: "reduced", refreshSeconds: 30 };
   var THEMES = ["dark", "light", "amoled"];
   var LANGS = ["en", "ar"];
@@ -43,7 +47,7 @@
     var prefs = {
       theme: pick(stored.theme, THEMES, DEFAULTS.theme),
       lang: pick(stored.lang, LANGS, DEFAULTS.lang),
-      effects: pick(stored.effects, EFFECTS, DEFAULTS.effects),
+      effects: pick(FORCE_REDUCED_THIS_LOAD ? "reduced" : stored.effects, EFFECTS, DEFAULTS.effects),
       refreshSeconds: pickNumber(stored.refreshSeconds, REFRESH_SECONDS, DEFAULTS.refreshSeconds)
     };
     // No stored choice means the device language decides, and it is not
@@ -53,6 +57,27 @@
     return prefs;
   }
 
+  function migrateSavedFullEffects() {
+    try {
+      if (window.localStorage.getItem(MIGRATION_KEY) === MIGRATION_VERSION) return;
+      var raw = window.localStorage.getItem(KEY);
+      if (raw) {
+        try {
+          var stored = JSON.parse(raw);
+          if (stored && typeof stored === "object" && stored.effects === "full") {
+            FORCE_REDUCED_THIS_LOAD = true;
+            stored.effects = "reduced";
+            window.localStorage.setItem(KEY, JSON.stringify(stored));
+          }
+        } catch (_) { /* invalid storage is handled by read() */ }
+      }
+      window.localStorage.setItem(MIGRATION_KEY, MIGRATION_VERSION);
+    } catch (_) {
+      // Storage can be unavailable in a locked-down WebView; default still applies.
+    }
+  }
+
+  migrateSavedFullEffects();
   var prefs = read();
 
   function apply() {
