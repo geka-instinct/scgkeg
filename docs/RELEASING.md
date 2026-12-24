@@ -6,8 +6,10 @@ The order below is not a preference: it is what the workflow in
 1. **Bump on a branch, through a PR.** In `module.prop` set `version=vX.Y.Z` and
    `versionCode` to `(major*100 + minor*10 + patch) * 1000 + 01` (v1.4.4 →
    144001, v1.5.1 → 151001; the artifact counter on main advances it by one per
-   uploaded artifact after that). Add the CHANGELOG section in the same commit.
-   Open the PR.
+   uploaded artifact after that). Add the CHANGELOG section and
+   `release-notes/vX.Y.Z.md` in the same commit. The release title is the tag
+   name; the notes file is the exact public body. Open the PR and review the
+   tag, title and body before any tag is pushed.
 
    **The numbering rule that keeps updates arriving:** a release code is
    `version_number * 1000 + counter`, and any non-main build (branch or PR) is
@@ -48,12 +50,15 @@ The order below is not a preference: it is what the workflow in
 4. **Wait for the test job on the merge commit to conclude success.** Tag a red
    main and the release job's `needs: test` fails anyway.
 
-5. **Tag that exact commit and push the tag.** Lightweight tag, matching the
-   earlier releases: `git tag vX.Y.Z <merge-sha> && git push origin vX.Y.Z`.
+5. **Only after reviewing the release metadata, tag that exact commit and push
+   the tag.** Lightweight tag, matching the earlier releases:
+   `git tag vX.Y.Z <merge-sha> && git push origin vX.Y.Z`. This push starts the
+   public release workflow automatically.
 
-6. **Let the tag run do the release.** Its `release` job builds
+6. **Let the tag run publish the reviewed payload.** Its `release` job builds
    `dist/scgkeg-vX.Y.Z.zip` with `--zip-url` for that tag, publishes it with
-   generated release notes, and commits `update.json` for the new version back
+   title equal to the tag and the exact body in
+   `release-notes/vX.Y.Z.md`, and commits `update.json` for the new version back
    to main.
 
 7. **Verify, in this order.** The asset URL resolves
@@ -62,7 +67,7 @@ The order below is not a preference: it is what the workflow in
    local preview build (CI rebuilds from the tag, so the bytes differ); and
    `update.json` on main names the new version, versionCode and zip URL.
 
-8. **If the release job fails after the tag,** delete the tag (and the draft
-   release, if one was created), fix the cause, and tag again. `update.json`
+8. **If the release job fails after the tag,** delete the tag and any release
+   the action created, fix the cause, and tag again. `update.json`
    only changes when the release job reaches its last step, so a failed run
    leaves it on the previous version.
