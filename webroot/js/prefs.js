@@ -12,14 +12,20 @@
  */
 (function () {
   var KEY = "scgkeg.webui.settings";
-  var DEFAULTS = { theme: "dark", lang: "", effects: "full" };
+  var DEFAULTS = { theme: "dark", lang: "", effects: "reduced", refreshSeconds: 30 };
   var THEMES = ["dark", "light", "amoled"];
   var LANGS = ["en", "ar"];
   var EFFECTS = ["full", "reduced"];
+  var REFRESH_SECONDS = [0, 15, 30, 60];
   var THEME_COLOR = { dark: "#111827", light: "#eef2f8", amoled: "#000000" };
 
   function pick(value, allowed, fallback) {
     return allowed.indexOf(value) === -1 ? fallback : value;
+  }
+
+  function pickNumber(value, allowed, fallback) {
+    var number = Number(value);
+    return allowed.indexOf(number) === -1 ? fallback : number;
   }
 
   function deviceLang() {
@@ -37,7 +43,8 @@
     var prefs = {
       theme: pick(stored.theme, THEMES, DEFAULTS.theme),
       lang: pick(stored.lang, LANGS, DEFAULTS.lang),
-      effects: pick(stored.effects, EFFECTS, DEFAULTS.effects)
+      effects: pick(stored.effects, EFFECTS, DEFAULTS.effects),
+      refreshSeconds: pickNumber(stored.refreshSeconds, REFRESH_SECONDS, DEFAULTS.refreshSeconds)
     };
     // No stored choice means the device language decides, and it is not
     // written back until the user picks one, so the page follows a device
@@ -64,7 +71,8 @@
       window.localStorage.setItem(KEY, JSON.stringify({
         theme: prefs.theme,
         lang: prefs.lang,
-        effects: prefs.effects
+        effects: prefs.effects,
+        refreshSeconds: prefs.refreshSeconds
       }));
     } catch (_) {
       // Storage can be unavailable in a locked-down WebView. The page still
@@ -77,14 +85,16 @@
     themes: THEMES,
     langs: LANGS,
     effects: EFFECTS,
+    refreshSeconds: REFRESH_SECONDS,
     get: function () {
-      return { theme: prefs.theme, lang: prefs.lang, effects: prefs.effects };
+      return { theme: prefs.theme, lang: prefs.lang, effects: prefs.effects, refreshSeconds: prefs.refreshSeconds };
     },
     set: function (patch) {
       var next = patch || {};
       if (next.theme !== undefined) prefs.theme = pick(next.theme, THEMES, prefs.theme);
       if (next.lang !== undefined) prefs.lang = pick(next.lang, LANGS, prefs.lang);
       if (next.effects !== undefined) prefs.effects = pick(next.effects, EFFECTS, prefs.effects);
+      if (next.refreshSeconds !== undefined) prefs.refreshSeconds = pickNumber(next.refreshSeconds, REFRESH_SECONDS, prefs.refreshSeconds);
       apply();
       save();
       return window.__scgkegPrefs.get();

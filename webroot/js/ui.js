@@ -53,9 +53,11 @@ function busy(button, isBusy) {
     button.dataset.label = button.textContent;
     button.textContent = t("common.working");
     button.disabled = true;
+    button.setAttribute("aria-busy", "true");
   } else {
     button.textContent = button.dataset.label || button.textContent;
     button.disabled = false;
+    button.removeAttribute("aria-busy");
   }
 }
 
@@ -521,41 +523,85 @@ export function tabForSection(name) {
   return name === "device" ? "devices" : name;
 }
 
-// A light refresh of whatever section is on screen. Five seconds, only while
-// the page is visible and no job is running, and it reuses the section's own
-// refresh instead of reloading: he asked for the page to keep itself current
-// without a manual refresh, and for it to stay light.
-const LIGHT_REFRESH_MS = 5000;
+// Refresh only the open page. A screen switch is navigation, not a refresh
+// command; same-page reads share one in-flight promise so a timer and a tap
+// cannot queue duplicate bridge calls.
+const pageRefreshes = new Map();
 let lightTimer = null;
+
+function coalescedRefresh(key, task, options = {}) {
+  const running = pageRefreshes.get(key);
+  if (running) {
+    if (options.freshDevices && !running.freshDevices) {
+      const refreshAgain = () => coalescedRefresh(key, task, options);
+      return running.promise.then(refreshAgain, refreshAgain);
+    }
+    return running.promise;
+  }
+  const entry = { freshDevices: Boolean(options.freshDevices), promise: null };
+  const promise = Promise.resolve().then(task).finally(() => {
+    if (pageRefreshes.get(key) === entry) pageRefreshes.delete(key);
+  });
+  entry.promise = promise;
+  pageRefreshes.set(key, entry);
+  return promise;
+}
+
+function refreshPage(name, { automatic = false, freshDevices = false } = {}) {
+  if (automatic && name === "admin") return Promise.resolve();
+  return coalescedRefresh(name, async () => {
+    if (name === "dashboard") {
+      await refreshDashboard();
+      await Promise.all([refreshKernel(), refreshOffloadState()]);
+    } else if (name === "devices") {
+      await refreshDevices({ fresh: freshDevices });
+      await refreshClients();
+    } else if (name === "portal") {
+      await refreshPortal();
+    } else if (name === "analytics") {
+      await Promise.all([refreshAnalytics(), refreshTrafficDevices()]);
+    } else if (name === "quotas") {
+      await refreshQuotas();
+    } else if (name === "admin") {
+      await Promise.all([refreshAdmin(), refreshEnvironment(), refreshQuotas()]);
+    } else if (name === "display") {
+      paintPrefControls();
+    }
+  }, { freshDevices });
+}
 
 function lightRefresh() {
   if (document.visibilityState !== "visible") return;
-  if (document.querySelector("button[disabled]")) return;
-  const tab = document.querySelector(".tab.active");
-  if (tab && tab.dataset.tab) activateTab(tab.dataset.tab);
+  const section = document.querySelector("section.active");
+  if (!section || ["bandwidth", "device", "admin", "settings", "display"].includes(section.id)) return;
+  if (document.querySelector('[aria-busy="true"]')) return;
+  void refreshPage(section.id, { automatic: true, freshDevices: false });
 }
 
 function startLightRefresh() {
-  if (lightTimer) return;
+  if (lightTimer) clearInterval(lightTimer);
+  lightTimer = null;
   if (typeof document === "undefined" || !document.addEventListener) return;
-  lightTimer = setInterval(lightRefresh, LIGHT_REFRESH_MS);
+  const seconds = Number(prefsApi().get().refreshSeconds || 0);
+  if (!seconds) return;
+  lightTimer = setInterval(lightRefresh, seconds * 1000);
   // The node harnesses import this module to test it. A live interval would
-  // hold their event loop open and the test would hang instead of finishing,
-  // so the timer never keeps a non-browser process alive.
+  // hold their event loop open, so the timer never keeps a non-browser process alive.
   if (lightTimer && typeof lightTimer.unref === "function") lightTimer.unref();
 }
 
 function activateTab(name) {
+  const current = document.querySelector("section.active")?.id;
+  if (current === name) return;
   const marked = tabForSection(name);
-  document.querySelectorAll(".tab").forEach(tab => tab.classList.toggle("active", tab.dataset.tab === marked));
+  document.querySelectorAll(".tab").forEach(tab => {
+    const active = tab.dataset.tab === marked;
+    tab.classList.toggle("active", active);
+    if (active) tab.setAttribute("aria-current", "page");
+    else tab.removeAttribute("aria-current");
+  });
   document.querySelectorAll("section").forEach(section => section.classList.toggle("active", section.id === name));
-  if (name === "devices") { refreshDevices({ fresh: true }); refreshClients(); }
-  if (name === "portal") refreshPortal();
-  if (name === "analytics") { refreshAnalytics(); refreshTrafficDevices(); }
-  if (name === "quotas") refreshQuotas();
-  // Diagnostics now owns the raw output too, so opening it fills both halves.
-  if (name === "admin") { refreshAdmin(); refreshEnvironment(); refreshQuotas(); }
-  if (name === "display") paintPrefControls();
+  void refreshPage(name, { freshDevices: false });
 }
 
 /* ---------- shared formatting for measured values ---------- */
@@ -1072,7 +1118,7 @@ async function refreshEnvironment() {
 // the module's own files.
 function prefsApi() {
   return globalThis.__scgkegPrefs || {
-    get: () => ({ theme: "dark", lang: "en", effects: "full" }),
+    get: () => ({ theme: "dark", lang: "en", effects: "reduced", refreshSeconds: 30 }),
     set: () => ({})
   };
 }
@@ -1081,6 +1127,8 @@ function paintPrefControls() {
   const prefs = prefsApi().get();
   const lang = $("prefLang");
   if (lang) lang.value = prefs.lang;
+  const autoRefresh = $("autoRefresh");
+  if (autoRefresh) autoRefresh.value = String(prefs.refreshSeconds);
   document.querySelectorAll("[data-theme-choice]").forEach(button => {
     button.setAttribute("aria-pressed", button.dataset.themeChoice === prefs.theme ? "true" : "false");
   });
@@ -1099,18 +1147,11 @@ function announceSaved() {
 // re-running the refresh for the tab on screen. Patching text in place would
 // leave values rendered by the old language next to the new one.
 async function relanguage() {
-  const active = document.querySelector(".tab.active")?.dataset.tab || "dashboard";
+  const active = document.querySelector("section.active")?.id || "dashboard";
   applyToDom();
   paintPrefControls();
-  if (active === "devices") { await refreshDevices({ fresh: false }); await refreshClients(); }
-  else if (active === "analytics") { await refreshAnalytics(); await refreshTrafficDevices(); }
-  else if (active === "quotas") await refreshQuotas();
-  else if (active === "admin") { await refreshAdmin(); await refreshEnvironment(); await refreshQuotas(); }
-  else if (active !== "display") await refreshDashboard();
-  if (active !== "display") {
-    refreshKernel();
-    refreshOffloadState();
-  }
+  if (active === "device") await refreshDeviceDetail();
+  else await refreshPage(active, { freshDevices: false });
   redrawLast();
 }
 
@@ -1136,6 +1177,12 @@ function bindDisplaySettings() {
       paintPrefControls();
       announceSaved();
     });
+  });
+  $("autoRefresh")?.addEventListener("change", event => {
+    prefsApi().set({ refreshSeconds: Number(event.currentTarget.value) });
+    startLightRefresh();
+    paintPrefControls();
+    announceSaved();
   });
 }
 
@@ -1774,11 +1821,15 @@ function bind() {
   // Fail open is the one action that must be read before it runs: the button
   // only opens the dialog, and the job is dispatched from the confirm button.
   const failOpenDialog = $("failOpenDialog");
+  let failOpenReturnFocus = null;
   const closeFailOpen = () => {
     if (failOpenDialog) failOpenDialog.hidden = true;
+    if (failOpenReturnFocus && typeof failOpenReturnFocus.focus === "function") failOpenReturnFocus.focus();
+    failOpenReturnFocus = null;
   };
-  $("failOpenButton")?.addEventListener("click", () => {
+  $("failOpenButton")?.addEventListener("click", event => {
     if (!failOpenDialog) return;
+    failOpenReturnFocus = event.currentTarget;
     failOpenDialog.hidden = false;
     // Cancel takes focus: the reflex Enter or a stray tap lands on the safe
     // side of the one dialog that removes all filtering.
@@ -1789,7 +1840,26 @@ function bind() {
     if (event.target === failOpenDialog) closeFailOpen();
   });
   document.addEventListener?.("keydown", event => {
-    if (event.key === "Escape" && failOpenDialog && !failOpenDialog.hidden) closeFailOpen();
+    if (!failOpenDialog || failOpenDialog.hidden) return;
+    if (event.key === "Escape") {
+      closeFailOpen();
+      return;
+    }
+    if (event.key !== "Tab") return;
+    const focusable = Array.from(failOpenDialog.querySelectorAll('button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'));
+    if (!focusable.length) {
+      event.preventDefault();
+      return;
+    }
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    if (event.shiftKey && (document.activeElement === first || !failOpenDialog.contains(document.activeElement))) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && (document.activeElement === last || !failOpenDialog.contains(document.activeElement))) {
+      event.preventDefault();
+      first.focus();
+    }
   });
   $("failOpenConfirm")?.addEventListener("click", async event => {
     const button = event.currentTarget;
@@ -1822,18 +1892,21 @@ function bind() {
       }
     });
   });
-  $("refreshPortal")?.addEventListener("click", () => refreshPortal());
+  $("refreshPortal")?.addEventListener("click", () => refreshPage("portal"));
   $("deviceBack")?.addEventListener("click", () => activateTab("devices"));
+  $("brandHome")?.addEventListener("click", event => {
+    event.preventDefault();
+    activateTab("dashboard");
+  });
   document.querySelectorAll(".tab").forEach(tab => tab.addEventListener("click", () => activateTab(tab.dataset.tab)));
 
-  $("refreshClients")?.addEventListener("click", refreshClients);
-  $("refreshQuotas")?.addEventListener("click", refreshQuotas);
+  $("refreshClients")?.addEventListener("click", () => refreshPage("devices"));
+  $("refreshQuotas")?.addEventListener("click", () => refreshPage("quotas"));
   $("quotaUsageMore")?.addEventListener("click", () => {
     quotaUsageLimit = Number.POSITIVE_INFINITY;
-    refreshQuotas();
+    refreshPage("quotas");
   });
-  $("refreshEnvironment")?.addEventListener("click", refreshEnvironment);
-  $("refreshLog")?.addEventListener("click", refreshAdmin);
+  $("refreshEnvironment")?.addEventListener("click", () => refreshPage("admin"));
 
   document.querySelectorAll("[data-rate]").forEach(button =>
     button.addEventListener("click", () => { const input = $("rate"); if (input) input.value = button.dataset.rate; }));
@@ -1918,7 +1991,7 @@ function bind() {
     }
   });
 
-  $("refreshDevices")?.addEventListener("click", () => refreshDevices({ fresh: true }));
+  $("refreshDevices")?.addEventListener("click", () => refreshPage("devices", { freshDevices: true }));
   $("clearDevices")?.addEventListener("click", async event => {
     const button = event.currentTarget;
     try {
@@ -1932,14 +2005,14 @@ function bind() {
       busy(button, false);
     }
   });
-  $("refreshAnalytics")?.addEventListener("click", refreshAnalytics);
+  $("refreshAnalytics")?.addEventListener("click", () => refreshPage("analytics"));
   $("sampleNow")?.addEventListener("click", async event => {
     const button = event.currentTarget;
     try {
       busy(button, true);
       await runJob(t("job.takingSample"), "analytics.sh", ["sample"]);
       notice(t("notice.sampleRecorded"), "ok");
-      await refreshAnalytics();
+      await refreshPage("analytics");
     } catch (error) {
       noticeError(error);
     } finally {
@@ -1963,11 +2036,9 @@ function bind() {
     const button = $("refreshAll");
     try {
       busy(button, true);
-      await refreshDashboard();
-      const active = document.querySelector(".tab.active")?.dataset.tab;
-      if (active === "devices") await refreshDevices({ fresh: true });
-      else if (active === "analytics") await refreshAnalytics();
-      else if (active === "admin") await refreshAdmin();
+      const active = document.querySelector("section.active")?.id || "dashboard";
+      await refreshPage("dashboard");
+      if (active !== "dashboard") await refreshPage(active, { freshDevices: active === "devices" });
       else stampUpdated();
     } catch (error) {
       stampUpdated(false);
@@ -1976,7 +2047,7 @@ function bind() {
       busy(button, false);
     }
   });
-  $("refreshLog")?.addEventListener("click", refreshAdmin);
+  $("refreshLog")?.addEventListener("click", () => refreshPage("admin"));
   $("runDoctor")?.addEventListener("click", runDoctor);
   $("runProof")?.addEventListener("click", async event => {
     const button = event.currentTarget;
@@ -2012,7 +2083,7 @@ function bind() {
     try {
       const value = String($("interval").value || "").trim();
       if (!/^[0-9]+$/.test(value) || Number(value) < 10 || Number(value) > 3600) {
-        throw new Error(t("notice.intervalError"));
+        throw new Error(t("settings.intervalError"));
       }
       await api.setSetting("interval", value);
       notice(t("notice.intervalSaved", { value }), "ok");
@@ -2020,13 +2091,38 @@ function bind() {
       noticeError(error);
     }
   });
-  $("saveForeign")?.addEventListener("click", async () => {
+  const bindBooleanSetting = (buttonId, inputId, key) => {
+    $(buttonId)?.addEventListener("click", async event => {
+      const button = event.currentTarget;
+      try {
+        busy(button, true);
+        await api.setSetting(key, $(inputId).checked ? "1" : "0");
+        notice(t("notice.settingSaved"), "ok");
+      } catch (error) {
+        noticeError(error);
+      } finally {
+        busy(button, false);
+      }
+    });
+  };
+  bindBooleanSetting("saveForeign", "allowForeign", "allow_replace_foreign");
+  bindBooleanSetting("saveOffload", "manageOffload", "manage_offload");
+  bindBooleanSetting("saveStrictDualStack", "strictDualStack", "strict_dual_stack");
+  bindBooleanSetting("saveRollbackAuto", "rollbackAuto", "rollback_auto");
+  $("savePortalDays")?.addEventListener("click", async event => {
+    const button = event.currentTarget;
     try {
-      const value = $("allowForeign").checked ? "1" : "0";
-      await api.setSetting("allow_replace_foreign", value);
+      const value = String($("portalDays").value || "").trim();
+      if (!/^[0-9]+$/.test(value) || Number(value) < 1 || Number(value) > 3650) {
+        throw new Error(t("settings.portalDaysError"));
+      }
+      busy(button, true);
+      await api.setSetting("portal_registration_days", value);
       notice(t("notice.settingSaved"), "ok");
     } catch (error) {
       noticeError(error);
+    } finally {
+      busy(button, false);
     }
   });
 }
@@ -2056,15 +2152,29 @@ async function init() {
   } catch (error) {
     noticeError(error);
   }
-  await refreshDashboard();
-  refreshKernel();
-  refreshOffloadState();
-  try {
-    const interval = await api.getSetting("interval");
-    if (interval && $("interval")) $("interval").value = interval;
-    const foreign = await api.getSetting("allow_replace_foreign");
-    if ($("allowForeign")) $("allowForeign").checked = foreign === "1";
-  } catch (_) { /* settings are optional */ }
+  void refreshPage("dashboard");
+  const moduleSettings = [
+    ["interval", "interval", "30", "value"],
+    ["allow_replace_foreign", "allowForeign", "0", "checked"],
+    ["manage_offload", "manageOffload", "1", "checked"],
+    ["strict_dual_stack", "strictDualStack", "0", "checked"],
+    ["rollback_auto", "rollbackAuto", "1", "checked"],
+    ["portal_registration_days", "portalDays", "30", "value"]
+  ];
+  for (const [key, id, fallback, kind] of moduleSettings) {
+    let value = fallback;
+    try { value = String((await api.getSetting(key)) || fallback); } catch (_) { /* keep effective default */ }
+    const field = $(id);
+    if (!field) continue;
+    if (kind === "checked") {
+      field.checked = value === "1" ? true : value === "0" ? false : fallback === "1";
+    } else {
+      const number = Number(value);
+      const minimum = field.min === "" ? Number.NEGATIVE_INFINITY : Number(field.min);
+      const maximum = field.max === "" ? Number.POSITIVE_INFINITY : Number(field.max);
+      field.value = /^[0-9]+$/.test(value) && number >= minimum && number <= maximum ? String(number) : fallback;
+    }
+  }
 }
 
 init();

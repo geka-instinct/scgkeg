@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" dir="ltr" data-theme="dark" data-effects="full">
+<html lang="en" dir="ltr" data-theme="dark" data-effects="reduced">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -13,29 +13,42 @@
   <link rel="stylesheet" href="./css/style.css">
 </head>
 <body>
-<header class="app-header">
-  <h1 data-i18n="app.title">SCGKEG Control Center</h1>
-  <p class="header-meta"><span data-i18n="app.subtitle">Hotspot traffic control · GEKA</span><a class="channel" href="https://t.me/SCGKEG" target="_blank" rel="noreferrer"><img class="channel-logo" src="./img/telegram.svg" alt="Telegram" width="18" height="18" decoding="async"><span data-i18n="app.channel">Telegram channel</span></a><a class="handle" href="https://t.me/GEKA_EP" target="_blank" rel="noreferrer">@GEKA_EP</a></p>
-  <div class="refresh-bar">
-    <button id="refreshAll" type="button" data-i18n="common.refresh">Refresh</button>
-    <span id="lastUpdated" class="stamp" data-i18n="common.notLoadedYet">Not loaded yet</span>
-  </div>
-</header>
+<div class="app-shell">
+  <aside class="sidebar">
+    <a id="brandHome" class="brand" href="#dashboard" aria-label="SCGKEG Control Center">
+      <span class="brand-mark" aria-hidden="true">S</span>
+      <span class="brand-name">SCGKEG</span>
+    </a>
+    <nav class="tabs app-nav" data-i18n-aria-label="nav.sections" aria-label="Sections">
+      <button class="tab active" type="button" data-tab="dashboard" aria-controls="dashboard" aria-current="page"><span class="nav-icon" aria-hidden="true">⌂</span><span data-i18n="tab.dashboard">Overview</span></button>
+      <button class="tab" type="button" data-tab="bandwidth" aria-controls="bandwidth"><span class="nav-icon" aria-hidden="true">↕</span><span data-i18n="tab.bandwidth">Bandwidth</span></button>
+      <button class="tab" type="button" data-tab="devices" aria-controls="devices"><span class="nav-icon" aria-hidden="true">▦</span><span data-i18n="tab.devices">Devices</span></button>
+      <button class="tab" type="button" data-tab="portal" aria-controls="portal"><span class="nav-icon" aria-hidden="true">◉</span><span data-i18n="tab.portal">Portal</span></button>
+      <button class="tab" type="button" data-tab="analytics" aria-controls="analytics"><span class="nav-icon" aria-hidden="true">⌁</span><span data-i18n="tab.analytics">Traffic</span></button>
+      <button class="tab" type="button" data-tab="quotas" aria-controls="quotas"><span class="nav-icon" aria-hidden="true">◷</span><span data-i18n="tab.quotas">Quotas</span></button>
+      <button class="tab" type="button" data-tab="admin" aria-controls="admin"><span class="nav-icon" aria-hidden="true">⌘</span><span data-i18n="tab.admin">Diagnostics</span></button>
+      <button class="tab" type="button" data-tab="settings" aria-controls="settings"><span class="nav-icon" aria-hidden="true">⚙</span><span data-i18n="tab.settings">Settings</span></button>
+      <button class="tab" type="button" data-tab="display" aria-controls="display"><span class="nav-icon" aria-hidden="true">◐</span><span data-i18n="tab.display">Appearance</span></button>
+    </nav>
+    <a class="sidebar-channel" href="https://t.me/SCGKEG" target="_blank" rel="noreferrer"><img class="channel-logo" src="./img/telegram.svg" alt="" width="18" height="18" decoding="async"><span data-i18n="app.channel">Telegram channel</span></a>
+  </aside>
+  <div class="workspace">
+    <header class="app-header">
+      <div class="header-copy">
+        <h1 data-i18n="app.title">SCGKEG Control Center</h1>
+        <p class="header-meta"><span data-i18n="app.subtitle">Hotspot traffic control · GEKA</span><a class="handle" href="https://t.me/GEKA_EP" target="_blank" rel="noreferrer">@GEKA_EP</a></p>
+      </div>
+      <div class="refresh-bar">
+        <button id="refreshAll" type="button" class="refresh-button" data-i18n="common.refresh">Refresh</button>
+        <span id="lastUpdated" class="stamp" data-i18n="common.notLoadedYet">Not loaded yet</span>
+      </div>
+    </header>
 
-<main class="app-main">
-  <nav class="tabs" data-i18n-aria-label="nav.sections" aria-label="Sections">
-    <button class="tab active" type="button" data-tab="dashboard" data-i18n="tab.dashboard">Dashboard</button>
-    <button class="tab" type="button" data-tab="devices" data-i18n="tab.devices">Devices</button>
-    <button class="tab" type="button" data-tab="portal" data-i18n="tab.portal">Portal</button>
-    <button class="tab" type="button" data-tab="analytics" data-i18n="tab.analytics">Traffic</button>
-    <button class="tab" type="button" data-tab="quotas" data-i18n="tab.quotas">Quotas</button>
-    <button class="tab" type="button" data-tab="admin" data-i18n="tab.admin">Diagnostics</button>
-    <button class="tab" type="button" data-tab="display" data-i18n="tab.display">Display</button>
-  </nav>
+    <main class="app-main">
+      <div id="notice" class="notice" role="status" aria-live="polite" aria-atomic="true" hidden></div>
 
-  <div id="notice" class="notice" hidden></div>
-
-  <section id="dashboard" class="active">
+  <section id="dashboard" class="active" aria-labelledby="screenOverview">
+    <div class="page-heading"><p class="eyebrow" data-i18n="app.subtitle">Hotspot traffic control</p><h2 id="screenOverview" data-i18n="screen.overview">Overview</h2><p data-i18n="screen.overviewHint">A clear snapshot of the hotspot and the traffic controls currently in effect.</p></div>
     <div class="grid">
       <div class="card"><div class="label" data-i18n="dash.hotspotInterface">Hotspot interface</div><div id="iface" class="metric">—</div></div>
       <div class="card"><div class="label" data-i18n="dash.globalLimit">Global limit</div><div id="limit" class="metric">—</div></div>
@@ -69,36 +82,53 @@
       </div>
     </div>
 
-    <div class="card spaced">
+  </section>
+
+  <section id="bandwidth" aria-labelledby="screenBandwidth">
+    <div class="page-heading"><p class="eyebrow" data-i18n="app.subtitle">Hotspot traffic control</p><h2 id="screenBandwidth" data-i18n="screen.bandwidth">Bandwidth</h2><p data-i18n="screen.bandwidthHint">Set global download and upload policies and choose an optional restore timer.</p></div>
+    <div class="card">
       <h2 data-i18n="dash.globalControl">Global bandwidth control</h2>
-      <div class="row">
-        <label for="rate" data-i18n="dash.rate">Rate</label>
-        <input id="rate" inputmode="numeric" data-i18n-placeholder="dash.ratePlaceholder" placeholder="512 or 1M">
-        <button type="button" data-rate="256">256 kps</button>
-        <button type="button" data-rate="512">512 kps</button>
-        <button type="button" data-rate="1024">1 Mbps</button>
-        <button type="button" data-rate="2M">2 Mbps</button>
-        <label for="rateFor" data-i18n="dash.for">For</label>
-        <input id="rateFor" size="14" data-i18n-placeholder="dash.durationPlaceholder" placeholder="optional: 30m, 2h, 1d">
-        <button id="apply" class="primary" type="button" data-i18n="common.apply">Apply</button>
-        <button id="clearGlobal" class="danger" type="button" data-i18n="common.clear">Clear</button>
-        <button id="cancelGlobalTimer" type="button" data-i18n="dash.cancelTimer">Cancel timer</button>
-      </div>
-      <div class="row">
-        <label for="upRate" data-i18n="dash.upload">Upload</label>
-        <input id="upRate" inputmode="numeric" data-i18n-placeholder="dash.ratePlaceholder" placeholder="512 or 1M">
-        <button type="button" data-up-rate="256">256 kps</button>
-        <button type="button" data-up-rate="512">512 kps</button>
-        <button type="button" data-up-rate="1024">1 Mbps</button>
-        <button id="applyUp" class="primary" type="button" data-i18n="dash.applyUpload">Apply upload</button>
-        <button id="clearUp" class="danger" type="button" data-i18n="dash.clearUpload">Clear upload</button>
+      <div class="bandwidth-grid">
+        <div class="control-panel">
+          <h3 data-i18n="dash.download">Download</h3>
+          <label class="field-label" for="rate" data-i18n="dash.rate">Rate</label>
+          <div class="rate-entry"><input id="rate" inputmode="numeric" data-i18n-placeholder="dash.ratePlaceholder" placeholder="512 or 1M"><span class="unit" data-i18n="dash.rateUnit">kbit/s or Mbit/s</span></div>
+          <div class="preset-row" data-i18n-aria-label="dash.downloadPresets" aria-label="Download presets">
+            <button type="button" data-rate="256">256 kbit/s</button>
+            <button type="button" data-rate="512">512 kbit/s</button>
+            <button type="button" data-rate="1024">1 Mbit/s</button>
+            <button type="button" data-rate="2M">2 Mbit/s</button>
+          </div>
+          <label class="field-label" for="rateFor" data-i18n="dash.for">Duration</label>
+          <input id="rateFor" data-i18n-placeholder="dash.durationPlaceholder" placeholder="optional: 30m, 2h, 1d">
+          <div class="row">
+            <button id="apply" class="primary" type="button" data-i18n="common.apply">Apply</button>
+            <button id="clearGlobal" class="danger" type="button" data-i18n="common.clear">Clear</button>
+            <button id="cancelGlobalTimer" type="button" data-i18n="dash.cancelTimer">Cancel timer</button>
+          </div>
+        </div>
+        <div class="control-panel upload-panel">
+          <h3 data-i18n="dash.upload">Upload</h3>
+          <label class="field-label" for="upRate" data-i18n="dash.rate">Rate</label>
+          <div class="rate-entry"><input id="upRate" inputmode="numeric" data-i18n-placeholder="dash.ratePlaceholder" placeholder="512 or 1M"><span class="unit" data-i18n="dash.rateUnit">kbit/s or Mbit/s</span></div>
+          <div class="preset-row" data-i18n-aria-label="dash.uploadPresets" aria-label="Upload presets">
+            <button type="button" data-up-rate="256">256 kbit/s</button>
+            <button type="button" data-up-rate="512">512 kbit/s</button>
+            <button type="button" data-up-rate="1024">1 Mbit/s</button>
+          </div>
+          <div class="row upload-actions">
+            <button id="applyUp" class="primary" type="button" data-i18n="dash.applyUpload">Apply upload</button>
+            <button id="clearUp" class="danger" type="button" data-i18n="dash.clearUpload">Clear upload</button>
+          </div>
+        </div>
       </div>
       <p class="hint" data-i18n="dash.uploadHint">Upload is policed on the ingress of the hotspot interface.</p>
       <p class="hint" data-i18n="dash.verifyHint">A limit is only reported as applied after the backend reads the kernel state back.</p>
     </div>
   </section>
 
-  <section id="devices">
+  <section id="devices" aria-labelledby="screenDevices">
+    <div class="page-heading"><p class="eyebrow" data-i18n="app.subtitle">Hotspot traffic control</p><h2 id="screenDevices" data-i18n="screen.devices">Devices</h2><p data-i18n="screen.devicesHint">Inspect connected clients and manage each device’s policies.</p></div>
     <div class="card">
       <h2 data-i18n="devices.title">Connected devices</h2>
       <div class="row">
@@ -131,7 +161,8 @@
     </div>
   </section>
 
-  <section id="portal">
+  <section id="portal" aria-labelledby="screenPortal">
+    <div class="page-heading"><p class="eyebrow" data-i18n="app.subtitle">Hotspot traffic control</p><h2 id="screenPortal" data-i18n="screen.portal">Captive portal</h2><p data-i18n="screen.portalHint">Configure registration behavior and inspect portal state on the host.</p></div>
     <div class="card">
       <h2 data-i18n="portal.title">Captive portal</h2>
       <div class="kv">
@@ -209,7 +240,8 @@
     </div>
   </section>
 
-  <section id="analytics">
+  <section id="analytics" aria-labelledby="screenTraffic">
+    <div class="page-heading"><p class="eyebrow" data-i18n="app.subtitle">Hotspot traffic control</p><h2 id="screenTraffic" data-i18n="screen.traffic">Traffic</h2><p data-i18n="screen.trafficHint">Review recorded usage and daily trends without running a live device test.</p></div>
     <div class="card">
       <h2 data-i18n="traffic.title">Traffic per day</h2>
       <canvas id="trafficChart" height="240" data-i18n-aria-label="traffic.chartAria" aria-label="Traffic per day chart"></canvas>
@@ -238,7 +270,8 @@
     </div>
   </section>
 
-  <section id="quotas">
+  <section id="quotas" aria-labelledby="screenQuotas">
+    <div class="page-heading"><p class="eyebrow" data-i18n="app.subtitle">Hotspot traffic control</p><h2 id="screenQuotas" data-i18n="screen.quotas">Quotas</h2><p data-i18n="screen.quotasHint">Review per-device allowance policies and their recorded usage.</p></div>
     <div class="card">
       <h2 data-i18n="quotas.title">Quotas</h2>
       <div class="row"><button id="refreshQuotas" class="primary" type="button" data-i18n="common.refresh">Refresh</button></div>
@@ -255,7 +288,8 @@
     </div>
   </section>
 
-  <section id="admin">
+  <section id="admin" aria-labelledby="screenDiagnostics">
+    <div class="page-heading"><p class="eyebrow" data-i18n="app.subtitle">Host-side tools</p><h2 id="screenDiagnostics" data-i18n="screen.diagnostics">Diagnostics</h2><p data-i18n="screen.diagnosticsHint">Run read-only checks and inspect the host’s recorded state.</p></div>
     <div class="card">
       <h2 data-i18n="diag.title">Diagnostic</h2>
       <div class="row"><button id="runDoctor" class="primary" type="button" data-i18n="diag.runDoctor">Run doctor</button></div>
@@ -340,26 +374,36 @@
         </div>
     </details>
 
-    <div class="card spaced">
-      <h2 data-i18n="diag.settingsTitle">Service settings</h2>
-      <div class="row">
-        <label for="interval" data-i18n="diag.intervalLabel">Service interval (seconds)</label>
-        <input id="interval" inputmode="numeric" placeholder="30">
-        <button id="saveInterval" type="button" data-i18n="common.save">Save</button>
+  </section>
+
+
+  <section id="settings" aria-labelledby="screenSettings">
+    <div class="page-heading"><p class="eyebrow" data-i18n="app.subtitle">Host service configuration</p><h2 id="screenSettings" data-i18n="screen.settings">Settings</h2><p data-i18n="screen.settingsHint">Host-side service behavior and policy safeguards.</p></div>
+    <div class="settings-grid">
+      <div class="card">
+        <h2 data-i18n="settings.serviceTitle">Service behavior</h2>
+        <div class="setting-row"><div><label for="interval" data-i18n="settings.intervalLabel">Service interval (seconds)</label><p class="hint" data-i18n="settings.intervalHint">10–3600 seconds. Takes effect after the service restarts.</p></div><div class="setting-control"><input id="interval" type="number" min="10" max="3600" step="1" inputmode="numeric" placeholder="30"><button id="saveInterval" class="primary" type="button" data-i18n="common.save">Save</button></div></div>
+        <div class="setting-row"><div><label for="rollbackAuto" data-i18n="settings.rollbackLabel">Automatic rollback</label><p class="hint" data-i18n="settings.rollbackHint">If a policy change fails verification, restore the previous verified policy automatically.</p></div><div class="setting-control"><input id="rollbackAuto" type="checkbox"><button id="saveRollbackAuto" type="button" data-i18n="common.save">Save</button></div></div>
+        <div class="setting-row"><div><label for="portalDays" data-i18n="settings.portalDaysLabel">Portal registration retention (days)</label><p class="hint" data-i18n="settings.portalDaysHint">Keep registered-device records for 1–3650 days.</p></div><div class="setting-control"><input id="portalDays" type="number" min="1" max="3650" step="1" inputmode="numeric" placeholder="30"><button id="savePortalDays" type="button" data-i18n="common.save">Save</button></div></div>
       </div>
-      <div class="row">
-        <label for="allowForeign" data-i18n="diag.foreignLabel">Replace foreign root qdisc</label>
-        <input id="allowForeign" type="checkbox">
-        <button id="saveForeign" type="button" data-i18n="common.save">Save</button>
+      <div class="card">
+        <h2 data-i18n="settings.policyTitle">Policy safeguards</h2>
+        <div class="setting-row"><div><label for="allowForeign" data-i18n="settings.foreignLabel">Replace a foreign root qdisc</label><p class="hint warning-text" data-i18n="settings.foreignHint">May replace traffic rules installed by another tool. Keep disabled unless you intend to take over the interface.</p></div><div class="setting-control"><input id="allowForeign" type="checkbox"><button id="saveForeign" type="button" data-i18n="common.save">Save</button></div></div>
+        <div class="setting-row"><div><label for="manageOffload" data-i18n="settings.offloadLabel">Manage tethering offload</label><p class="hint" data-i18n="settings.offloadHint">Disable this only when diagnosing a vendor-specific tethering path.</p></div><div class="setting-control"><input id="manageOffload" type="checkbox"><button id="saveOffload" type="button" data-i18n="common.save">Save</button></div></div>
+        <div class="setting-row"><div><label for="strictDualStack" data-i18n="settings.strictLabel">Strict dual-stack reporting</label><p class="hint" data-i18n="settings.strictHint">Changes reporting behavior only; it does not add a new filter.</p></div><div class="setting-control"><input id="strictDualStack" type="checkbox"><button id="saveStrictDualStack" type="button" data-i18n="common.save">Save</button></div></div>
       </div>
-      <p class="hint" data-i18n="diag.foreignHint">Replacing a foreign qdisc can break rules another tool installed.</p>
-      <div class="row"><button id="backup" type="button" data-i18n="diag.backup">Back up state</button></div>
-      <pre id="backupResult"></pre>
+      <div class="card">
+        <h2 data-i18n="settings.backupTitle">Backup</h2>
+        <p class="hint" data-i18n="settings.backupHint">Create a backup of the module's saved state on the host.</p>
+        <button id="backup" class="primary" type="button" data-i18n="settings.backup">Back up state</button>
+        <pre id="backupResult" class="result-output" aria-live="polite"></pre>
+      </div>
     </div>
   </section>
 
 
-  <section id="display">
+  <section id="display" aria-labelledby="screenDisplay">
+    <div class="page-heading"><p class="eyebrow" data-i18n="app.subtitle">Your local preferences</p><h2 id="screenDisplay" data-i18n="screen.display">Appearance</h2><p data-i18n="screen.displayHint">Choose language, theme, effects, and automatic refresh for this WebView.</p></div>
     <div class="card">
       <h2 data-i18n="display.title">Display</h2>
       <div class="field">
@@ -386,6 +430,16 @@
           <button type="button" class="seg" data-effects-choice="reduced" aria-pressed="false" data-i18n="display.effects.reduced">Reduced</button>
         </div>
         <p class="hint" data-i18n="display.effectsHint">Blur is the most expensive thing this page can ask the phone to draw.</p>
+      </div>
+      <div class="field">
+        <label for="autoRefresh" data-i18n="display.autoRefresh">Automatic refresh</label>
+        <select id="autoRefresh">
+          <option value="0" data-i18n="display.refresh.off">Off</option>
+          <option value="15" data-i18n="display.refresh.15">Every 15 seconds</option>
+          <option value="30" data-i18n="display.refresh.30">Every 30 seconds</option>
+          <option value="60" data-i18n="display.refresh.60">Every 60 seconds</option>
+        </select>
+        <p class="hint" data-i18n="display.refreshHint">Only the open page refreshes; device discovery is not repeated automatically.</p>
       </div>
       <p class="hint" data-i18n="display.persistHint">Saved in this app's own browser storage.</p>
       <div id="displaySaved" class="age"></div>

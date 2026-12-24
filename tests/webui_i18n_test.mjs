@@ -12,6 +12,7 @@ import { cpSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { runInNewContext } from "node:vm";
 
 const projectRoot = process.argv[2];
 if (!projectRoot) {
@@ -74,6 +75,100 @@ const markupKeys = [
 const unknownMarkup = markupKeys.filter(key => !Object.prototype.hasOwnProperty.call(en, key));
 check(unknownMarkup.length === 0, "every data-i18n key in index.html is defined", unknownMarkup.join(", "));
 check(markupKeys.length > 80, "index.html routes its text through keys", `${markupKeys.length} keys in markup`);
+
+const idValues = Array.from(html.matchAll(/\bid="([^"]+)"/g), match => match[1]);
+const repeatedIds = idValues.filter((id, index) => idValues.indexOf(id) !== index);
+check(repeatedIds.length === 0, "every DOM id is unique", repeatedIds.slice(0, 6).join(", "));
+const sectionIds = new Set(Array.from(html.matchAll(/<section\b[^>]*\bid="([^"]+)"/g), match => match[1]));
+const navRows = Array.from(html.matchAll(/<button\b[^>]*class="tab[^"]*"[^>]*data-tab="([^"]+)"[^>]*aria-controls="([^"]+)"/g));
+const invalidNav = navRows.filter(([, target, control]) => target !== control || !sectionIds.has(target));
+check(navRows.length === 9 && invalidNav.length === 0,
+  "every navigation item points to its own page section",
+  invalidNav.map(([, target, control]) => `${target}->${control}`).join(", "));
+const activeSections = Array.from(html.matchAll(/<section\b([^>]*)>/g), match => match[1])
+  .filter(attributes => /\bclass="active"/.test(attributes));
+check(activeSections.length === 1 && /\bid="dashboard"/.test(activeSections[0] || ""),
+  "the dashboard is the single initial page");
+
+const controlIds = new Set(idValues);
+const requiredControls = [
+  "interval", "saveInterval", "allowForeign", "saveForeign", "manageOffload", "saveOffload",
+  "strictDualStack", "saveStrictDualStack", "rollbackAuto", "saveRollbackAuto",
+  "portalDays", "savePortalDays", "backup", "autoRefresh"
+];
+const missingControls = requiredControls.filter(id => !controlIds.has(id));
+check(missingControls.length === 0, "the redesign retains every exposed settings control", missingControls.join(", "));
+check(controlIds.has("brandHome") && /brandHome[\s\S]*?activateTab\("dashboard"\)/.test(ui),
+  "the brand returns to the Overview page through the same navigation state");
+check(/id="notice"[^>]*role="status"[^>]*aria-live="polite"/.test(html),
+  "asynchronous notices are announced to assistive technology");
+const autoRefreshMarkup = html.match(/<select id="autoRefresh">([\s\S]*?)<\/select>/);
+const autoRefreshValues = autoRefreshMarkup
+  ? Array.from(autoRefreshMarkup[1].matchAll(/<option\b[^>]*value="([^"]+)"/g), match => match[1])
+  : [];
+check(JSON.stringify(autoRefreshValues) === JSON.stringify(["0", "15", "30", "60"]),
+  "automatic refresh offers off, 15, 30, and 60 seconds");
+
+function preferenceSandbox(serialized = "{}", { language = "en", storageUnavailable = false } = {}) {
+  let saved = serialized;
+  const attributes = {};
+  const sandbox = {
+    window: {
+      localStorage: {
+        getItem(key) {
+          if (storageUnavailable) throw new Error("storage unavailable");
+          return key === "scgkeg.webui.settings" ? saved : null;
+        },
+        setItem(key, value) {
+          if (storageUnavailable) throw new Error("storage unavailable");
+          if (key === "scgkeg.webui.settings") saved = value;
+        }
+      }
+    },
+    document: {
+      documentElement: { setAttribute(name, value) { attributes[name] = value; } },
+      querySelector() { return null; }
+    },
+    navigator: { language }
+  };
+  runInNewContext(prefs, sandbox);
+  return { api: sandbox.window.__scgkegPrefs, attributes, saved: () => saved };
+}
+
+const localPrefs = preferenceSandbox();
+check(localPrefs.api.get().refreshSeconds === 30 && localPrefs.api.get().effects === "reduced",
+  "the lightweight refresh and reduced-effect defaults are applied");
+check(JSON.stringify(localPrefs.api.refreshSeconds) === JSON.stringify([0, 15, 30, 60]),
+  "only the four intended refresh intervals are accepted");
+for (const seconds of [0, 15, 30, 60]) {
+  localPrefs.api.set({ refreshSeconds: seconds });
+  check(localPrefs.api.get().refreshSeconds === seconds, `the ${seconds}-second refresh choice is accepted`);
+}
+check(localPrefs.api.get().refreshSeconds === 60
+  && JSON.parse(localPrefs.saved()).refreshSeconds === 60,
+  "a supported refresh interval persists locally");
+localPrefs.api.set({ refreshSeconds: 999 });
+check(localPrefs.api.get().refreshSeconds === 60,
+  "an unsupported refresh interval cannot replace the last valid choice");
+const corruptPrefs = preferenceSandbox(JSON.stringify({ refreshSeconds: 999 }));
+check(corruptPrefs.api.get().refreshSeconds === 30,
+  "a corrupt saved refresh interval falls back to the safe default");
+const malformedStorage = preferenceSandbox("{");
+check(malformedStorage.api.get().refreshSeconds === 30,
+  "malformed saved JSON falls back to the safe default");
+const unavailableStorage = preferenceSandbox("{}", { storageUnavailable: true });
+unavailableStorage.api.set({ refreshSeconds: 15 });
+check(unavailableStorage.api.get().refreshSeconds === 15,
+  "the page remains usable when WebView storage is unavailable");
+const arabicDevicePrefs = preferenceSandbox("{}", { language: "ar-EG" });
+check(arabicDevicePrefs.api.get().lang === "ar" && arabicDevicePrefs.attributes.dir === "rtl",
+  "an Arabic device language starts with the correct direction");
+const scheduler = /function startLightRefresh\(\) \{[\s\S]*?\n\}/.exec(ui);
+check(Boolean(scheduler && /setInterval\(lightRefresh,\s*seconds\s*\*\s*1000\)/.test(scheduler[0])
+  && /pageRefreshes\.get\(key\)/.test(ui)),
+  "the selected-page scheduler uses the preference and coalesces duplicate reads");
+check(Boolean(scheduler && !/5000/.test(scheduler[0])),
+  "the automatic refresh scheduler has no fixed five-second polling");
 
 function callKeys(source) {
   const found = new Set();
@@ -179,14 +274,21 @@ check(physical.length === 0, "the stylesheet uses logical properties, so Arabic 
 check(/unicode-bidi:\s*plaintext/.test(css),
   "values that read left to right stay that way inside an Arabic sentence");
 
-// --- 5b. the tab bar cannot reflow when the selection changes ------------
-// A bold or wider selected pill moves the wrap point, so the bar jumps when
-// it is tapped. Two assertions: the phone bar is a fixed-column grid, and the
-// active state changes colour only.
-check(/\.tabs\s*\{[^}]*grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\)/.test(css),
-  "the phone tab bar uses a fixed three-column grid");
+// --- 5b. the app navigation remains stable and reachable ------------------
+const mobileLayout = /@media\s*\(max-width:\s*860px\)\s*\{([\s\S]*?)\n\}/.exec(css);
+const mobileNav = mobileLayout && /\.app-nav\s*\{([^}]*)\}/.exec(mobileLayout[1]);
+check(Boolean(mobileNav && /flex-direction:\s*row/.test(mobileNav[1])
+  && /overflow-x:\s*auto/.test(mobileNav[1]) && /scrollbar-width:\s*thin/.test(mobileNav[1])),
+  "the phone navigation scrolls horizontally and keeps a visible scrollbar cue");
+check(/\.sidebar\s*\{[^}]*overflow-y:\s*auto/.test(css),
+  "the desktop sidebar remains reachable on short screens");
+check(/@media\s*\(max-width:\s*1000px\)[\s\S]*?\.settings-grid,\s*\.bandwidth-grid\s*\{\s*grid-template-columns:\s*minmax\(0,\s*1fr\)/.test(css),
+  "settings and bandwidth controls stack before tablet cards become cramped");
+check(!/color-mix\(/.test(css), "the stylesheet avoids color-mix for older WebViews");
+check(/table thead\s*\{\s*position:\s*absolute;[^}]*clip:\s*rect/.test(css),
+  "phone tables visually hide headers without removing their accessible associations");
 
-const activeTab = /(\.tab\.active\s*\{)([^}]*)\}/.exec(css);
+const activeTab = /(\.app-nav\s+\.tab\.active\s*\{)([^}]*)\}/.exec(css);
 check(activeTab !== null, "the stylesheet styles the active tab");
 if (activeTab) {
   const body = activeTab[2];
@@ -211,7 +313,8 @@ if (logoMatch) {
   const tag = logoMatch[0];
   check(!/src="https?:/.test(tag), "the channel logo is not fetched over the network");
   check(/src="\.\/img\/telegram\.svg"/.test(tag), "the channel logo points at the bundled asset");
-  check(/alt="[^"]+"/.test(tag), "the channel logo has alt text for when it does not render");
+  check(/alt=""/.test(tag) && /<span data-i18n="app\.channel">/.test(html),
+    "the logo is decorative and the channel link keeps its text label");
   check(/width="18"/.test(tag) && /height="18"/.test(tag), "the channel logo is sized for a phone width");
 }
 // The channel handle sits next to the logo and the channel link: a reader who

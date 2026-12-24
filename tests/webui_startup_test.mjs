@@ -64,7 +64,7 @@ function bundle(overrides = {}) {
     ["kernel", 0, "upload=in place\ndownload=in place\n"],
     ["offload", 1, ""],
     ["connectivity", 0, "ok|reachable\n"],
-    ["settings", 0, "interval=15\nallow_replace_foreign=0\n"]
+    ["settings", 0, "interval=15\nallow_replace_foreign=0\nmanage_offload=1\nstrict_dual_stack=0\nrollback_auto=1\nportal_registration_days=30\n"]
   ];
   return sections.map(([name, status, payload]) => {
     const override = overrides[name];
@@ -118,7 +118,8 @@ function makeShell({ bundleText = null } = {}) {
       if (script[2] === "connectivity.sh") return { stdout: "ok|reachable\n", code: 0 };
       if (script[2] === "database.sh") {
         const key = script[3].split(" ").pop();
-        return { stdout: key === "interval" ? "15\n" : "0\n", code: 0 };
+        const values = { interval: "15", allow_replace_foreign: "0", manage_offload: "1", strict_dual_stack: "0", rollback_auto: "1", portal_registration_days: "30" };
+        return { stdout: `${values[key] ?? ""}\n`, code: 0 };
       }
       return { stdout: "", code: 0 };
     }
@@ -160,7 +161,11 @@ async function runStartupSequence() {
     ["offloadRestartNeeded", () => api.offloadRestartNeeded()],
     ["connectivity", () => api.connectivity()],
     ["getSetting.interval", () => api.getSetting("interval")],
-    ["getSetting.allow_replace_foreign", () => api.getSetting("allow_replace_foreign")]
+    ["getSetting.allow_replace_foreign", () => api.getSetting("allow_replace_foreign")],
+    ["getSetting.manage_offload", () => api.getSetting("manage_offload")],
+    ["getSetting.strict_dual_stack", () => api.getSetting("strict_dual_stack")],
+    ["getSetting.rollback_auto", () => api.getSetting("rollback_auto")],
+    ["getSetting.portal_registration_days", () => api.getSetting("portal_registration_days")]
   ];
   const errors = [];
   const raw = [];
@@ -206,6 +211,10 @@ function install(bundleText) {
   eq(values.qosStatus, "Mode=global\nSaved policy=20000\n", "batched: qos status is the section payload");
   eq(values["getSetting.interval"], "15", "batched: settings come from the bundle");
   eq(values["getSetting.allow_replace_foreign"], "0", "batched: both settings come from one section");
+  eq(values["getSetting.manage_offload"], "1", "batched: offload management setting comes from the bundle");
+  eq(values["getSetting.strict_dual_stack"], "0", "batched: strict dual-stack setting comes from the bundle");
+  eq(values["getSetting.rollback_auto"], "1", "batched: rollback setting comes from the bundle");
+  eq(values["getSetting.portal_registration_days"], "30", "batched: portal retention comes from the bundle");
   eq(values.offloadRestartNeeded.code, 1, "batched: the offload exit code is the answer");
   eq(values.kernelState.stdout, "upload=in place\ndownload=in place\n", "batched: kernel state is the section payload");
 

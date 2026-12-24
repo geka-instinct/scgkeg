@@ -202,16 +202,33 @@ emit offload "$CAP_STATUS" "$WORK/offload.out"
 capture connectivity "$SH" "$SCRIPTS/connectivity.sh" test
 emit connectivity "$CAP_STATUS" "$WORK/connectivity.out"
 
-# settings: both values the page reads at startup, one section. A missing key
-# is empty, which is what getSetting() returns today when the read fails.
+# settings: all module settings exposed by the page, in one section. Reading
+# the settings file once avoids six separate database shell startups. A
+# missing key is empty, so the controller applies the documented default.
 : > "$WORK/settings.out"
-SETTINGS_STATUS=0
-for _key in interval allow_replace_foreign; do
-    capture "settings-$_key" "$SH" "$SCRIPTS/database.sh" get settings "$_key"
-    [ "$CAP_STATUS" -eq 0 ] || SETTINGS_STATUS=$CAP_STATUS
-    _value=$(sed -n '1{s/\r//;p;}' "$WORK/settings-$_key.out" 2>/dev/null)
-    printf '%s=%s\n' "$_key" "$_value" >> "$WORK/settings.out"
-done
+capture settings-database "$SH" "$SCRIPTS/database.sh" list settings
+SETTINGS_STATUS=$CAP_STATUS
+awk -F= '
+    function value(    result) {
+        result = substr($0, index($0, "=") + 1)
+        sub(/\r$/, "", result)
+        return result
+    }
+    $1 == "interval" && !seen["interval"] { interval = value(); seen["interval"] = 1 }
+    $1 == "allow_replace_foreign" && !seen["allow_replace_foreign"] { allow_replace_foreign = value(); seen["allow_replace_foreign"] = 1 }
+    $1 == "manage_offload" && !seen["manage_offload"] { manage_offload = value(); seen["manage_offload"] = 1 }
+    $1 == "strict_dual_stack" && !seen["strict_dual_stack"] { strict_dual_stack = value(); seen["strict_dual_stack"] = 1 }
+    $1 == "rollback_auto" && !seen["rollback_auto"] { rollback_auto = value(); seen["rollback_auto"] = 1 }
+    $1 == "portal_registration_days" && !seen["portal_registration_days"] { portal_registration_days = value(); seen["portal_registration_days"] = 1 }
+    END {
+        printf "interval=%s\n", interval
+        printf "allow_replace_foreign=%s\n", allow_replace_foreign
+        printf "manage_offload=%s\n", manage_offload
+        printf "strict_dual_stack=%s\n", strict_dual_stack
+        printf "rollback_auto=%s\n", rollback_auto
+        printf "portal_registration_days=%s\n", portal_registration_days
+    }
+' "$WORK/settings-database.out" > "$WORK/settings.out"
 emit settings "$SETTINGS_STATUS" "$WORK/settings.out"
 
 exit 0
