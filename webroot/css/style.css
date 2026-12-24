@@ -987,6 +987,25 @@ html[data-design="terminal"] .grid > .card { border-block-start: 2px solid var(-
 html[data-design="terminal"] .control-panel { border-radius: 3px; box-shadow: none; }
 html[data-design="terminal"] button:hover:not(:disabled) { transform: none; }
 
+/* Editorial uses a reading column; the technical console packs readings in
+ * a consistent grid. Prism gets its own floating top navigation on wide screens. */
+html[data-design="field"] .app-main { max-width: 1180px; }
+html[data-design="terminal"] .app-main { max-width: none; }
+html[data-design="terminal"] #dashboard > .grid:first-of-type { grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 6px; }
+html[data-design="terminal"] #dashboard > .grid:first-of-type > .card { min-height: 78px; padding: 11px; }
+html[data-design="terminal"] #dashboard .metric { font-size: 22px; }
+html[data-design="terminal"] #dashboard .metric.small { font-size: 15px; }
+@media (min-width: 861px) {
+  html[data-design="prism"] .app-shell { display: block; }
+  html[data-design="prism"] .sidebar { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 10px; width: auto; height: auto; max-height: none; overflow: visible; padding: 10px 12px; z-index: 30; }
+  html[data-design="prism"] .brand { flex: 0 0 auto; padding: 4px 10px; border: 0; }
+  html[data-design="prism"] .app-nav { order: 3; flex: 1 1 100%; flex-direction: row; flex-wrap: wrap; min-width: 0; margin: 0; overflow: visible; }
+  html[data-design="prism"] .app-nav .tab { flex: 1 0 auto; width: auto; min-width: 0; justify-content: center; }
+  html[data-design="prism"] .sidebar-channel { flex: 0 0 auto; margin: 0; margin-inline-start: auto; border: 0; }
+  html[data-design="prism"] .app-header { position: static; }
+  html[data-design="field"] #dashboard > .grid:first-of-type { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
 html[data-effects="reduced"][data-design] {
   --glass-bg: var(--panel-raised);
   --glass-bg-strong: var(--panel-raised);
