@@ -20,12 +20,22 @@ printf '2026-01-01 00:00:00|global|root-missing|iface=wlan1 rate=512kps|restored
 # A token file must never end up in the bundle.
 printf 'SENTINEL_SECRET_TOKEN_VALUE\n' > "$STATE/data/webui.token"
 
+# Portal registrations are private: neither the name a person typed nor
+# their cookie id may ride along in a bundle, even when an older module
+# log line already contains the name. Count/status is enough to diagnose.
+mkdir -p "$STATE/data/portal"
+printf 'aa:bb:cc:dd:ee:09|SENTINEL-REGISTERED-NAME|1|1|active|SENTINELCOOKIE123456|9999999999\n' \
+    > "$STATE/data/portal/clients.tsv"
+
 # A long log has to be truncated rather than shipped whole.
 i=1
 while [ "$i" -le 900 ]; do
     printf 'line-%04d\n' "$i" >> "$STATE/log/test.log"
     i=$((i + 1))
 done
+
+printf 'portal: registered aa:bb:cc:dd:ee:09 (SENTINEL-REGISTERED-NAME) cookie=SENTINELCOOKIE123456\n' \
+    >> "$STATE/log/test.log"
 
 # The bundle must carry the police counters (`tc -s filter ... ingress`):
 # without them a diag cannot tell a bypassed filter from a broken rate.
@@ -79,6 +89,10 @@ assert_contains "$body" "net_sched: sch_htb" "bundle includes filtered dmesg"
 assert_contains "$body" "===== End =====" "bundle is closed with a footer"
 
 assert_not_contains "$body" "SENTINEL_SECRET_TOKEN_VALUE" "the token file is never included"
+assert_not_contains "$body" "SENTINEL-REGISTERED-NAME" "registered portal names are redacted from the bundle"
+assert_not_contains "$body" "SENTINELCOOKIE123456" "portal cookie ids are redacted from the bundle"
+assert_contains "$body" "clients=1" "portal registration count still rides in the bundle"
+assert_contains "$body" "[redacted]" "redactions are marked, not silently dropped"
 assert_contains "$body" "(skipped: name looks like a secret)" "the skipped secret is named in the bundle"
 
 assert_contains "$body" "line-0900" "recent log lines are included"
