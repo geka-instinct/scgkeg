@@ -175,8 +175,16 @@ async function refreshCurrent() {
   await currentCtx.refresh();
 }
 
+function autoRefreshSeconds() {
+  const prefs = globalThis.__scgkegPrefs ? globalThis.__scgkegPrefs.get() : {};
+  const value = Number(prefs && prefs.refreshSeconds);
+  return [0, 15, 30, 60].includes(value) ? value : 30;
+}
+
 function startAutoRefresh() {
-  if (autoTimer) clearInterval(autoTimer);
+  if (autoTimer) { clearInterval(autoTimer); autoTimer = null; }
+  const seconds = autoRefreshSeconds();
+  if (seconds === 0) return;
   autoTimer = setInterval(async () => {
     if (document.visibilityState !== "visible") return;
     if (jobActive()) return;
@@ -191,8 +199,11 @@ function startAutoRefresh() {
     } catch (_) {
       stampUpdated(false);
     }
-  }, 8000);
+  }, seconds * 1000);
 }
+
+// The display page calls this after it changes the automatic-refresh choice.
+globalThis.__scgkegReschedule = startAutoRefresh;
 
 async function relanguage() {
   applyToDom();

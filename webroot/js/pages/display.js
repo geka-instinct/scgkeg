@@ -8,7 +8,7 @@ import { card, cardHead, pageHead, field, select } from "../core/widgets.js";
 
 function prefsApi() {
   return globalThis.__scgkegPrefs || {
-    get: () => ({ theme: "dark", lang: "en", effects: "full" }),
+    get: () => ({ theme: "dark", lang: "en", effects: "reduced", refreshSeconds: 30 }),
     set: () => ({})
   };
 }
@@ -31,8 +31,11 @@ export default {
           type: "button",
           [attr]: value,
           onClick: () => {
-            const patch = attr === "data-theme-choice" ? { theme: value } : attr === "data-effects-choice" ? { effects: value } : {};
+            const patch = attr === "data-theme-choice" ? { theme: value }
+              : attr === "data-effects-choice" ? { effects: value }
+              : attr === "data-refresh-choice" ? { refreshSeconds: value === "off" ? 0 : Number(value) } : {};
             prefsApi().set(patch);
+            if (attr === "data-refresh-choice" && typeof globalThis.__scgkegReschedule === "function") globalThis.__scgkegReschedule();
             paint();
             stamp.textContent = t("display.saved");
           }
@@ -43,6 +46,7 @@ export default {
 
     const themeRow = seg("data-theme-choice", ["dark", "light", "amoled"], "display.theme.");
     const effectsRow = seg("data-effects-choice", ["full", "reduced"], "display.effects.");
+    const refreshRow = seg("data-refresh-choice", ["off", "15", "30", "60"], "display.refresh.");
 
     const paint = () => {
       const current = prefsApi().get();
@@ -52,6 +56,10 @@ export default {
       });
       qsa("[data-effects-choice]", ctx.root).forEach(button => {
         button.setAttribute("aria-pressed", button.dataset.effectsChoice === current.effects ? "true" : "false");
+      });
+      qsa("[data-refresh-choice]", ctx.root).forEach(button => {
+        const want = button.dataset.refreshChoice === "off" ? 0 : Number(button.dataset.refreshChoice);
+        button.setAttribute("aria-pressed", want === Number(current.refreshSeconds) ? "true" : "false");
       });
     };
 
@@ -77,6 +85,11 @@ export default {
           h("span", { class: "field-label", text: t("display.effects") }),
           effectsRow,
           h("p", { class: "hint", text: t("display.effectsHint") })
+        ),
+        h("div", { class: "stack tight" },
+          h("span", { class: "field-label", text: t("display.autoRefresh") }),
+          refreshRow,
+          h("p", { class: "hint", text: t("display.refreshHint") })
         ),
         h("p", { class: "hint", text: t("display.persistHint") }),
         stamp

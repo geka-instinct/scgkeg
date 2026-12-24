@@ -36,10 +36,11 @@ write_stub portal.sh 'case "$1" in status) printf "state=armed iface=wlan0 gatew
 write_stub timers.sh 'printf "global|-|600|restore||\n"'
 write_stub offload.sh 'exit 1'
 write_stub connectivity.sh 'printf "ok|reachable\n"'
-write_stub database.sh 'case "$3" in interval) echo 15 ;; allow_replace_foreign) echo 0 ;; *) echo "" ;; esac'
+write_stub database.sh 'printf "x\n" >> "$SCGKEG_TEST_DB_CALLS"; case "$1" in list) printf "interval=15\\nallow_replace_foreign=0\\nmanage_offload=1\\nstrict_dual_stack=0\\nrollback_auto=1\\nportal_registration_days=30\\nunknown_setting=ignored\\n" ;; esac'
 
 run_bundle() {
-    SCGKEG_WEBUI_SECTION_TIMEOUT=${1:-6} SCGKEG_WEBUI_BUNDLE_TIMEOUT=${2:-20} \
+    SCGKEG_TEST_DB_CALLS="$TMP/db-call-counter" \
+        SCGKEG_WEBUI_SECTION_TIMEOUT=${1:-6} SCGKEG_WEBUI_BUNDLE_TIMEOUT=${2:-20} \
         "$TEST_SH" "$SCRIPTS/webui_status.sh" 2>&1
 }
 
@@ -76,6 +77,7 @@ assert_eq "$rc" "0" "the bundle exits 0"
 names=$(printf '%s\n' "$out" | sed -n 's/^@@S \([a-z-]*\) .*/\1/p' | tr '\n' ' ')
 assert_eq "$names" "meta iface capabilities qos devices portal timers kernel offload connectivity settings " \
     "every section appears exactly once, in the order the page reads them"
+assert_eq "$(wc -l < "$TMP/db-call-counter" | tr -d ' ')" "1" "the six settings are fetched in one database process"
 if framing_check "$TMP/bundle.out"; then
     pass "every section's announced byte count matches its payload"
 else
@@ -94,7 +96,11 @@ assert_eq "$(section_payload "$TMP/bundle.out" kernel)" "upload=in place
 download=in place
 iface=wlan0" "kernel state was read for the interface the bundle found"
 assert_eq "$(section_payload "$TMP/bundle.out" settings)" "interval=15
-allow_replace_foreign=0" "both settings arrive in one section"
+allow_replace_foreign=0
+manage_offload=1
+strict_dual_stack=0
+rollback_auto=1
+portal_registration_days=30" "all exposed settings arrive in one section"
 
 # offload answers with its exit code alone: the section status must carry it.
 offload_header=$(printf '%s\n' "$out" | sed -n 's/^@@S offload \([0-9]*\) .*/\1/p')
@@ -128,7 +134,11 @@ assert_eq "$(section_payload "$TMP/failing.out" devices)" "device_manager: no su
 assert_eq "$(section_payload "$TMP/failing.out" qos)" "Mode=global
 Saved policy=20000" "the reads after a failing one still arrive"
 assert_eq "$(section_payload "$TMP/failing.out" settings)" "interval=15
-allow_replace_foreign=0" "the last section still arrives after a failing one"
+allow_replace_foreign=0
+manage_offload=1
+strict_dual_stack=0
+rollback_auto=1
+portal_registration_days=30" "all settings still arrive after a failing section"
 
 # --- a hung read ----------------------------------------------------------
 printf '#!/bin/sh\nsleep 30\nprintf "too late\\n"\n' > "$SCRIPTS/device_manager.sh"
