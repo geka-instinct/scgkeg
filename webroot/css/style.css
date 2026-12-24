@@ -491,6 +491,21 @@ button, input, select { transition: border-color 120ms ease, background-color 12
   .app-header { align-items: start; flex-direction: column; gap: 9px; padding: 14px 14px 12px; }
   .refresh-bar { justify-content: start; }
   .app-main { padding: 16px 12px 32px; }
+  .app-nav {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    overflow: visible;
+  }
+  .app-nav .tab {
+    width: 100%;
+    min-width: 0;
+    padding-inline: 5px;
+    justify-content: center;
+    text-align: center;
+    white-space: normal;
+    line-height: 1.2;
+  }
+  .grid { grid-template-columns: minmax(0, 1fr); }
   .page-heading { margin-bottom: 15px; }
   .page-heading h2 { font-size: 24px; }
   .bandwidth-grid, .settings-grid { grid-template-columns: minmax(0, 1fr); }
