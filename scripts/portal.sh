@@ -10,7 +10,8 @@
 # table, never from the request: an address is not an identity.
 #
 # Commands:
-#   arm                   start the server, verify it, install the gate
+#   arm [preview]         start the server and verify it; install the gate only
+#                         with SCGKEG_PORTAL_TEST_FULL_GATE=1 (tests only)
 #   down                  remove the gate, stop the server (idempotent)
 #   ensure                arm when the hotspot is up and the portal is enabled
 #   tick                  one supervisor cycle: fail open first, then retry
@@ -641,21 +642,59 @@ portal_drop_jumps() {
         _dj_list=$($IPT -S "$_dj_parent" 2>/dev/null || true)
     fi
     [ -n "$_dj_list" ] || return 0
-    printf '%s\n' "$_dj_list" | "$SCGKEG_GREP" -F -- "-j $_dj_chain" | while IFS= read -r _dj_rule; do
+    _dj_rules=$(printf '%s\n' "$_dj_list" | "$SCGKEG_GREP" -F -- "-j $_dj_chain" || true)
+    [ -n "$_dj_rules" ] || return 0
+    _dj_rc=0
+    _dj_old_ifs=$IFS
+    IFS='
+'
+    for _dj_rule in $_dj_rules; do
+        IFS=$_dj_old_ifs
         _dj_spec=${_dj_rule#-A }
         [ -n "$_dj_spec" ] || continue
         # shellcheck disable=SC2086 # the spec is a rule, split on purpose
         if [ -n "$_dj_table" ]; then
-            $IPT -t "$_dj_table" -D $_dj_spec 2>/dev/null || true
+            $IPT -t "$_dj_table" -D $_dj_spec 2>/dev/null || _dj_rc=1
         else
-            $IPT -D $_dj_spec 2>/dev/null || true
+            $IPT -D $_dj_spec 2>/dev/null || _dj_rc=1
         fi
     done
-    return 0
+    IFS=$_dj_old_ifs
+    return "$_dj_rc"
+}
+
+# True when any of our chains or jumps is still present in the kernel.
+portal_rules_remain() {
+    if [ -n "${IPT:-}" ]; then
+        # shellcheck disable=SC2086
+        $IPT -S "$CHAIN" >/dev/null 2>&1 && return 0
+        # shellcheck disable=SC2086
+        $IPT -t nat -S "$NAT_CHAIN" >/dev/null 2>&1 && return 0
+        # shellcheck disable=SC2086
+        $IPT -t raw -S "$TRIAL_RAW_CHAIN" >/dev/null 2>&1 && return 0
+        # shellcheck disable=SC2086
+        $IPT -t nat -S "$TRIAL_PROBE_CHAIN" >/dev/null 2>&1 && return 0
+        # shellcheck disable=SC2086
+        $IPT -S "$TRIAL_FWD_CHAIN" >/dev/null 2>&1 && return 0
+        # shellcheck disable=SC2086
+        $IPT -S FORWARD 2>/dev/null | "$SCGKEG_GREP" -Eq -- "-j ($CHAIN|$TRIAL_FWD_CHAIN)( |$)" && return 0
+        # shellcheck disable=SC2086
+        $IPT -t nat -S PREROUTING 2>/dev/null | "$SCGKEG_GREP" -Eq -- "-j ($NAT_CHAIN|$TRIAL_PROBE_CHAIN)( |$)" && return 0
+        # shellcheck disable=SC2086
+        $IPT -t raw -S PREROUTING 2>/dev/null | "$SCGKEG_GREP" -Eq -- "-j $TRIAL_RAW_CHAIN( |$)" && return 0
+    fi
+    if [ -n "${IPT6:-}" ]; then
+        # shellcheck disable=SC2086
+        $IPT6 -S "$CHAIN6" >/dev/null 2>&1 && return 0
+        # shellcheck disable=SC2086
+        $IPT6 -S FORWARD 2>/dev/null | "$SCGKEG_GREP" -Eq -- "-j $CHAIN6( |$)" && return 0
+    fi
+    return 1
 }
 
 portal_remove_rules() {
     _iface="$1"
+    _rr_rc=0
     if [ -n "${IPT:-}" ]; then
         # The jump is removed by interface, then bare: a leftover from a
         # crash may have been installed on an interface that no longer
@@ -676,13 +715,13 @@ portal_remove_rules() {
         # referenced) and the gate keeps blocking every client. So every jump
         # that names our chain is removed by its own rule spec, whatever
         # interface it was installed on.
-        portal_drop_jumps "$CHAIN" FORWARD
-        portal_drop_jumps "$NAT_CHAIN" PREROUTING nat
+        portal_drop_jumps "$CHAIN" FORWARD || _rr_rc=1
+        portal_drop_jumps "$NAT_CHAIN" PREROUTING nat || _rr_rc=1
         # The trial's own chains are ours too: a disable or an uninstall must
         # not leave a jump nobody knows about sitting on the phone.
-        portal_drop_jumps "$TRIAL_RAW_CHAIN" PREROUTING raw
-        portal_drop_jumps "$TRIAL_PROBE_CHAIN" PREROUTING nat
-        portal_drop_jumps "$TRIAL_FWD_CHAIN" FORWARD
+        portal_drop_jumps "$TRIAL_RAW_CHAIN" PREROUTING raw || _rr_rc=1
+        portal_drop_jumps "$TRIAL_PROBE_CHAIN" PREROUTING nat || _rr_rc=1
+        portal_drop_jumps "$TRIAL_FWD_CHAIN" FORWARD || _rr_rc=1
         # shellcheck disable=SC2086
         $IPT -F "$CHAIN" 2>/dev/null || true
         # shellcheck disable=SC2086
@@ -710,11 +749,15 @@ portal_remove_rules() {
         $IPT6 -D FORWARD -i "$_iface" -j "$CHAIN6" 2>/dev/null || true
         # shellcheck disable=SC2086
         $IPT6 -D FORWARD -j "$CHAIN6" 2>/dev/null || true
-        portal_drop_jumps "$CHAIN6" FORWARD
+        portal_drop_jumps "$CHAIN6" FORWARD || _rr_rc=1
         # shellcheck disable=SC2086
         $IPT6 -F "$CHAIN6" 2>/dev/null || true
         # shellcheck disable=SC2086
         $IPT6 -X "$CHAIN6" 2>/dev/null || true
+    fi
+    if [ "$_rr_rc" -ne 0 ] || portal_rules_remain; then
+        portal_log "could not remove all portal rules on ${_iface:-unknown}; keeping the state record for retry"
+        return 1
     fi
     return 0
 }
@@ -753,7 +796,7 @@ portal_sweep() {
     if { [ -n "${IPT:-}" ] && { $IPT -S "$CHAIN" >/dev/null 2>&1 || $IPT -t nat -S "$NAT_CHAIN" >/dev/null 2>&1 || $IPT -t raw -S "$TRIAL_RAW_CHAIN" >/dev/null 2>&1 || $IPT -t nat -S "$TRIAL_PROBE_CHAIN" >/dev/null 2>&1 || $IPT -S "$TRIAL_FWD_CHAIN" >/dev/null 2>&1; }; } ||
        { [ -n "$IPT6" ] && $IPT6 -S "$CHAIN6" >/dev/null 2>&1; }; then
         portal_log "found leftover SCGKEG_PORTAL rules with no state record; removing them"
-        portal_remove_rules "$_sw_iface"
+        portal_remove_rules "$_sw_iface" || return 1
         return 0
     fi
     return 1
@@ -780,6 +823,12 @@ portal_syntax_check() {
 }
 
 portal_arm() {
+    # Only an explicit full-gate switch may install interception. A manual
+    # arm (or any caller without the switch) gets the non-blocking preview
+    # path, so it can never turn the gate on by accident.
+    if [ "${1:-}" != preview ] && [ "${SCGKEG_PORTAL_TEST_FULL_GATE:-0}" != 1 ]; then
+        set -- preview
+    fi
     portal_syntax_check || return 1
     _arm_iface=$(portal_iface) || {
         portal_fail iface "no active hotspot interface ($IFACE_FILE)"
@@ -872,7 +921,10 @@ portal_down() {
     # wrote a snapshot of nothing, which is the one thing the next failed test
     # needs to read.
     portal_trial_clear
-    portal_remove_rules "$_down_iface"
+    if ! portal_remove_rules "$_down_iface"; then
+        portal_log "portal_down is keeping the state record and server for retry"
+        return 1
+    fi
     portal_stop_server
     "$SCGKEG_RM" -f "$V6_FILE" "$RECEIPT_FILE" 2>/dev/null || true
     portal_clear_state
@@ -1749,7 +1801,7 @@ portal_tick() {
     if ! portal_enabled; then
         if [ -f "$STATE_FILE" ] || [ -f "$PID_FILE" ]; then
             portal_log "portal is disabled in settings.conf; taking the gate down"
-            portal_down
+            portal_down || return 1
         else
             portal_sweep >/dev/null 2>&1 || true
         fi
@@ -1761,7 +1813,7 @@ portal_tick() {
     fi
     if portal_armed && [ "${SCGKEG_PORTAL_TEST_FULL_GATE:-0}" != 1 ]; then
         # The preview build must not inherit an old full-gate record across an update.
-        portal_down
+        portal_down || return 1
         portal_supervised_arm
         return $?
     fi
@@ -1774,7 +1826,7 @@ portal_tick() {
         if [ -z "$_t_now" ] || { [ -n "$_t_if" ] && [ "$_t_if" != "$_t_now" ]; }; then
             portal_log "the hotspot interface is gone or changed; taking the gate down"
             portal_down
-            return 0
+            return $?
         fi
         # The server binds to the address it read at arm time and the redirect
         # rewrites to whatever address the interface carries at packet time, so
@@ -1786,13 +1838,13 @@ portal_tick() {
         _t_gw_now=$(portal_gateway "$_t_now" 2>/dev/null) || _t_gw_now=""
         if [ -n "$_t_gw" ] && [ -n "$_t_gw_now" ] && [ "$_t_gw" != "$_t_gw_now" ]; then
             portal_log "the hotspot gateway address changed from $_t_gw to $_t_gw_now; re-arming on the new address"
-            portal_down
+            portal_down || return 1
             portal_arm && return 0
             return 1
         fi
         if ! portal_server_pid >/dev/null 2>&1; then
             portal_log "server is gone; removing the gate first, then retrying"
-            portal_down
+            portal_down || return 1
             _fails=$(portal_note_failure)
             if [ "$_fails" -ge 2 ]; then
                 portal_retry_pause
@@ -1808,7 +1860,7 @@ portal_tick() {
                 portal_probe_record ok >/dev/null
             else
                 portal_log "page health check failed; removing the gate before any restart"
-                portal_down
+                portal_down || return 1
                 _fails=$(portal_note_failure)
                 if [ "$_fails" -ge 2 ]; then
                     portal_retry_pause
@@ -1957,7 +2009,7 @@ if [ -z "${SCGKEG_NO_MAIN:-}" ]; then
         disable)
             shift
             scgkeg_set_config "$SETTINGS" portal 0 || exit 1
-            portal_down
+            portal_down || exit 1
             printf 'portal=0\n'
             ;;
         '' | -h | --help | help) usage ;;

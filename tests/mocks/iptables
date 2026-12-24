@@ -72,7 +72,8 @@ case "$op" in
         if awk -F'|' -v t="$table" -v c="$c" '$1 == t && $2 == c { found = 1 } END { exit !found }' "$RULES"; then
             exit 1
         fi
-        grep -vx -- "$c" "$chains_file" > "$chains_file.new" && mv "$chains_file.new" "$chains_file"
+        grep -vx -- "$c" "$chains_file" > "$chains_file.new" || true
+        mv "$chains_file.new" "$chains_file"
         awk -F'|' -v c="$c" '!($2 == c)' "$policy_file" > "$policy_file.new" && mv "$policy_file.new" "$policy_file"
         exit 0
         ;;

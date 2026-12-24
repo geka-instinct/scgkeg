@@ -738,6 +738,14 @@ assert_eq "$?" 0 'arm preview runs'
 assert_contains "$(run_script portal.sh status)" 'state=preview' 'arm preview arms preview, not the gate'
 assert_not_contains "$(ipt_show filter)" '-j SCGKEG_PORTAL ' 'arm preview installs no forwarding gate'
 
+# manual arm must not bypass the preview guard: without the full-gate switch
+# plain arm serves preview and installs no gate.
+reset_env
+(unset SCGKEG_PORTAL_TEST_FULL_GATE; run_script portal.sh arm >/dev/null 2>&1)
+assert_eq "$?" 0 'arm without the full-gate switch still starts the server'
+assert_contains "$(run_script portal.sh status)" 'state=preview' 'arm without the full-gate switch stays preview'
+assert_not_contains "$(ipt_show filter)" '-j SCGKEG_PORTAL ' 'arm without the full-gate switch installs no forwarding gate'
+
 
 # --- all-http-redirect: the discovery bundle --------------------------------
 # Every plain-HTTP request from the one trial device is redirected, DNS is

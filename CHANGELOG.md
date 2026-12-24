@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Fixed
+
+- **Manual portal arming can no longer enable interception without the test switch.** `portal.sh arm` now takes the preview path unless `SCGKEG_PORTAL_TEST_FULL_GATE=1` is set; previously only the literal `preview` argument skipped rule installation, so a manual `arm` could install the full gate. A test covers plain `arm` without the switch staying preview with no forwarding gate.
+
+- **Portal rule removal failures are reported instead of hidden.** `portal_remove_rules` now returns failure and logs it when a chain or jump remains, `portal_drop_jumps` propagates failed deletes, and `portal_down` keeps the state record and server up for retry rather than clearing state after failed teardown; tick and disable propagate the failure. Tests cover a failed teardown and a failed sweep.
+
 ## v1.5.2 (2026-12-24)
 
 ### Improved

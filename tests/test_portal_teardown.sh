@@ -117,6 +117,23 @@ run_script portal.sh down >/dev/null 2>&1
 assert_eq "$?" "0" "down is idempotent"
 assert_eq "$(count_log '-P ')" "0" "the second down writes no policy rule either"
 
+# a failed removal must be reported, not hidden: down fails, leaves the chain
+# and keeps the state record and server for a retry.
+reset_env
+run_script portal.sh arm >/dev/null 2>&1
+env IPT_FAIL="-X SCGKEG_PORTAL" "$TEST_SH" "$PORTAL" down >/dev/null 2>&1
+assert_eq "$?" "1" "down fails when a chain cannot be removed"
+"$BIN/iptables" -S SCGKEG_PORTAL >/dev/null 2>&1
+assert_eq "$?" "0" "the unremoved chain is still visible"
+[ -f "$RUN/portal.state" ] && pass "failed down keeps the state record" || fail "failed down cleared the state record"
+[ -f "$RUN/portal.pid" ] && pass "failed down keeps the server pid file" || fail "failed down stopped and forgot the server"
+run_script portal.sh down >/dev/null 2>&1
+assert_eq "$?" "0" "down succeeds after the removal failure clears"
+assert_not_contains "$(ipt_show filter)" "SCGKEG_PORTAL" "the retry removes the gate"
+"$BIN/iptables" -S SCGKEG_PORTAL >/dev/null 2>&1
+assert_eq "$?" "1" "the retry removes the chain"
+[ -f "$RUN/portal.state" ] && fail "retry down leaves no state record" || pass "retry down leaves no state record"
+
 # --- down with the record gone (the crash case) -----------------------------
 
 reset_env
@@ -138,6 +155,21 @@ assert_eq "$?" "0" "sweep reports that it removed something"
 assert_not_contains "$(ipt_show filter)" "SCGKEG_PORTAL" "sweep removes a leftover chain"
 assert_not_contains "$(ipt_show nat)" "SCGKEG_PORTAL_NAT" "sweep removes a leftover nat chain"
 assert_contains "$(cat "$SCGKEG_LOG_FILE" 2>/dev/null)" "leftover" "sweep says what it removed"
+
+# sweep must not report a failed cleanup as success
+reset_env
+run_script portal.sh arm >/dev/null 2>&1
+rm -f "$RUN/portal.state"
+env IPT_FAIL="-X SCGKEG_PORTAL" "$TEST_SH" "$PORTAL" sweep >/dev/null 2>&1
+assert_eq "$?" "1" "sweep fails when a leftover chain cannot be removed"
+"$BIN/iptables" -S SCGKEG_PORTAL >/dev/null 2>&1
+assert_eq "$?" "0" "the leftover chain remains after failed sweep"
+assert_contains "$(cat "$SCGKEG_LOG_FILE" 2>/dev/null)" "could not remove all portal rules" "the failed sweep says why"
+run_script portal.sh sweep >/dev/null 2>&1
+assert_eq "$?" "0" "sweep succeeds once removal works"
+assert_not_contains "$(ipt_show filter)" "SCGKEG_PORTAL" "the retry removes the leftover chain"
+"$BIN/iptables" -S SCGKEG_PORTAL >/dev/null 2>&1
+assert_eq "$?" "1" "the retry removes the leftover chain itself"
 
 # a clean phone is left alone
 reset_env
