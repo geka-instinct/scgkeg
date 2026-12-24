@@ -2,12 +2,21 @@
 
 ## Unreleased
 
+## v1.5.1 (2026-12-24)
+
 ### Added
 
-- **The one-device portal trial can switch interception methods from the WebUI.** Seven trial-scoped methods (redirect of the documentation address, DNAT to the gateway, DNAT to loopback, redirect to a second page server on port 8080, redirect of all plain HTTP from that device, a probe shape that also resets HTTPS so the client should raise its sign-in prompt, and the same reset narrowed to Android's own probe addresses) sit behind a selector on the Portal tab, saved as `portal_method`, each refusing loudly with its reason and proving its rule by read-back before it declares itself armed. Every method touches one device for two minutes; the full gate stays off and keeps using redirect only. `portal.sh arm preview` also stopped discarding its argument, which had made it arm the full gate.
+- **Portal preview and guarded one-device trials.** The Portal page serves the registration page and shows registered and connected-but-unregistered clients. The default portal is non-blocking: it does not intercept client traffic. Seven trial methods can be tested on one selected device for two minutes, with rule read-back; full interception stays disabled until verified on a device.
 
+- **Per-device upload probe states.** Diagnostics distinguish `limiting`, `not-limiting`, `idle`, `reset` and `missing` for each capped device rather than presenting a per-device-only policy as a generic fault.
 
-- **A captive portal that serves a page and intercepts nothing in this build.** Switching it on from the Portal tab arms a preview: the module serves the registration page on the hotspot gateway address and leaves every client's traffic alone, so no device is blocked and no redirect is installed. The interception path (a registered device exempted from the redirect, DNS answered through the gate, TLS reset so a client falls back to plain HTTP) is in the tree and exercised by the suites, but no shipped path arms it until it has been proven on a device. A one-device trial against the documentation address `192.0.2.1` is that proof, and its counters are the evidence it produces.
+### Improved
+
+- **A lighter, clearer WebUI.** The refreshed layout adds separate settings and page navigation, batches first paint from sixteen bridge reads to one root call, exposes the monthly quota cycle day (1–31), moves focus to the page heading on navigation, and clarifies Arabic and English upload/offload diagnostics.
+
+### Note
+
+- The WebUI and versionCode test suites and package build pass locally. No device test was run; the full portal interception path remains disabled.
 
 ## v1.5.0 (2026-12-09)
 
