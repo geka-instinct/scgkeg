@@ -2,13 +2,23 @@
 
 ## Unreleased
 
+## v1.6.0 (2026-12-24)
+
+### Added
+
+- **Five complete visual identities.** Legacy, Signal Console, Prism, Field Manual and Terminal Grid each provide their own visual language, selectable in Settings.
+
+- **Independent navigation choices.** Tabs, Rail, Lanes, Dock and Selector can be paired with any identity. Preferences are saved separately; new installs default to Legacy + Tabs.
+
+### Improved
+
+- **Desktop and overflow navigation.** Desktop Tabs, Rail and Selector retain their intended sidebar layout across identities. Lanes and Dock display logical-edge fade cues when tabs overflow without covering the active tab; RTL and 412px layouts remain in bounds.
+
 ### Fixed
 
-- **Manual portal arming can no longer enable interception without the test switch.** `portal.sh arm` now takes the preview path unless `SCGKEG_PORTAL_TEST_FULL_GATE=1` is set; previously only the literal `preview` argument skipped rule installation, so a manual `arm` could install the full gate. A test covers plain `arm` without the switch staying preview with no forwarding gate.
-
-- **Portal rule removal failures are reported instead of hidden.** `portal_remove_rules` now returns failure and logs it when a chain or jump remains, `portal_drop_jumps` propagates failed deletes, and `portal_down` keeps the state record and server up for retry rather than clearing state after failed teardown; tick and disable propagate the failure. Tests cover a failed teardown and a failed sweep.
-
-- **Portal teardown distinguishes rules present, absent and unreadable.** A full table listing must succeed before an empty answer counts as absent; a missing iptables binary or failed `-S` read is reported as cannot tell, keeping the state record and server for retry. Preview teardown still completes when iptables is unavailable because preview installs no gate. Tests cover a missing binary, a failing `-S` listing and preview down without iptables.
+- **Manual portal arming stays preview-only by default.** `portal.sh arm` follows the preview path unless `SCGKEG_PORTAL_TEST_FULL_GATE=1` is set.
+- **Portal rule-removal failures remain visible and retryable.** Failed deletes are reported and state is preserved for retry.
+- **Unreadable portal rule state is not treated as absence.** Teardown preserves state when iptables is missing or its rules cannot be read; preview teardown still works without iptables because it installs no gate.
 
 ## v1.5.2 (2026-12-24)
 
