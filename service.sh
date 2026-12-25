@@ -215,6 +215,7 @@ QOS="$SCRIPTDIR/qos_engine.sh"
 DEVICES="$SCRIPTDIR/device_manager.sh"
 ANALYTICS="$SCRIPTDIR/analytics.sh"
 TIMERS="$SCRIPTDIR/timers.sh"
+UPGRADE_GUARD="$SCRIPTDIR/upgrade_guard.sh"
 QUOTAS="$SCRIPTDIR/quotas.sh"
 OFFLOAD="$SCRIPTDIR/offload.sh"
 PROBE="$SCRIPTDIR/datapath_probe.sh"
@@ -260,6 +261,13 @@ while [ ! -e "$STOP_FILE" ]; do
             last_problem=""
             if [ -f "$DEVICES" ]; then
                 run_sh "$DEVICES" refresh >> "$LOG_FILE" 2>&1 || log "device refresh returned non-zero"
+            fi
+            # A module update can change the shape of the state, and the user
+            # is never asked before it happens. The guard writes a backup the
+            # first time a new version runs, before anything below reads the
+            # files. It is silent when the version has not changed.
+            if [ -f "$UPGRADE_GUARD" ]; then
+                run_sh "$UPGRADE_GUARD" check >> "$LOG_FILE" 2>&1 || log "upgrade guard returned non-zero"
             fi
             # Expire due timers before the reconcile, so a limit whose timer ran
             # out while the phone was off is never re-applied.

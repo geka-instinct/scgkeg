@@ -390,7 +390,7 @@ async function resolveModuleDir() {
 // not the same set: webui_job.sh does not carry discovery.sh, connectivity.sh
 // or quotas.sh, so the state reads that need those go through the bridge
 // directly (runStatus) and never through a job.
-const ALLOWED_SCRIPTS = new Set(["hotspot.sh", "qos_engine.sh", "device_manager.sh", "timers.sh", "proof.sh", "offload.sh", "analytics.sh", "database.sh", "doctor.sh", "diag_export.sh", "webui_job.sh", "quotas.sh", "discovery.sh", "connectivity.sh", "datapath_probe.sh", "portal.sh", "groups.sh", "audit.sh"]);
+const ALLOWED_SCRIPTS = new Set(["hotspot.sh", "qos_engine.sh", "device_manager.sh", "timers.sh", "proof.sh", "offload.sh", "analytics.sh", "database.sh", "doctor.sh", "diag_export.sh", "webui_job.sh", "quotas.sh", "discovery.sh", "connectivity.sh", "datapath_probe.sh", "portal.sh", "groups.sh", "audit.sh", "backup.sh"]);
 
 export async function run(scriptName, args = [], timeoutMs = TIMEOUT_STATUS_MS) {
   const dir = await resolveModuleDir();
@@ -892,6 +892,18 @@ export const api = {
   },
   async sampleNow() {
     return run("analytics.sh", ["sample"]);
+  },
+  // Backup: export writes one text file on the device, verify reads it back,
+  // import restores it. The path is typed rather than browsed: this bridge
+  // has no file picker, and pretending to have one would be worse.
+  async backupExport(path) {
+    return run("backup.sh", ["export", String(path)]);
+  },
+  async backupVerify(path) {
+    return runStatus("backup.sh", ["verify", String(path)]);
+  },
+  async backupImport(path) {
+    return run("backup.sh", ["import", String(path)]);
   },
   async logs(lines = 200) {
     const count = Number(lines);
