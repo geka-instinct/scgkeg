@@ -387,10 +387,10 @@ case "${1:-list}" in
 esac
 
 case "${1:-list}" in
-    global) timed_global "${2:-}" "${3:-}" ;;
-    device) timed_device "${2:-}" "${3:-}" "${4:-}" "${5:-}" ;;
-    block) block_device "${2:-}" "${3:-}" ;;
-    cancel) cancel_timer "${2:-}" ;;
+    global) timed_global "${2:-}" "${3:-}" && scgkeg_audit timers.global "${2:-} ${3:-}" ;;
+    device) timed_device "${2:-}" "${3:-}" "${4:-}" "${5:-}" && scgkeg_audit timers.device "${2:-} ${3:-} ${4:-} ${5:-}" ;;
+    block) block_device "${2:-}" "${3:-}" && scgkeg_audit timers.block "${2:-} ${3:-}" ;;
+    cancel) cancel_timer "${2:-}" && scgkeg_audit timers.cancel "${2:-}" ;;
     list) list_timers ;;
     tick) tick ;;
     *)

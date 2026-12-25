@@ -35,6 +35,16 @@ SCGKEG_DATA_DIR="${SCGKEG_DATA_DIR:-$SCGKEG_STATE_DIR/data}"
 SCGKEG_RUN_DIR="${SCGKEG_RUN_DIR:-$SCGKEG_STATE_DIR/run}"
 SCGKEG_LOG_DIR="${SCGKEG_LOG_DIR:-$SCGKEG_STATE_DIR/log}"
 SCGKEG_LOG_FILE="${SCGKEG_LOG_FILE:-$SCGKEG_LOG_DIR/scgkeg.log}"
+# Audit trail: separate file from the diagnostic log, and a much longer memory.
+# The debug log rotates by size every few thousand lines and answers "what
+# happened in the engine"; the audit trail answers "who changed this limit,
+# when, and from where" weeks later, so it keeps one previous generation.
+SCGKEG_AUDIT_FILE="${SCGKEG_AUDIT_FILE:-$SCGKEG_DATA_DIR/audit.log}"
+SCGKEG_AUDIT_MAX_BYTES="${SCGKEG_AUDIT_MAX_BYTES:-262144}"
+SCGKEG_AUDIT_KEEP_LINES="${SCGKEG_AUDIT_KEEP_LINES:-1000}"
+# Who asked for the change: cli, webui, timer, schedule or groups. Set by the
+# caller that knows; anything that does not set it is a command line call.
+SCGKEG_AUDIT_SOURCE="${SCGKEG_AUDIT_SOURCE:-cli}"
 SCGKEG_LOCK_DIR="${SCGKEG_LOCK_DIR:-$SCGKEG_RUN_DIR/state.lock}"
 SCGKEG_LOG_MAX_BYTES="${SCGKEG_LOG_MAX_BYTES:-524288}"
 SCGKEG_LOG_KEEP_LINES="${SCGKEG_LOG_KEEP_LINES:-400}"
@@ -334,6 +344,42 @@ scgkeg_log() {
     printf '[%s] %s\n' "$("$SCGKEG_DATE" -u '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" "$*" \
         >> "$SCGKEG_LOG_FILE" 2>/dev/null || true
     scgkeg_rotate_log
+}
+
+# Rotate the audit trail: keep the last AUDIT_KEEP_LINES of the live file as
+# one previous generation and start the live file empty. Bounded on both sides,
+# nothing is rewritten in place, and no line is lost at the moment of rotation.
+scgkeg_rotate_audit() {
+    [ -f "$SCGKEG_AUDIT_FILE" ] || return 0
+    _audit_size=$("$SCGKEG_WC" -c < "$SCGKEG_AUDIT_FILE" 2>/dev/null | "$SCGKEG_TR" -d ' ')
+    case "$_audit_size" in ''|*[!0-9]*) return 0 ;; esac
+    [ "$_audit_size" -gt "$SCGKEG_AUDIT_MAX_BYTES" ] || return 0
+    "$SCGKEG_TAIL" -n "$SCGKEG_AUDIT_KEEP_LINES" "$SCGKEG_AUDIT_FILE" \
+        > "$SCGKEG_AUDIT_FILE.cut" 2>/dev/null || return 0
+    "$SCGKEG_MV" -f "$SCGKEG_AUDIT_FILE.cut" "$SCGKEG_AUDIT_FILE.1" 2>/dev/null || return 0
+    : > "$SCGKEG_AUDIT_FILE" 2>/dev/null || true
+    "$SCGKEG_CHMOD" 0600 "$SCGKEG_AUDIT_FILE" "$SCGKEG_AUDIT_FILE.1" 2>/dev/null || true
+    return 0
+}
+
+# Write one audit record. $1 is a dotted action name, the rest is detail.
+# Fields are separated by ' | ' so the reader can split them; a newline or a
+# pipe inside the detail would break that, so both are flattened here.
+# Never fails the command that called it: an audit write that cannot happen
+# must not turn a successful limit change into an error.
+scgkeg_audit() {
+    _audit_action="${1:-}"
+    [ -n "$_audit_action" ] || return 0
+    [ $# -gt 0 ] && shift
+    scgkeg_init_state >/dev/null 2>&1 || true
+    _audit_detail=$(printf '%s' "$*" | "$SCGKEG_TR" '\n\r|' '  /' 2>/dev/null)
+    printf '[%s] %s | %s | %s\n' \
+        "$("$SCGKEG_DATE" -u '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" \
+        "${SCGKEG_AUDIT_SOURCE:-cli}" "$_audit_action" "$_audit_detail" \
+        >> "$SCGKEG_AUDIT_FILE" 2>/dev/null || return 0
+    "$SCGKEG_CHMOD" 0600 "$SCGKEG_AUDIT_FILE" 2>/dev/null || true
+    scgkeg_rotate_audit
+    return 0
 }
 
 scgkeg_warn() {

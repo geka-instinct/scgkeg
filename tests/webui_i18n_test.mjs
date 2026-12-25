@@ -82,7 +82,7 @@ check(repeatedIds.length === 0, "every DOM id is unique", repeatedIds.slice(0, 6
 const sectionIds = new Set(Array.from(html.matchAll(/<section\b[^>]*\bid="([^"]+)"/g), match => match[1]));
 const navRows = Array.from(html.matchAll(/<button\b[^>]*class="tab[^"]*"[^>]*data-tab="([^"]+)"[^>]*aria-controls="([^"]+)"/g));
 const invalidNav = navRows.filter(([, target, control]) => target !== control || !sectionIds.has(target));
-check(navRows.length === 9 && invalidNav.length === 0,
+check(navRows.length === 10 && invalidNav.length === 0,
   "every navigation item points to its own page section",
   invalidNav.map(([, target, control]) => `${target}->${control}`).join(", "));
 const activeSections = Array.from(html.matchAll(/<section\b([^>]*)>/g), match => match[1])

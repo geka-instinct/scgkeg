@@ -7,7 +7,7 @@
  * script duplicated the whole controller in api.js/ui.js and drifted).
  */
 
-import api, { assertRate, assertDuration, assertMAC, parseJobStatus, setTranslator, bridgeBusy } from "./api.js";
+import api, { assertRate, assertDuration, assertMAC, assertGroupName, parseJobStatus, setTranslator, bridgeBusy } from "./api.js";
 import { parseDaily, formatBytes, bindResponsive, redrawLast } from "./charts.js";
 import { t, getLang, setLang, applyToDom, enumLabel } from "./i18n.js";
 
@@ -562,8 +562,10 @@ function refreshPage(name, { automatic = false, freshDevices = false } = {}) {
       await Promise.all([refreshAnalytics(), refreshTrafficDevices()]);
     } else if (name === "quotas") {
       await refreshQuotas();
+    } else if (name === "groups") {
+      await refreshGroups();
     } else if (name === "admin") {
-      await Promise.all([refreshAdmin(), refreshEnvironment(), refreshQuotas()]);
+      await Promise.all([refreshAdmin(), refreshEnvironment(), refreshQuotas(), refreshAudit()]);
     } else if (name === "display") {
       paintPrefControls();
     }
@@ -1051,6 +1053,158 @@ async function fillTrialReport() {
       reply: report.trial_reply,
       registered: report.trial_device_registered || "-",
     }) : "");
+}
+
+/* ---------- audit trail: what changed, and who asked ---------- */
+// audit.sh show prints newest first: "[ts] source | action | detail".
+// The page shows the trail as it is recorded and never writes to it.
+const AUDIT_LINE = /^\[(.+?)\]\s+(\S+)\s+\|\s+(\S+)\s+\|\s?(.*)$/;
+
+function parseAuditLine(line) {
+  const match = AUDIT_LINE.exec(line);
+  if (!match) return null;
+  return { time: match[1], source: match[2], action: match[3], detail: match[4] };
+}
+
+async function refreshAudit() {
+  const body = $("auditRows");
+  if (body) body.replaceChildren(tableMessage(t("common.loading")));
+  try {
+    const out = await api.auditTrail(50);
+    if (!body) return;
+    const rows = String(out || "").split(/\r?\n/).map(parseAuditLine).filter(Boolean);
+    if (!rows.length) {
+      body.replaceChildren(tableMessage(t("diag.auditEmpty")));
+      return;
+    }
+    body.replaceChildren(...rows.map(row => {
+      const tr = document.createElement("tr");
+      for (const value of [row.time, row.source, row.action, row.detail]) {
+        const td = document.createElement("td");
+        td.textContent = value;
+        tr.appendChild(td);
+      }
+      return tr;
+    }));
+  } catch (error) {
+    if (body) body.replaceChildren(tableMessage(error.message));
+  }
+}
+
+/* ---------- groups: a named set of devices with one rate ---------- */
+// groups.sh list prints name|members|created. The rate is a second read per
+// group, because list does not carry it and a group with no rate is a real,
+// valid group. Rows are built by hand rather than through fillTable: each row
+// owns a rate input and three buttons, which a plain cell map cannot express.
+async function refreshGroups() {
+  const body = $("groupRows");
+  if (body) body.replaceChildren(tableMessage(t("common.loading")));
+  try {
+    const list = await api.groups();
+    if (!body) return;
+    body.replaceChildren();
+    if (!list.ok) {
+      body.replaceChildren(tableMessage(t("common.notAvailable", { detail: orUnknown(list.stderr || list.code) })));
+      return;
+    }
+    const rows = String(list.stdout || "").trim().split(/\r?\n/).filter(Boolean).map(line => line.split("|"));
+    if (!rows.length) {
+      body.replaceChildren(tableMessage(t("groups.empty")));
+      return;
+    }
+    for (const row of rows) {
+      const name = row[0];
+      const count = row[1] || "0";
+      let rate = "";
+      try {
+        const read = await api.groupRate(name);
+        rate = String(read.stdout || "").trim();
+      } catch (error) {
+        rate = "";
+      }
+      const tr = document.createElement("tr");
+      const nameCell = document.createElement("td");
+      nameCell.textContent = name;
+      const countCell = document.createElement("td");
+      countCell.textContent = count;
+      const rateCell = document.createElement("td");
+      const rateInput = document.createElement("input");
+      rateInput.className = "rate-inline";
+      rateInput.placeholder = t("groups.ratePlaceholder");
+      rateInput.value = rate;
+      rateCell.appendChild(rateInput);
+      const actionCell = document.createElement("td");
+      const actionRow = document.createElement("div");
+      actionRow.className = "row";
+      const save = document.createElement("button");
+      save.type = "button";
+      save.className = "primary";
+      save.textContent = t("groups.saveRate");
+      save.addEventListener("click", async () => {
+        try {
+          busy(save, true);
+          notice(await runJob(t("job.savingGroupRate", { name }), "groups.sh", ["set-rate", name, assertRate(rateInput.value)]), "ok");
+          await refreshGroups();
+        } catch (error) {
+          noticeError(error);
+        } finally {
+          busy(save, false);
+        }
+      });
+      const apply = document.createElement("button");
+      apply.type = "button";
+      apply.textContent = t("groups.apply");
+      apply.addEventListener("click", async () => {
+        try {
+          busy(apply, true);
+          notice(await runJob(t("job.applyingGroupRate", { name }), "groups.sh", ["apply", name]), "ok");
+          await refreshGroups();
+        } catch (error) {
+          noticeError(error);
+        } finally {
+          busy(apply, false);
+        }
+      });
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "danger";
+      remove.textContent = t("common.remove");
+      // Deleting a group is not a rate change: it drops the memberships too,
+      // so it arms first and says what it removes, like the bulk clear.
+      remove.addEventListener("click", async () => {
+        if (!remove.dataset.armed) {
+          remove.dataset.armed = "1";
+          remove.dataset.label = remove.textContent;
+          remove.textContent = t("groups.confirmDelete", { name, count });
+          clearTimeout(remove._disarmTimer);
+          remove._disarmTimer = setTimeout(() => {
+            delete remove.dataset.armed;
+            if (remove.dataset.label) remove.textContent = remove.dataset.label;
+          }, 6000);
+          return;
+        }
+        clearTimeout(remove._disarmTimer);
+        delete remove.dataset.armed;
+        if (remove.dataset.label) remove.textContent = remove.dataset.label;
+        try {
+          busy(remove, true);
+          notice(await runJob(t("job.deletingGroup", { name }), "groups.sh", ["delete", name]), "ok");
+          await refreshGroups();
+        } catch (error) {
+          noticeError(error);
+        } finally {
+          busy(remove, false);
+        }
+      });
+      actionRow.append(save, apply, remove);
+      actionCell.appendChild(actionRow);
+      tr.append(nameCell, countCell, rateCell, actionCell);
+      body.appendChild(tr);
+    }
+    setAge("groupReadAt", Date.now());
+  } catch (error) {
+    if (body) body.replaceChildren(tableMessage(t("common.notAvailable", { detail: error.message })));
+  }
 }
 
 /* ---------- quotas: the configured allowance, and the raw usage line ---------- */
@@ -2085,6 +2239,50 @@ function bind() {
     }
   });
 
+  $("refreshGroups")?.addEventListener("click", () => refreshPage("groups"));
+  $("refreshAudit")?.addEventListener("click", () => refreshAudit());
+  $("createGroup")?.addEventListener("click", async event => {
+    const button = event.currentTarget;
+    try {
+      busy(button, true);
+      const name = assertGroupName($("groupName")?.value);
+      notice(await runJob(t("job.creatingGroup", { name }), "groups.sh", ["create", name]), "ok");
+      if ($("groupName")) $("groupName").value = "";
+      await refreshGroups();
+    } catch (error) {
+      noticeError(error);
+    } finally {
+      busy(button, false);
+    }
+  });
+  $("addMember")?.addEventListener("click", async event => {
+    const button = event.currentTarget;
+    try {
+      busy(button, true);
+      const name = assertGroupName($("memberGroup")?.value);
+      const mac = assertMAC($("memberMac")?.value);
+      notice(await runJob(t("job.addingMember", { mac, name }), "groups.sh", ["add", name, mac]), "ok");
+      await refreshGroups();
+    } catch (error) {
+      noticeError(error);
+    } finally {
+      busy(button, false);
+    }
+  });
+  $("removeMember")?.addEventListener("click", async event => {
+    const button = event.currentTarget;
+    try {
+      busy(button, true);
+      const name = assertGroupName($("memberGroup")?.value);
+      const mac = assertMAC($("memberMac")?.value);
+      notice(await runJob(t("job.removingMember", { mac, name }), "groups.sh", ["remove", name, mac]), "ok");
+      await refreshGroups();
+    } catch (error) {
+      noticeError(error);
+    } finally {
+      busy(button, false);
+    }
+  });
   $("refreshDevices")?.addEventListener("click", () => refreshPage("devices", { freshDevices: true }));
   $("clearDevices")?.addEventListener("click", async event => {
     const button = event.currentTarget;

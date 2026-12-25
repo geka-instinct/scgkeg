@@ -2199,9 +2199,9 @@ if [ -z "${SCGKEG_NO_MAIN:-}" ]; then
         down) shift; portal_down ;;
         ensure) shift; portal_ensure ;;
         tick) shift; portal_tick ;;
-        register) shift; portal_register "${1:-}" "${2:-}" "${3:-}" ;;
-        unregister) shift; portal_unregister "${1:-}" ;;
-        delete) shift; portal_delete "${1:-}" ;;
+        register) shift; portal_register "${1:-}" "${2:-}" "${3:-}" && scgkeg_audit portal.register "${1:-} ${2:-}"; ;;
+        unregister) shift; portal_unregister "${1:-}" && scgkeg_audit portal.unregister "${1:-}"; ;;
+        delete) shift; portal_delete "${1:-}" && scgkeg_audit portal.delete "${1:-}"; ;;
         whoami) shift; portal_whoami "${1:-}" "${2:-}" ;;
         list) shift; portal_list ;;
         status) shift; portal_status ;;
@@ -2211,13 +2211,14 @@ if [ -z "${SCGKEG_NO_MAIN:-}" ]; then
         sweep) shift; IPT=$(portal_iptables_resolve) || IPT=""; portal_sweep ;;
         mac-for-ip) shift; scgkeg_mac_for_ip "${1:-}" ;;
         client-request) shift; portal_client_receipt "${1:-}" "${2:-}" ;;
-        trial) shift; portal_trial "${1:-}" "${2:-}" ;;
+        trial) shift; portal_trial "${1:-}" "${2:-}" && scgkeg_audit portal.trial "${1:-} ${2:-}"; ;;
         method) portal_trial_method ;;
         method-set)
             shift
             if portal_trial_method_valid "${1:-}"; then
                 scgkeg_set_config "$SETTINGS" portal_method "$1" || exit 1
                 printf 'portal_method=%s\n' "$1"
+                scgkeg_audit portal.method-set "$1"
             else
                 printf 'portal.sh: unknown interception method: %s (valid: redirect dnat-gateway dnat-loopback redirect-altport redirect-all probe probe-ips all-http-redirect)\n' "${1:-}" >&2
                 exit 2
@@ -2229,6 +2230,7 @@ if [ -z "${SCGKEG_NO_MAIN:-}" ]; then
             if portal_reply_valid "${1:-}"; then
                 scgkeg_set_config "$SETTINGS" portal_reply "$1" || exit 1
                 printf 'portal_reply=%s\n' "$1"
+                scgkeg_audit portal.reply-set "$1"
             else
                 printf 'portal.sh: unknown probe reply style: %s (valid: 200 302)\n' "${1:-}" >&2
                 exit 2
@@ -2236,18 +2238,20 @@ if [ -z "${SCGKEG_NO_MAIN:-}" ]; then
             ;;
         trial-report) portal_trial_report ;;
         trial-evidence) portal_trial_evidence_show ;;
-        trial-stop) IPT=$(portal_iptables_resolve) || IPT=""; portal_trial_clear ;;
+        trial-stop) IPT=$(portal_iptables_resolve) || IPT=""; portal_trial_clear && scgkeg_audit portal.trial-stop "" ;;
         pending) shift; portal_pending ;;
         enable)
             shift
             scgkeg_set_config "$SETTINGS" portal 1 || exit 1
             printf 'portal=1\n'
+            scgkeg_audit portal.enable ""
             ;;
         disable)
             shift
             scgkeg_set_config "$SETTINGS" portal 0 || exit 1
             portal_down || exit 1
             printf 'portal=0\n'
+            scgkeg_audit portal.disable ""
             ;;
         '' | -h | --help | help) usage ;;
         *) usage >&2; exit 2 ;;

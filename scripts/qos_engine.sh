@@ -3910,16 +3910,16 @@ offload_guard() {
 case "${1:-status}" in
     capabilities) capabilities ;;
     reconcile) reconcile ;;
-    apply-global) qos_guarded_apply apply-global "${2:-}" "${3:-}" apply_global "${2:-}" "${3:-}" && { scgkeg_timer_cancel_manual global global; offload_guard; } ;;
-    clear-global) clear_global && { scgkeg_timer_cancel_manual global global; offload_guard; } ;;
-    apply-device) qos_guarded_apply apply-device "${3:-}" "${4:-}" apply_device "${2:-}" "${3:-}" "${4:-}" && { bind_set down "${2:-}" "${3:-}"; scgkeg_timer_cancel_manual device "${2:-}"; offload_guard; } ;;
-    remove-device) remove_device "${2:-}"; rc=$?; bind_drop down "${2:-}"; [ "$rc" -eq 0 ] && scgkeg_timer_cancel_manual device "${2:-}"; offload_guard; exit "$rc" ;;
-    apply-global-up) qos_guarded_apply apply-global-up "${2:-}" "${3:-}" apply_global_up "${2:-}" "${3:-}" && offload_guard ;;
-    clear-global-up) clear_global_up && offload_guard ;;
-    apply-device-up) qos_guarded_apply apply-device-up "${3:-}" "${4:-}" apply_device_up "${2:-}" "${3:-}" "${4:-}" && { bind_set up "${2:-}" "${3:-}"; offload_guard; } ;;
-    remove-device-up) remove_device_up "${2:-}"; rc=$?; bind_drop up "${2:-}"; offload_guard; exit "$rc" ;;
-    cleanup) cleanup; offload_guard ;;
-    emergency-cleanup) emergency_cleanup ;;
+    apply-global) qos_guarded_apply apply-global "${2:-}" "${3:-}" apply_global "${2:-}" "${3:-}" && { scgkeg_timer_cancel_manual global global; offload_guard; scgkeg_audit qos.apply-global "${2:-} ${3:-}"; } ;;
+    clear-global) clear_global && { scgkeg_timer_cancel_manual global global; offload_guard; scgkeg_audit qos.clear-global ""; } ;;
+    apply-device) qos_guarded_apply apply-device "${3:-}" "${4:-}" apply_device "${2:-}" "${3:-}" "${4:-}" && { bind_set down "${2:-}" "${3:-}"; scgkeg_timer_cancel_manual device "${2:-}"; offload_guard; scgkeg_audit qos.apply-device "${2:-} ${3:-} ${4:-}"; } ;;
+    remove-device) remove_device "${2:-}"; rc=$?; bind_drop down "${2:-}"; [ "$rc" -eq 0 ] && { scgkeg_timer_cancel_manual device "${2:-}"; scgkeg_audit qos.remove-device "${2:-}"; }; offload_guard; exit "$rc" ;;
+    apply-global-up) qos_guarded_apply apply-global-up "${2:-}" "${3:-}" apply_global_up "${2:-}" "${3:-}" && { offload_guard; scgkeg_audit qos.apply-global-up "${2:-} ${3:-}"; } ;;
+    clear-global-up) clear_global_up && { offload_guard; scgkeg_audit qos.clear-global-up ""; } ;;
+    apply-device-up) qos_guarded_apply apply-device-up "${3:-}" "${4:-}" apply_device_up "${2:-}" "${3:-}" "${4:-}" && { bind_set up "${2:-}" "${3:-}"; offload_guard; scgkeg_audit qos.apply-device-up "${2:-} ${3:-} ${4:-}"; } ;;
+    remove-device-up) remove_device_up "${2:-}"; rc=$?; bind_drop up "${2:-}"; [ "$rc" -eq 0 ] && scgkeg_audit qos.remove-device-up "${2:-}"; offload_guard; exit "$rc" ;;
+    cleanup) cleanup && scgkeg_audit qos.cleanup ""; offload_guard ;;
+    emergency-cleanup) emergency_cleanup && scgkeg_audit qos.emergency-cleanup "" ;;
     rollback-sweep) qos_rollback_sweep "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" "${10}" "${11}" "${12}" "${13}" ;;
     fail-open) qos_fail_open "$2" "$3" ;;
     kernel-state) qos_kernel_rules_state "${2:-}" ;;
