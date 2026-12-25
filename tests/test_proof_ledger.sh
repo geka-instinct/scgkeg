@@ -58,6 +58,27 @@ committed="$PROJECT_ROOT/docs/PROOF-LEDGER.md"
 sh "$LEDGER" check >/dev/null 2>"$TMP/check.err"
 assert_eq "$?" "0" 'the committed ledger matches the claims the tests declare'
 
+# A hand edit anywhere has to fail, not just a claim that went missing: the
+# header is what tells a reader what this file does not prove.
+sed '5,8d' "$committed" > "$TMP/edited-header.md"
+sh "$LEDGER" check --out "$TMP/edited-header.md" >/dev/null 2>"$TMP/edited-header.err"
+assert_eq "$?" "1" 'a hand edit to the header fails the check'
+assert_contains "$(cat "$TMP/edited-header.err")" 'is not what the generator produces' 'and says the file is not what the generator produces'
+
+# The claim this change rests on: a result number edited on one side only has
+# to fail. Change it in the table alone, then in the provenance alone.
+sed '0,/399 passed, 0 failed/s//999 passed, 0 failed/' "$committed" > "$TMP/edited-table.md"
+sh "$LEDGER" check --out "$TMP/edited-table.md" >/dev/null 2>"$TMP/edited-table.err"
+assert_eq "$?" "1" 'a result number edited in the table alone fails the check'
+
+sed 's/^result: test_portal|399 passed, 0 failed$/result: test_portal|999 passed, 0 failed/' "$committed" > "$TMP/edited-prov.md"
+sh "$LEDGER" check --out "$TMP/edited-prov.md" >/dev/null 2>"$TMP/edited-prov.err"
+assert_eq "$?" "1" 'a result number edited in the provenance block alone fails the check'
+
+grep -v '^result: ' "$committed" > "$TMP/no-provenance.md"
+sh "$LEDGER" check --out "$TMP/no-provenance.md" >/dev/null 2>"$TMP/no-provenance.err"
+assert_eq "$?" "1" 'a file whose provenance block was edited away fails the check'
+
 grep -v 'quota-grant' "$committed" > "$TMP/missing.md"
 sh "$LEDGER" check --out "$TMP/missing.md" >/dev/null 2>"$TMP/missing.err"
 assert_eq "$?" "1" 'a ledger missing a declared claim fails the check'

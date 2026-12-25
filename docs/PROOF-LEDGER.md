@@ -6,15 +6,24 @@ A feature is only listed as covered when a test file declares it with a
 `# PROOF:` line.
 
 What this ledger checks: that every claim declared in the tree is listed
-here, and that nothing is listed without a claim. `scripts/proof_ledger.sh
-check` compares those two sets and fails when they differ, and the test
-suite runs it, so a committed copy that drifts from the tests fails CI.
+here, that nothing is listed without a claim, and that the whole file,
+header and provenance included, is exactly what the generator produces
+from those claims and the recorded results. `scripts/proof_ledger.sh
+check` fails on any difference, a hand edit anywhere included, and the
+test suite runs it, so a committed copy that drifts fails CI.
 
-What it does not check: the Result column. Those numbers are a snapshot
-from the last invocation that supplied results (`--run` or `--results`),
-and check does not verify them. A wrong number there is not caught here,
-and a row that reads passing may have stopped passing since this file was
-generated.
+What it does not check: whether the recorded results are still true. They
+are a snapshot from the last invocation that supplied results (`--run` or
+`--results`), recorded in the provenance block so the file can be
+reproduced exactly. A row that reads passing may have stopped passing
+since this file was generated. An edit that changes the table and the
+provenance together is indistinguishable from a real run, so only a fresh
+`--run` refreshes the numbers; everything else in the file is compared.
+
+One more way the count can drop without this noticing: deleting a test
+file, its row here and its provenance line together leaves a file the
+generator would produce from what is left. That shows up in git history
+and in review, not here.
 
 What nothing here can check: device behaviour. The last section names
 those paths, and a green row is never device proof.
@@ -27,9 +36,9 @@ Device: unknown (no device record supplied)
 | `portal-trial-expiry-removal` | `test_portal` | an expired trial removes every chain it installed, not just the nat jump | 399 passed, 0 failed |
 | `portal-rules-partial` | `test_portal` | the half-installed gate reads rules=partial in both directions | 399 passed, 0 failed |
 | `portal-read-clears-trial` | `test_portal` | a status read ends an expired trial and the cleared snapshot keeps what was there | 399 passed, 0 failed |
-| `proof-ledger-generated` | `test_proof_ledger` | every declared claim reaches the ledger | 20 passed, 0 failed |
-| `proof-ledger-honest` | `test_proof_ledger` | the ledger names what it cannot prove and does not claim device proof | 20 passed, 0 failed |
-| `proof-ledger-in-sync` | `test_proof_ledger` | the committed ledger is checked against what the tests declare | 20 passed, 0 failed |
+| `proof-ledger-generated` | `test_proof_ledger` | every declared claim reaches the ledger | 25 passed, 0 failed |
+| `proof-ledger-honest` | `test_proof_ledger` | the ledger names what it cannot prove and does not claim device proof | 25 passed, 0 failed |
+| `proof-ledger-in-sync` | `test_proof_ledger` | the committed ledger is checked against what the tests declare | 25 passed, 0 failed |
 | `quota-warn-thresholds` | `test_quotas` | 80/90/100% warnings are recorded once each | 117 passed, 0 failed |
 | `quota-grant` | `test_quotas` | an extra quota can be granted and is counted | 117 passed, 0 failed |
 | `rollback-auto` | `test_rollback` | a failed apply or connectivity test restores the previous policy and logs why | 265 passed, 0 failed |
@@ -76,3 +85,16 @@ These are asserted by nothing here and need a real device:
 - `test_webui_i18n` declares no claim
 - `test_webui_job` declares no claim
 - `test_webui_status` declares no claim
+
+## Provenance
+
+What `check` regenerates this file from. Editing it is editing the file.
+
+```
+device: unknown (no device record supplied)
+result: test_ipv6|132 passed, 0 failed
+result: test_portal|399 passed, 0 failed
+result: test_proof_ledger|25 passed, 0 failed
+result: test_quotas|117 passed, 0 failed
+result: test_rollback|265 passed, 0 failed
+```
