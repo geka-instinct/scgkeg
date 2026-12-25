@@ -432,6 +432,14 @@
         </div>
     </details>
 
+
+    <div class="card spaced">
+      <h2 data-i18n="transfer.title">Carry this setup</h2>
+      <p class="hint" data-i18n="transfer.hint">Writes one text file to /sdcard/Download with the settings, limits, device bindings, timers, quotas, groups and per-device totals. It never contains a token, the audit trail or the logs.</p>
+      <div class="row"><button id="exportState" type="button" data-i18n="transfer.export">Write a state bundle</button></div>
+      <pre id="exportStateOut" data-i18n="transfer.idle">Press the button to write a bundle; the path it wrote is shown here.</pre>
+      <p class="hint" data-i18n="transfer.importCli">Importing needs the file itself, and this page cannot receive one: run transfer.sh import FILE from a shell on the device. It backs up what it replaces first, and it says which files it changed.</p>
+    </div>
   </section>
 
 

@@ -2324,6 +2324,19 @@ function bind() {
       busy(button, false);
     }
   });
+  $("exportState")?.addEventListener("click", async () => {
+    const button = $("exportState");
+    try {
+      busy(button, true);
+      setText("exportStateOut", t("transfer.working"));
+      setText("exportStateOut", await runJob(t("job.transferExport"), "transfer.sh", ["export"]));
+      notice(t("transfer.done"), "ok");
+    } catch (error) {
+      setText("exportStateOut", error.message);
+    } finally {
+      busy(button, false);
+    }
+  });
   $("refreshAll")?.addEventListener("click", async () => {
     const button = $("refreshAll");
     try {

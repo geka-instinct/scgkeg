@@ -390,7 +390,7 @@ async function resolveModuleDir() {
 // not the same set: webui_job.sh does not carry discovery.sh, connectivity.sh
 // or quotas.sh, so the state reads that need those go through the bridge
 // directly (runStatus) and never through a job.
-const ALLOWED_SCRIPTS = new Set(["hotspot.sh", "qos_engine.sh", "device_manager.sh", "timers.sh", "proof.sh", "offload.sh", "analytics.sh", "database.sh", "doctor.sh", "diag_export.sh", "webui_job.sh", "quotas.sh", "discovery.sh", "connectivity.sh", "datapath_probe.sh", "portal.sh", "groups.sh", "audit.sh"]);
+const ALLOWED_SCRIPTS = new Set(["hotspot.sh", "qos_engine.sh", "device_manager.sh", "timers.sh", "proof.sh", "offload.sh", "analytics.sh", "database.sh", "doctor.sh", "diag_export.sh", "webui_job.sh", "quotas.sh", "discovery.sh", "connectivity.sh", "datapath_probe.sh", "portal.sh", "groups.sh", "audit.sh", "transfer.sh"]);
 
 export async function run(scriptName, args = [], timeoutMs = TIMEOUT_STATUS_MS) {
   const dir = await resolveModuleDir();
@@ -892,6 +892,12 @@ export const api = {
   },
   async sampleNow() {
     return run("analytics.sh", ["sample"]);
+  },
+  // Carrying the setup off this phone. The bundle is written by the script,
+  // so the page only reports the path it wrote; importing needs a file this
+  // page has no way to receive.
+  async transferExport() {
+    return run("transfer.sh", ["export"]);
   },
   async logs(lines = 200) {
     const count = Number(lines);

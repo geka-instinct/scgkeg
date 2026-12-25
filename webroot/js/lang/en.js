@@ -593,6 +593,14 @@ export default {
   "api.auditCount": "Invalid audit line count.",
   "api.doctorRunning": "Doctor is still running on the device (no answer within 120s). It may still complete — check again instead of re-running.",
   "charts.rx": "RX",
-  "charts.tx": "TX"
+  "charts.tx": "TX",
 
+  "transfer.title": "Carry this setup",
+  "transfer.hint": "Writes one text file to /sdcard/Download with the settings, limits, device bindings, timers, quotas, groups and per-device totals. It never contains a token, the audit trail or the logs.",
+  "transfer.export": "Write a state bundle",
+  "transfer.idle": "Press the button to write a bundle; the path it wrote is shown here.",
+  "transfer.importCli": "Importing needs the file itself, and this page cannot receive one: run transfer.sh import FILE from a shell on the device. It backs up what it replaces first, and it says which files it changed.",
+  "transfer.working": "Writing the bundle…",
+  "transfer.done": "The bundle is written; the path is shown below it.",
+  "job.transferExport": "Writing a state bundle",
 };
