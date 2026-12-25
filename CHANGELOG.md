@@ -4,6 +4,8 @@
 
 ### Added
 
+- **Fair sharing is readable and appliable from the WebUI.** A card on the Bandwidth page, beside the ceiling it divides, shows the current slices, previews a new ceiling and applies it. Previewing changes nothing; applying arms the button first and then asks once, because it rewrites every online device's limit. When the number of active devices has moved on, the card says the slices are stale instead of showing numbers that no longer hold, and it offers nothing that changes state while unarmed. `fairshare.sh` is in both allowlists in the same commit.
+
 - **Fair sharing follows the devices.** The supervisor ticks it each cycle: when the number of active devices changes, the same ceiling is divided again and re-applied, and a device leaving hands its share back to the rest. The pass is silent when the count has not moved, so it costs one count per cycle, and a failed re-apply is logged rather than breaking the cycle.
 
 - **Fair sharing can be applied.** `fairshare.sh apply [RATE]` gives every online device the same per-device limit through the engine's existing per-device path, so fair sharing adds no new kernel code, and records what it applied. `status` says the ceiling, the count, the share and when it was applied, and says plainly when the number of active devices has moved on and the slices no longer match. It refuses a share below 1 kbit/s rather than installing a black hole, and refuses when there is no active device at all.

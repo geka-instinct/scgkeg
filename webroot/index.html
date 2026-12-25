@@ -137,6 +137,18 @@
       <p class="hint" data-i18n="dash.uploadHint">Upload is policed on the ingress of the hotspot interface.</p>
       <p class="hint" data-i18n="dash.verifyHint">A limit is only reported as applied after the backend reads the kernel state back.</p>
     </div>
+    <div class="card spaced">
+      <h2 data-i18n="fair.title">Fair share</h2>
+      <p class="hint" data-i18n="fair.hint">Divides the ceiling equally between the devices that are online right now, and re-divides when that number changes. A device that leaves hands its share back.</p>
+      <div id="fairNow" class="age" data-i18n="fair.none">No fair share is applied.</div>
+      <div class="row">
+        <label class="field-label" for="fairRate" data-i18n="fair.rateLabel">Ceiling</label>
+        <input id="fairRate" placeholder="leave empty for the current limit">
+        <button id="fairPreview" type="button" data-i18n="fair.preview">Preview</button>
+        <button id="fairApply" class="primary" type="button" data-i18n="fair.apply">Apply fair share</button>
+      </div>
+      <pre id="fairOut" data-i18n="fair.idle">Preview first: it shows what each device would get before anything changes.</pre>
+    </div>
   </section>
 
   <section id="devices" aria-labelledby="screenDevices">

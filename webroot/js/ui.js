@@ -503,6 +503,42 @@ async function refreshAdmin() {
   }
 }
 
+/* ---------- fair share: the ceiling divided between online devices ---------- */
+// fairshare.sh plan and status are reads; apply changes every device's limit,
+// so the button arms first. The preview exists so a user can see the slice
+// before it is real: the number that matters is what each phone gets, not the
+// ceiling they typed.
+async function refreshFairshare() {
+  const now = $("fairNow");
+  if (!now) return;
+  try {
+    const read = await api.fairshareStatus();
+    if (!read.ok) {
+      now.textContent = t("common.notAvailable", { detail: orUnknown(read.stderr || read.code) });
+      return;
+    }
+    const text = String(read.stdout || "").trim();
+    if (!text || text.indexOf("no fair share applied") === 0) {
+      now.textContent = t("fair.none");
+      return;
+    }
+    const field = name => {
+      const match = new RegExp(`^${name}:\\s*(.+)$`, "m").exec(text);
+      return match ? match[1].trim() : "";
+    };
+    const line = t("fair.inForce", { share: field("share"), count: field("devices"), ceiling: field("ceiling") });
+    now.textContent = field("active now") && /^stale:/m.test(text) ? `${line} ${t("fair.stale")}` : line;
+  } catch (error) {
+    now.textContent = error.message;
+  }
+}
+
+async function previewFairshare() {
+  const rate = ($("fairRate") && $("fairRate").value ? $("fairRate").value.trim() : "");
+  const read = await api.fairsharePlan(rate);
+  setText("fairOut", read.ok ? String(read.stdout || "") : t("common.notAvailable", { detail: orUnknown(read.stderr || read.code) }));
+}
+
 async function runDoctor() {
   const button = $("runDoctor");
   try {
@@ -558,6 +594,8 @@ function refreshPage(name, { automatic = false, freshDevices = false } = {}) {
       await refreshClients();
     } else if (name === "portal") {
       await refreshPortal();
+    } else if (name === "bandwidth") {
+      await refreshFairshare();
     } else if (name === "analytics") {
       await Promise.all([refreshAnalytics(), refreshTrafficDevices()]);
     } else if (name === "quotas") {
@@ -2340,6 +2378,36 @@ function bind() {
     }
   });
   $("refreshLog")?.addEventListener("click", () => refreshPage("admin"));
+  $("fairPreview")?.addEventListener("click", () => previewFairshare());
+
+  $("fairApply")?.addEventListener("click", async event => {
+    const button = event.currentTarget;
+    const rate = ($("fairRate") && $("fairRate").value ? $("fairRate").value.trim() : "");
+    if (!button.dataset.armed) {
+      button.dataset.armed = "1";
+      button.dataset.label = button.textContent;
+      button.textContent = t("fair.confirm");
+      clearTimeout(button._disarmTimer);
+      button._disarmTimer = setTimeout(() => {
+        delete button.dataset.armed;
+        if (button.dataset.label) button.textContent = button.dataset.label;
+      }, 6000);
+      return;
+    }
+    clearTimeout(button._disarmTimer);
+    delete button.dataset.armed;
+    if (button.dataset.label) button.textContent = button.dataset.label;
+    try {
+      busy(button, true);
+      setText("fairOut", await runJob(t("job.fairApply"), "fairshare.sh", ["apply", rate]));
+      await Promise.all([refreshFairshare(), refreshDashboard()]);
+    } catch (error) {
+      setText("fairOut", error.message);
+    } finally {
+      busy(button, false);
+    }
+  });
+
   $("runDoctor")?.addEventListener("click", runDoctor);
   $("runProof")?.addEventListener("click", async event => {
     const button = event.currentTarget;

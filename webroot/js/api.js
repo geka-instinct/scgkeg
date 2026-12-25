@@ -390,7 +390,7 @@ async function resolveModuleDir() {
 // not the same set: webui_job.sh does not carry discovery.sh, connectivity.sh
 // or quotas.sh, so the state reads that need those go through the bridge
 // directly (runStatus) and never through a job.
-const ALLOWED_SCRIPTS = new Set(["hotspot.sh", "qos_engine.sh", "device_manager.sh", "timers.sh", "proof.sh", "offload.sh", "analytics.sh", "database.sh", "doctor.sh", "diag_export.sh", "webui_job.sh", "quotas.sh", "discovery.sh", "connectivity.sh", "datapath_probe.sh", "portal.sh", "groups.sh", "audit.sh"]);
+const ALLOWED_SCRIPTS = new Set(["hotspot.sh", "qos_engine.sh", "device_manager.sh", "timers.sh", "proof.sh", "offload.sh", "analytics.sh", "database.sh", "doctor.sh", "diag_export.sh", "webui_job.sh", "quotas.sh", "discovery.sh", "connectivity.sh", "datapath_probe.sh", "portal.sh", "groups.sh", "audit.sh", "fairshare.sh"]);
 
 export async function run(scriptName, args = [], timeoutMs = TIMEOUT_STATUS_MS) {
   const dir = await resolveModuleDir();
@@ -892,6 +892,17 @@ export const api = {
   },
   async sampleNow() {
     return run("analytics.sh", ["sample"]);
+  },
+  // Fair share: the plan, what is applied, and applying it. The plan is a
+  // read; the apply changes every device's limit, so the page arms first.
+  async fairsharePlan(rate) {
+    return runStatus("fairshare.sh", ["plan", String(rate || "")]);
+  },
+  async fairshareStatus() {
+    return runStatus("fairshare.sh", ["status"]);
+  },
+  async fairshareApply(rate) {
+    return run("fairshare.sh", ["apply", String(rate || "")]);
   },
   async logs(lines = 200) {
     const count = Number(lines);
