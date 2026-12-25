@@ -63,6 +63,7 @@ TRIAL_EVIDENCE="$SCGKEG_RUN_DIR/portal.trial.evidence"
 TRIAL_RAW_CHAIN="SCGKEG_TRIAL_RAW"
 TRIAL_PROBE_CHAIN="SCGKEG_TRIAL_PROBE"
 TRIAL_FWD_CHAIN="SCGKEG_TRIAL_FWD"
+TRIAL_CTL_CHAIN="SCGKEG_TRIAL_CTL"
 ERROR_FILE="$SCGKEG_DATA_DIR/portal.error"
 PID_FILE="$SCGKEG_RUN_DIR/portal.pid"
 SERVER_LOG="$SCGKEG_LOG_DIR/portal-httpd.log"
@@ -679,7 +680,7 @@ portal_rules_state() {
     # shellcheck disable=SC2086
     _rs_raw=$($IPT -t raw -S 2>/dev/null) || return 2
     printf '%s\n' "$_rs_filter" | "$SCGKEG_GREP" -Eq -- "^-N ($CHAIN|$TRIAL_FWD_CHAIN)$" && return 0
-    printf '%s\n' "$_rs_nat" | "$SCGKEG_GREP" -Eq -- "^-N ($NAT_CHAIN|$TRIAL_PROBE_CHAIN)$" && return 0
+    printf '%s\n' "$_rs_nat" | "$SCGKEG_GREP" -Eq -- "^-N ($NAT_CHAIN|$TRIAL_PROBE_CHAIN|$TRIAL_CTL_CHAIN)$" && return 0
     printf '%s\n' "$_rs_raw" | "$SCGKEG_GREP" -Eq -- "^-N $TRIAL_RAW_CHAIN$" && return 0
     # The test mock's full listing only names chains that have rules; a
     # targeted listing also sees a chain left empty by a partial removal.
@@ -687,14 +688,14 @@ portal_rules_state() {
         # shellcheck disable=SC2086
         $IPT -S "$_rs_chain" >/dev/null 2>&1 && return 0
     done
-    for _rs_chain in "$NAT_CHAIN" "$TRIAL_PROBE_CHAIN"; do
+    for _rs_chain in "$NAT_CHAIN" "$TRIAL_PROBE_CHAIN" "$TRIAL_CTL_CHAIN"; do
         # shellcheck disable=SC2086
         $IPT -t nat -S "$_rs_chain" >/dev/null 2>&1 && return 0
     done
     # shellcheck disable=SC2086
     $IPT -t raw -S "$TRIAL_RAW_CHAIN" >/dev/null 2>&1 && return 0
     printf '%s\n' "$_rs_filter" | "$SCGKEG_GREP" -Eq -- "-j ($CHAIN|$TRIAL_FWD_CHAIN)( |$)" && return 0
-    printf '%s\n' "$_rs_nat" | "$SCGKEG_GREP" -Eq -- "-j ($NAT_CHAIN|$TRIAL_PROBE_CHAIN)( |$)" && return 0
+    printf '%s\n' "$_rs_nat" | "$SCGKEG_GREP" -Eq -- "-j ($NAT_CHAIN|$TRIAL_PROBE_CHAIN|$TRIAL_CTL_CHAIN)( |$)" && return 0
     printf '%s\n' "$_rs_raw" | "$SCGKEG_GREP" -Eq -- "-j $TRIAL_RAW_CHAIN( |$)" && return 0
     if [ -n "${IPT6:-}" ]; then
         # shellcheck disable=SC2086
@@ -739,6 +740,7 @@ portal_remove_rules() {
         # not leave a jump nobody knows about sitting on the phone.
         portal_drop_jumps "$TRIAL_RAW_CHAIN" PREROUTING raw || _rr_rc=1
         portal_drop_jumps "$TRIAL_PROBE_CHAIN" PREROUTING nat || _rr_rc=1
+        portal_drop_jumps "$TRIAL_CTL_CHAIN" PREROUTING nat || _rr_rc=1
         portal_drop_jumps "$TRIAL_FWD_CHAIN" FORWARD || _rr_rc=1
         # shellcheck disable=SC2086
         $IPT -F "$CHAIN" 2>/dev/null || true
@@ -756,6 +758,10 @@ portal_remove_rules() {
         $IPT -t nat -F "$TRIAL_PROBE_CHAIN" 2>/dev/null || true
         # shellcheck disable=SC2086
         $IPT -t nat -X "$TRIAL_PROBE_CHAIN" 2>/dev/null || true
+        # shellcheck disable=SC2086
+        $IPT -t nat -F "$TRIAL_CTL_CHAIN" 2>/dev/null || true
+        # shellcheck disable=SC2086
+        $IPT -t nat -X "$TRIAL_CTL_CHAIN" 2>/dev/null || true
         # shellcheck disable=SC2086
         $IPT -F "$TRIAL_FWD_CHAIN" 2>/dev/null || true
         # shellcheck disable=SC2086
@@ -1117,6 +1123,8 @@ portal_trial() {
     if ! { $IPT -t raw -N "$TRIAL_RAW_CHAIN" &&
            $IPT -t raw -A "$TRIAL_RAW_CHAIN" -j RETURN &&
            $IPT -t raw -I PREROUTING 1 -i "$_ptr_iface" -m mac --mac-source "$1" $_ptr_dst -p tcp --dport 80 -j "$TRIAL_RAW_CHAIN" &&
+           $IPT -t nat -N "$TRIAL_CTL_CHAIN" &&
+           $IPT -t nat -A "$TRIAL_CTL_CHAIN" -j RETURN &&
            $IPT -t nat -N "$TRIAL_PROBE_CHAIN" &&
            $IPT -t nat -A "$TRIAL_PROBE_CHAIN" -j RETURN &&
            $IPT -t nat -I PREROUTING 1 -i "$_ptr_iface" -m mac --mac-source "$1" $_ptr_dst -p tcp --dport 80 -j "$TRIAL_PROBE_CHAIN" &&
@@ -1124,7 +1132,8 @@ portal_trial() {
            { [ "$_ptr_method" != "all-http-redirect" ] || portal_append_nat_exempts; } &&
            portal_trial_append_target "$_ptr_method" "$_ptr_gw" &&
            $IPT -t nat -I PREROUTING 2 -i "$_ptr_iface" -m mac --mac-source "$1" $_ptr_dst -p tcp --dport 80 -j "$NAT_CHAIN" &&
-           portal_trial_install_extra "$_ptr_method" "$_ptr_iface" "$1"; }; then
+           portal_trial_install_extra "$_ptr_method" "$_ptr_iface" "$1" &&
+           $IPT -t nat -I PREROUTING 1 -i "$_ptr_iface" -p tcp --dport 80 -j "$TRIAL_CTL_CHAIN"; }; then
         portal_trial_clear
         portal_trial_refuse 1 "the interception rules could not be installed (method $_ptr_method)"
         return 1
@@ -1136,6 +1145,7 @@ portal_trial() {
     # shellcheck disable=SC2086
     if ! $IPT -t nat -C PREROUTING -i "$_ptr_iface" -m mac --mac-source "$1" \
             $_ptr_dst -p tcp --dport 80 -j "$NAT_CHAIN" 2>/dev/null ||
+       ! $IPT -t nat -C PREROUTING -i "$_ptr_iface" -p tcp --dport 80 -j "$TRIAL_CTL_CHAIN" 2>/dev/null ||
        ! portal_trial_target_present "$_ptr_method" "$_ptr_gw" ||
        ! portal_trial_extra_present "$_ptr_method" "$_ptr_iface" "$1"; then
         portal_trial_clear
@@ -1274,16 +1284,35 @@ portal_trial_install_extra() {
     esac
 }
 
-# Read-back for what a method adds beyond the nat chain. Only the discovery
-# bundle is asserted rule by rule: declaring it armed while its DNS or
-# reset companion is missing would repeat the silent half-arm this trial
-# exists to rule out.
+# Read-back for what a method adds beyond the nat chain. A trial is not
+# reported armed if its method-specific companion rules are missing.
 portal_trial_extra_present() {
-    [ "$1" = "all-http-redirect" ] || return 0
+    _pte_method="$1"
+    _pte_iface="$2"
+    _pte_mac="$3"
     # shellcheck disable=SC2086
-    $IPT -C FORWARD -i "$2" -m mac --mac-source "$3" -j "$TRIAL_FWD_CHAIN" 2>/dev/null &&
-    $IPT -C "$TRIAL_FWD_CHAIN" -p udp --dport 53 -j ACCEPT 2>/dev/null &&
-    $IPT -C "$TRIAL_FWD_CHAIN" -p tcp --dport 443 -j REJECT --reject-with tcp-reset 2>/dev/null
+    case "$_pte_method" in
+        redirect-altport)
+            [ -f "$TRIAL_PID_FILE" ] || return 1
+            _pte_pid=$(scgkeg_trim "$("$SCGKEG_CAT" "$TRIAL_PID_FILE" 2>/dev/null)")
+            case "$_pte_pid" in '' | *[!0-9]*) return 1 ;; esac
+            kill -0 "$_pte_pid" 2>/dev/null
+            ;;
+        probe | probe-ips)
+            $IPT -C FORWARD -i "$_pte_iface" -m mac --mac-source "$_pte_mac" -j "$TRIAL_FWD_CHAIN" 2>/dev/null &&
+            $IPT -C "$TRIAL_FWD_CHAIN" -p tcp --dport 443 -j REJECT --reject-with tcp-reset 2>/dev/null
+            ;;
+        all-http-redirect)
+            $IPT -t raw -C PREROUTING -i "$_pte_iface" -m mac --mac-source "$_pte_mac" -p udp --dport 53 -j "$TRIAL_RAW_CHAIN" 2>/dev/null &&
+            $IPT -t raw -C PREROUTING -i "$_pte_iface" -m mac --mac-source "$_pte_mac" -p tcp --dport 53 -j "$TRIAL_RAW_CHAIN" 2>/dev/null &&
+            $IPT -C FORWARD -i "$_pte_iface" -m mac --mac-source "$_pte_mac" -j "$TRIAL_FWD_CHAIN" 2>/dev/null &&
+            $IPT -C "$TRIAL_FWD_CHAIN" -p udp --dport 53 -j ACCEPT 2>/dev/null &&
+            $IPT -C "$TRIAL_FWD_CHAIN" -p tcp --dport 53 -j ACCEPT 2>/dev/null &&
+            $IPT -C "$TRIAL_FWD_CHAIN" -p tcp --dport 443 -j REJECT --reject-with tcp-reset 2>/dev/null &&
+            $IPT -C "$TRIAL_FWD_CHAIN" -j RETURN 2>/dev/null
+            ;;
+        *) return 0 ;;
+    esac
 }
 
 portal_trial_clear() {
@@ -1295,12 +1324,15 @@ portal_trial_clear() {
     if [ -n "${IPT:-}" ]; then
         portal_drop_jumps "$TRIAL_RAW_CHAIN" PREROUTING raw
         portal_drop_jumps "$TRIAL_PROBE_CHAIN" PREROUTING nat
+        portal_drop_jumps "$TRIAL_CTL_CHAIN" PREROUTING nat
         portal_drop_jumps "$TRIAL_FWD_CHAIN" FORWARD
         # shellcheck disable=SC2086
         { $IPT -t raw -F "$TRIAL_RAW_CHAIN" 2>/dev/null
           $IPT -t raw -X "$TRIAL_RAW_CHAIN" 2>/dev/null
           $IPT -t nat -F "$TRIAL_PROBE_CHAIN" 2>/dev/null
           $IPT -t nat -X "$TRIAL_PROBE_CHAIN" 2>/dev/null
+          $IPT -t nat -F "$TRIAL_CTL_CHAIN" 2>/dev/null
+          $IPT -t nat -X "$TRIAL_CTL_CHAIN" 2>/dev/null
           $IPT -F "$TRIAL_FWD_CHAIN" 2>/dev/null
           $IPT -X "$TRIAL_FWD_CHAIN" 2>/dev/null; } || true
         portal_drop_jumps "$NAT_CHAIN" PREROUTING nat
@@ -1328,22 +1360,20 @@ portal_trial_log_count() {
     printf '%s\n' "$_rtl_n"
 }
 
-# Packet and byte counters for one chain, optionally only the first rule that
-# matches a string. The test suite's mock prints no counters, so "unavailable"
-# is a real answer here and not a failure of the report.
+# Packet and byte counters for every rule in one chain that matches a literal
+# string. iptables prints a chain heading before its rules, so parse numeric
+# rule rows and sum them instead of trusting the first line of `-L` output.
 portal_rule_counters() {
     _prc_table="$1"
     _prc_chain="$2"
     _prc_match="${3:-}"
     [ -n "${IPT:-}" ] || { printf 'unavailable\n'; return 0; }
     # shellcheck disable=SC2086
-    _prc_out=$($IPT -t "$_prc_table" -L "$_prc_chain" -v -n 2>/dev/null)
-    if [ -n "$_prc_match" ]; then
-        _prc_out=$(printf '%s\n' "$_prc_out" | "$SCGKEG_GREP" -F "$_prc_match")
-    fi
-    printf '%s\n' "$_prc_out" | "$SCGKEG_SED" -n '1p' | "$SCGKEG_AWK" '
-        NF >= 2 && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ { print $1 " " $2; found = 1 }
-        END { if (!found) print "unavailable" }
+    $IPT -t "$_prc_table" -L "$_prc_chain" -v -n -x 2>/dev/null | "$SCGKEG_AWK" -v needle="$_prc_match" '
+        NF >= 3 && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && (needle == "" || index($0, needle) > 0) {
+            packets += $1; bytes += $2; found = 1
+        }
+        END { if (found) print packets " " bytes; else print "unavailable" }
     '
 }
 
@@ -1355,8 +1385,8 @@ portal_rule_counters() {
 portal_rule_counters_sum() {
     [ -n "${IPT:-}" ] || { printf 'unavailable\n'; return 0; }
     # shellcheck disable=SC2086
-    $IPT -t "$1" -L "$2" -v -n 2>/dev/null | "$SCGKEG_GREP" -F "$3" | "$SCGKEG_AWK" '
-        NF >= 2 && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ { p += $1; b += $2; found = 1 }
+    $IPT -t "$1" -L "$2" -v -n -x 2>/dev/null | "$SCGKEG_AWK" -v needle="$3" '
+        NF >= 3 && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && index($0, needle) > 0 { p += $1; b += $2; found = 1 }
         END { if (found) print p " " b; else print "unavailable" }
     '
 }
@@ -1392,7 +1422,7 @@ portal_trial_evidence() {
         printf 'receipt_mac=%s\n' "${_tev_receipt:-none}"
         printf 'deadline=%s\n' "${_tev_deadline:-0}"
         printf 'neighbour=%s\n' "$_tev_neigh"
-        for _tev_pair in "raw:PREROUTING" "nat:PREROUTING" "nat:$NAT_CHAIN" "filter:FORWARD" "filter:$TRIAL_FWD_CHAIN"; do
+        for _tev_pair in "raw:PREROUTING" "nat:PREROUTING" "nat:$TRIAL_CTL_CHAIN" "nat:$NAT_CHAIN" "filter:FORWARD" "filter:$TRIAL_FWD_CHAIN"; do
             _tev_table=${_tev_pair%%:*}
             _tev_chain=${_tev_pair#*:}
             printf '\n--- iptables -t %s -S %s\n' "$_tev_table" "$_tev_chain"
@@ -1418,74 +1448,141 @@ portal_trial_evidence_show() {
     fi
 }
 
+portal_trial_inspect() {
+    PORTAL_TRIAL_ARMED=no
+    PORTAL_TRIAL_CONTROL=absent
+    PORTAL_TRIAL_NAT=absent
+    PORTAL_TRIAL_TARGET=absent
+    PORTAL_TRIAL_RULE=absent
+    PORTAL_TRIAL_MAC=none
+    PORTAL_TRIAL_METHOD=none
+    PORTAL_TRIAL_REPLY=none
+    PORTAL_TRIAL_DEADLINE=0
+    PORTAL_TRIAL_SECONDS=none
+    PORTAL_TRIAL_MAC_MATCHES=none
+    IPT=$(portal_iptables_resolve) || IPT=""
+    _pti_iface=$(portal_state_field iface 2>/dev/null) || _pti_iface=""
+    _pti_gw=$(portal_state_field gw 2>/dev/null) || _pti_gw=""
+
+    [ -f "$TRIAL_FILE" ] || {
+        if [ -z "$IPT" ]; then
+            PORTAL_TRIAL_CONTROL=unknown
+            PORTAL_TRIAL_NAT=unknown
+            PORTAL_TRIAL_TARGET=unknown
+            PORTAL_TRIAL_RULE=unknown
+        else PORTAL_TRIAL_CONTROL=unknown PORTAL_TRIAL_NAT=unknown PORTAL_TRIAL_TARGET=unknown PORTAL_TRIAL_RULE=unknown
+        fi
+        return 0
+    }
+
+    _pti_deadline=""
+    _pti_mac=""
+    _pti_method=""
+    _pti_reply=""
+    IFS='|' read -r _pti_deadline _pti_mac _pti_method _pti_reply < "$TRIAL_FILE" || true
+    PORTAL_TRIAL_MAC=${_pti_mac:-none}
+    PORTAL_TRIAL_DEADLINE=${_pti_deadline:-0}
+    PORTAL_TRIAL_REPLY=200
+    portal_trial_method_valid "${_pti_method:-}" && PORTAL_TRIAL_METHOD="$_pti_method"
+    portal_reply_valid "${_pti_reply:-}" && PORTAL_TRIAL_REPLY="$_pti_reply"
+    if [ -n "${_pti_mac:-}" ] && [ "$_pti_mac" = "$("$SCGKEG_CAT" "$RECEIPT_FILE" 2>/dev/null)" ]; then
+        PORTAL_TRIAL_MAC_MATCHES=yes
+    elif [ -n "${_pti_mac:-}" ]; then
+        PORTAL_TRIAL_MAC_MATCHES=no
+    fi
+
+    _pti_now=$(scgkeg_now) || _pti_now=0
+    _pti_time_valid=no
+    if scgkeg_valid_uint "${_pti_deadline:-}" && scgkeg_valid_uint "${_pti_now:-}" && [ "$_pti_now" -gt 0 ]; then
+        _pti_time_valid=yes
+        if [ "$_pti_now" -lt "$_pti_deadline" ]; then
+            PORTAL_TRIAL_SECONDS=$((_pti_deadline - _pti_now))
+        else
+            PORTAL_TRIAL_SECONDS=0
+        fi
+    else
+        PORTAL_TRIAL_SECONDS=unknown
+    fi
+
+    if [ -z "$IPT" ]; then
+        PORTAL_TRIAL_CONTROL=unknown
+        PORTAL_TRIAL_NAT=unknown
+        PORTAL_TRIAL_TARGET=unknown
+        PORTAL_TRIAL_RULE=unknown
+        return 0
+    fi
+    if ! scgkeg_valid_mac "${_pti_mac:-}" || ! portal_trial_method_valid "${_pti_method:-}" ||
+       ! scgkeg_valid_iface "${_pti_iface:-}" || ! scgkeg_valid_ipv4 "${_pti_gw:-}"; then
+        return 0
+    fi
+
+    _pti_dst="-d $TRIAL_ADDRESS"
+    portal_trial_method_all "$_pti_method" && _pti_dst=""
+    # shellcheck disable=SC2086
+    if $IPT -t nat -C PREROUTING -i "$_pti_iface" -p tcp --dport 80 -j "$TRIAL_CTL_CHAIN" 2>/dev/null; then
+        PORTAL_TRIAL_CONTROL=present
+    fi
+    # shellcheck disable=SC2086
+    if $IPT -t nat -C PREROUTING -i "$_pti_iface" -m mac --mac-source "$_pti_mac" \
+        $_pti_dst -p tcp --dport 80 -j "$NAT_CHAIN" 2>/dev/null; then
+        PORTAL_TRIAL_NAT=present
+    fi
+    portal_trial_target_present "$_pti_method" "$_pti_gw" && PORTAL_TRIAL_TARGET=present
+    if [ "$PORTAL_TRIAL_CONTROL" = present ] && [ "$PORTAL_TRIAL_NAT" = present ] &&
+       [ "$PORTAL_TRIAL_TARGET" = present ] &&
+       portal_trial_extra_present "$_pti_method" "$_pti_iface" "$_pti_mac"; then
+        PORTAL_TRIAL_RULE=present
+        if [ "$_pti_time_valid" = yes ] && [ "$_pti_now" -lt "$_pti_deadline" ]; then
+            PORTAL_TRIAL_ARMED=yes
+        fi
+    fi
+}
+
 portal_trial_report() {
     _rtr_state=$(portal_state_field state) || _rtr_state="none"
     _rtr_iface=$(portal_state_field iface) || _rtr_iface=""
     _rtr_gw=$(portal_state_field gw) || _rtr_gw=""
     _rtr_receipt=$("$SCGKEG_CAT" "$RECEIPT_FILE" 2>/dev/null)
+    portal_trial_inspect
     printf 'state=%s\n' "$_rtr_state"
     printf 'iface=%s\n' "${_rtr_iface:-none}"
     printf 'gateway=%s\n' "${_rtr_gw:-none}"
     printf 'receipt_mac=%s\n' "${_rtr_receipt:-none}"
     printf 'trial_address=%s\n' "$TRIAL_ADDRESS"
     printf 'selected_method=%s\n' "$(portal_trial_method)"
-    _rtr_mac=""
-    _rtr_method=redirect
-    if [ -f "$TRIAL_FILE" ]; then
-        _rtr_deadline=""
-        IFS='|' read -r _rtr_deadline _rtr_mac _rtr_method _rtr_reply < "$TRIAL_FILE" || true
-        portal_trial_method_valid "${_rtr_method:-}" || _rtr_method=redirect
-        _rtr_now=$(scgkeg_now) || _rtr_now=0
-        printf 'trial_armed=yes\n'
-        printf 'trial_method=%s\n' "$_rtr_method"
-        portal_reply_valid "${_rtr_reply:-}" || _rtr_reply=200
-        printf 'trial_reply=%s\n' "$_rtr_reply"
-        printf 'trial_device_registered=%s\n' "$(portal_whoami_state "${_rtr_mac:-}")"
-        printf 'trial_mac=%s\n' "${_rtr_mac:-none}"
-        printf 'trial_deadline=%s\n' "${_rtr_deadline:-0}"
-        if scgkeg_valid_uint "${_rtr_deadline:-}" && scgkeg_valid_uint "${_rtr_now:-}" && [ "$_rtr_now" -gt 0 ]; then
-            printf 'trial_seconds_left=%s\n' "$((_rtr_deadline - _rtr_now))"
-        else
-            printf 'trial_seconds_left=unknown\n'
-        fi
-        if [ -n "${_rtr_mac:-}" ] && [ "${_rtr_receipt:-}" = "$_rtr_mac" ]; then
-            printf 'trial_mac_matches_receipt=yes\n'
-        else
-            printf 'trial_mac_matches_receipt=no\n'
-        fi
-    else
-        printf 'trial_armed=no\n'
-        printf 'trial_method=none\n'
-        printf 'trial_mac=none\n'
-        printf 'trial_seconds_left=none\n'
-        printf 'trial_mac_matches_receipt=none\n'
-    fi
-    IPT=$(portal_iptables_resolve) || IPT=""
+    printf 'trial_armed=%s\n' "$PORTAL_TRIAL_ARMED"
+    printf 'trial_method=%s\n' "$PORTAL_TRIAL_METHOD"
+    printf 'trial_reply=%s\n' "$PORTAL_TRIAL_REPLY"
+    printf 'trial_device_registered=%s\n' "$(portal_whoami_state "$PORTAL_TRIAL_MAC")"
+    printf 'trial_mac=%s\n' "$PORTAL_TRIAL_MAC"
+    printf 'trial_deadline=%s\n' "$PORTAL_TRIAL_DEADLINE"
+    printf 'trial_seconds_left=%s\n' "$PORTAL_TRIAL_SECONDS"
+    printf 'trial_mac_matches_receipt=%s\n' "$PORTAL_TRIAL_MAC_MATCHES"
     if [ -z "$IPT" ]; then
         printf 'iptables=none\n'
         printf 'trial_rule=unknown\n'
+        printf 'trial_control_rule=unknown\n'
+        printf 'trial_nat_rule=unknown\n'
+        printf 'trial_target_rule=unknown\n'
         printf 'trial_counters=unavailable\n'
     else
         printf 'iptables=present\n'
-        _rtr_dst="-d $TRIAL_ADDRESS"
-        portal_trial_method_all "$_rtr_method" && _rtr_dst=""
-        if [ -n "${_rtr_mac:-}" ] && [ -n "${_rtr_iface:-}" ]; then
-            # shellcheck disable=SC2086
-            if $IPT -t nat -C PREROUTING -i "$_rtr_iface" -m mac --mac-source "$_rtr_mac" \
-                $_rtr_dst -p tcp --dport 80 -j "$NAT_CHAIN" 2>/dev/null &&
-               portal_trial_target_present "$_rtr_method" "$_rtr_gw"; then
-                printf 'trial_rule=present\n'
-            else
-                printf 'trial_rule=absent\n'
-            fi
-        else
-            printf 'trial_rule=absent\n'
+        printf 'trial_rule=%s\n' "$PORTAL_TRIAL_RULE"
+        printf 'trial_control_rule=%s\n' "$PORTAL_TRIAL_CONTROL"
+        printf 'trial_nat_rule=%s\n' "$PORTAL_TRIAL_NAT"
+        printf 'trial_target_rule=%s\n' "$PORTAL_TRIAL_TARGET"
+        _rtr_raw_match="$TRIAL_ADDRESS"
+        _rtr_nat_match="$TRIAL_ADDRESS"
+        if portal_trial_method_all "$PORTAL_TRIAL_METHOD"; then
+            _rtr_raw_match="$TRIAL_RAW_CHAIN"
+            _rtr_nat_match="$NAT_CHAIN"
         fi
-        _rtr_count_match="$TRIAL_ADDRESS"
-        portal_trial_method_all "$_rtr_method" && _rtr_count_match="$NAT_CHAIN"
-        printf 'trial_raw=%s\n' "$(portal_rule_counters raw PREROUTING "$_rtr_count_match")"
-        printf 'trial_nat=%s\n' "$(portal_rule_counters nat PREROUTING "$_rtr_count_match")"
-        printf 'trial_redirect=%s\n' "$(portal_rule_counters nat "$NAT_CHAIN")"
+        _rtr_target_match=REDIRECT
+        case "$PORTAL_TRIAL_METHOD" in dnat-gateway | dnat-loopback) _rtr_target_match=DNAT ;; esac
+        printf 'trial_raw=%s\n' "$(portal_rule_counters raw PREROUTING "$_rtr_raw_match")"
+        printf 'trial_nat=%s\n' "$(portal_rule_counters nat PREROUTING "$_rtr_nat_match")"
+        printf 'trial_redirect=%s\n' "$(portal_rule_counters nat "$NAT_CHAIN" "$_rtr_target_match")"
+        printf 'trial_control=%s\n' "$(portal_rule_counters nat PREROUTING "$TRIAL_CTL_CHAIN")"
         printf 'trial_dns=%s\n' "$(portal_rule_counters_sum filter "$TRIAL_FWD_CHAIN" 'dpt:53')"
         printf 'trial_https=%s\n' "$(portal_rule_counters filter "$TRIAL_FWD_CHAIN" 'dpt:443')"
     fi
@@ -1799,6 +1896,28 @@ portal_retry_clear() {
     "$SCGKEG_RM" -f "$RETRY_FILE" 2>/dev/null || true
 }
 
+portal_live_rules() {
+    _prs_ipt=$(portal_iptables_resolve 2>/dev/null) || _prs_ipt=""
+    [ -n "$_prs_ipt" ] || { printf 'unknown\n'; return 0; }
+    # shellcheck disable=SC2086
+    _prs_fwd=$($_prs_ipt -S FORWARD 2>/dev/null) || { printf 'unknown\n'; return 0; }
+    # shellcheck disable=SC2086
+    _prs_nat=$($_prs_ipt -t nat -S PREROUTING 2>/dev/null) || { printf 'unknown\n'; return 0; }
+    _prs_gate=absent
+    _prs_redir=absent
+    printf '%s\n' "$_prs_fwd" | "$SCGKEG_GREP" -Eq -- "-j $CHAIN( |\$)" && _prs_gate=present
+    printf '%s\n' "$_prs_nat" | "$SCGKEG_GREP" -Eq -- "-j $NAT_CHAIN( |\$)" && _prs_redir=present
+    if [ "$_prs_gate" = present ] && [ "$_prs_redir" = present ]; then
+        printf 'present\n'
+    elif [ "$_prs_gate" = absent ] && { [ "$_prs_redir" = absent ] || [ "$(portal_state_field state 2>/dev/null)" = preview ]; }; then
+        # The preview trial intentionally installs only its scoped NAT path;
+        # do not label that limited trial as a half-installed full gate.
+        printf 'absent\n'
+    else
+        printf 'partial\n'
+    fi
+}
+
 portal_status() {
     _st=$(portal_state_field state 2>/dev/null) || _st="down"
     _si=$(portal_state_field iface 2>/dev/null) || _si=""
@@ -1818,9 +1937,10 @@ portal_status() {
     fi
     _st_receipt=$("$SCGKEG_CAT" "$RECEIPT_FILE" 2>/dev/null) || _st_receipt=none
     scgkeg_valid_mac "$_st_receipt" || _st_receipt=none
-    printf 'state=%s iface=%s gateway=%s clients=%s server=%s enabled=%s v6=%s probe=%s receipt=%s trial=%s method=%s reply=%s\n'  \
+    portal_trial_inspect
+    printf 'state=%s iface=%s gateway=%s clients=%s server=%s enabled=%s v6=%s probe=%s receipt=%s trial=%s method=%s reply=%s rules=%s\n'  \
         "$_st" "${_si:-none}" "${_sg:-none}" "$(portal_client_count)" "$_srv" \
-        "$(portal_enabled && printf yes || printf no)" "$_sv6" "$_sprobe" "$_st_receipt" "$( [ -f "$TRIAL_FILE" ] && printf yes || printf no )" "$(portal_trial_method)" "$(portal_reply_style)"
+        "$(portal_enabled && printf yes || printf no)" "$_sv6" "$_sprobe" "$_st_receipt" "$PORTAL_TRIAL_ARMED" "$(portal_trial_method)" "$(portal_reply_style)" "$(portal_live_rules)"
 }
 
 # One supervisor cycle. The fail-open order is the whole point: if the

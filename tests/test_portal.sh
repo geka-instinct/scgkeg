@@ -197,6 +197,7 @@ assert_contains "$nat_rules" "-A PREROUTING -i $IFACE -j SCGKEG_PORTAL_NAT" "the
 assert_contains "$(cat "$RUN/portal.state" 2>/dev/null)" "armed|$IFACE|$GW" "the state record names what was armed"
 assert_eq "$(cat "$DATA/portal.error" 2>/dev/null)" "" "a successful arm clears the error record"
 assert_contains "$(run_script portal.sh status 2>"$TMP/read.err")" "state=armed" "status reports armed"
+assert_contains "$(run_script portal.sh status 2>"$TMP/read.err")" "rules=present" "status reads the full gate rules from the kernel"
 assert_contains "$(run_script portal.sh status 2>"$TMP/read.err")" "server=alive" "status reports a live server"
 
 # The doctor is what a user runs when the phone says "no internet". It has to
@@ -482,6 +483,7 @@ assert_contains "$(ipt_show filter)" "-j SCGKEG_PORTAL" "the tick arms again onc
 reset_env
 SCGKEG_PORTAL_TEST_FULL_GATE=0 run_script portal.sh tick >/dev/null 2>&1
 assert_contains "$(run_script portal.sh status)" 'state=preview' 'an enabled shipped build defaults to preview'
+assert_contains "$(run_script portal.sh status)" 'rules=absent' 'the preview status confirms the full gate remains absent'
 assert_not_contains "$(ipt_show nat)" 'SCGKEG_PORTAL_NAT' 'preview does not install interception'
 assert_not_contains "$(ipt_show filter)" 'SCGKEG_PORTAL' 'preview never filters IPv4 forwarding'
 assert_not_contains "$(ipt6_show)" 'SCGKEG_PORTAL6' 'preview never filters IPv6 forwarding'
@@ -496,8 +498,20 @@ assert_eq "$?" 1 'cannot target a different device from the observed client'
 run_script portal.sh trial aa:bb:cc:dd:ee:01 >/dev/null 2>&1
 assert_eq "$?" 0 'trial starts after a real client opens the gateway'
 assert_contains "$(ipt_show nat)" '-m mac --mac-source aa:bb:cc:dd:ee:01 -d 192.0.2.1 -p tcp --dport 80 -j SCGKEG_PORTAL_NAT' 'only one MAC and the documentation address are intercepted'
+nat_rules=$(ipt_show nat)
+ctl_rule=$(printf '%s\n' "$nat_rules" | grep -- '-A PREROUTING' | grep -- '-j SCGKEG_TRIAL_CTL' | head -n 1)
+ctl_line=$(printf '%s\n' "$nat_rules" | grep -n -- '-A PREROUTING' | grep -- '-j SCGKEG_TRIAL_CTL' | cut -d: -f1 | head -n 1)
+probe_line=$(printf '%s\n' "$nat_rules" | grep -n -- '-A PREROUTING' | grep -- '-j SCGKEG_TRIAL_PROBE' | cut -d: -f1 | head -n 1)
+nat_line=$(printf '%s\n' "$nat_rules" | grep -n -- '-A PREROUTING' | grep -- '-j SCGKEG_PORTAL_NAT' | cut -d: -f1 | head -n 1)
+assert_contains "$ctl_rule" "-i $IFACE" 'the control jump is scoped to the hotspot interface'
+assert_not_contains "$ctl_rule" 'mac-source' 'the control jump matches no MAC'
+assert_not_contains "$ctl_rule" '192.0.2.1' 'the control jump matches no destination'
+assert_contains "$nat_rules" '-A SCGKEG_TRIAL_CTL -j RETURN' 'the control chain returns without changing the packet path'
+assert_eq "$([ "${ctl_line:-0}" -lt "${probe_line:-0}" ] && [ "${probe_line:-0}" -lt "${nat_line:-0}" ] && printf yes || printf no)" 'yes' 'the control counter runs before the probe and redirect jumps'
 assert_not_contains "$(ipt_show filter)" '-j SCGKEG_PORTAL' 'even the active trial installs no forwarding DROP'
 assert_not_contains "$(ipt6_show)" '-j SCGKEG_PORTAL6' 'even the active trial installs no IPv6 DROP'
+assert_contains "$(run_script portal.sh status)" 'trial=yes' 'status reports a trial active only while its live rules are present'
+assert_contains "$(run_script portal.sh status)" 'rules=absent' 'a limited preview trial does not appear as a partially installed full gate'
 # The report is the evidence a failed trial leaves behind: which device it
 # armed against, whether that is still the receipt, whether the rule is there,
 # and what the counters and log say. Without it a failure is unreadable.
@@ -506,12 +520,37 @@ assert_contains "$report" 'trial_armed=yes' 'the trial report says a trial is ar
 assert_contains "$report" 'trial_mac=aa:bb:cc:dd:ee:01' 'the trial report names the armed MAC'
 assert_contains "$report" 'receipt_mac=aa:bb:cc:dd:ee:01' 'the trial report names the receipt MAC'
 assert_contains "$report" 'trial_mac_matches_receipt=yes' 'the report proves the trial armed against the device that hit the page'
-assert_contains "$report" 'trial_rule=present' 'the report finds the DNAT rule installed'
+assert_contains "$report" 'trial_rule=present' 'the report finds the live interception path installed'
+assert_contains "$report" 'trial_control_rule=present' 'the report separately verifies the live PREROUTING control jump'
+assert_contains "$report" 'trial_nat_rule=present' 'the report separately verifies the scoped interception jump'
+assert_contains "$report" 'trial_target_rule=present' 'the report separately verifies the terminal target rule'
 assert_contains "$report" 'trial_raw=unavailable' 'the mock prints no raw counters and the report says so instead of inventing them'
 assert_contains "$report" 'trial_nat=unavailable' 'the mock prints no nat counters and the report says so'
 assert_contains "$report" 'trial_redirect=unavailable' 'the mock prints no redirect counters and the report says so'
+assert_contains "$report" 'trial_control=unavailable' 'the report names the control counter when the mock has no measurements'
 assert_contains "$report" 'trial_evidence=' 'the report points at the evidence snapshot it wrote'
 assert_not_contains "$report" 'trial_evidence=none' 'arming wrote the snapshot, so it is not missing'
+# A stale trial file cannot keep the UI in Stop mode if the control counter
+# jump or scoped interception jump disappears, or if its terminal target is lost.
+"$BIN/iptables" -t nat -D PREROUTING -i "$IFACE" -p tcp --dport 80 -j SCGKEG_TRIAL_CTL
+assert_contains "$(run_script portal.sh status)" 'trial=no' 'status stops claiming armed when the live control jump is missing'
+report=$(run_script portal.sh trial-report)
+assert_contains "$report" 'trial_armed=no' 'the report does not call a file-only trial armed'
+assert_contains "$report" 'trial_control_rule=absent' 'the report identifies the missing control jump'
+"$BIN/iptables" -t nat -I PREROUTING 1 -i "$IFACE" -p tcp --dport 80 -j SCGKEG_TRIAL_CTL
+"$BIN/iptables" -t nat -D PREROUTING -i "$IFACE" -m mac --mac-source aa:bb:cc:dd:ee:01 -d 192.0.2.1 -p tcp --dport 80 -j SCGKEG_PORTAL_NAT
+assert_contains "$(run_script portal.sh status)" 'trial=no' 'status also requires the scoped interception jump'
+report=$(run_script portal.sh trial-report)
+assert_contains "$report" 'trial_control_rule=present' 'the control jump remains independently visible'
+assert_contains "$report" 'trial_nat_rule=absent' 'the report identifies the missing scoped interception jump'
+"$BIN/iptables" -t nat -I PREROUTING 3 -i "$IFACE" -m mac --mac-source aa:bb:cc:dd:ee:01 -d 192.0.2.1 -p tcp --dport 80 -j SCGKEG_PORTAL_NAT
+"$BIN/iptables" -t nat -D SCGKEG_PORTAL_NAT -p tcp --dport 80 -j REDIRECT --to-ports 80
+assert_contains "$(run_script portal.sh status)" 'trial=no' 'status also requires the live terminal target rule'
+report=$(run_script portal.sh trial-report)
+assert_contains "$report" 'trial_control_rule=present' 'the control jump remains independently visible'
+assert_contains "$report" 'trial_nat_rule=present' 'the scoped interception jump remains independently visible'
+assert_contains "$report" 'trial_target_rule=absent' 'the report identifies the missing target rule'
+"$BIN/iptables" -t nat -A SCGKEG_PORTAL_NAT -p tcp --dport 80 -j REDIRECT --to-ports 80
 # The window restarts when the device the trial is armed for hits the page, so
 # a person who has to read the address and type it is not racing the clock.
 deadline_before=$(cut -d'|' -f1 "$RUN/portal.trial")
@@ -538,6 +577,10 @@ assert_contains "$ev" 'PREROUTING' 'the snapshot keeps the rule listings'
 assert_contains "$report" 'trial_address=192.0.2.1' 'the report names the trial address it armed for'
 # A trial left armed against a MAC that is no longer the receipt is the case
 # that fails silently on a phone: the rule is installed and nothing matches.
+printf '1|aa:bb:cc:dd:ee:01|redirect|200\n' > "$RUN/portal.trial"
+report=$(run_script portal.sh trial-report)
+assert_contains "$report" 'trial_seconds_left=0' 'an expired file reports zero remaining seconds, not a negative time'
+assert_contains "$report" 'trial_armed=no' 'live rules do not make an expired trial active'
 printf '%s|aa:bb:cc:dd:ee:09\n' "$(( $(date +%s) + 100 ))" > "$RUN/portal.trial"
 report=$(run_script portal.sh trial-report)
 assert_contains "$report" 'trial_mac_matches_receipt=no' 'the report catches a trial armed against a MAC that is not the receipt'
@@ -776,8 +819,21 @@ assert_contains "$report" 'trial_device_registered=unregistered' 'the report say
 assert_contains "$report" 'trial_dns=' 'the report carries the DNS counter line'
 assert_contains "$report" 'trial_https=' 'the report carries the HTTPS counter line'
 assert_contains "$report" 'trial_rule=present' 'the report finds the bundle installed'
+# Exercise counter parsing against realistic `iptables -L -v -n -x` rows. The
+# registered-device RETURN counter must not be mistaken for redirected traffic.
+printf '%s\n' \
+    'nat|SCGKEG_PORTAL_NAT|-m mac --mac-source aa:bb:cc:dd:ee:09 -j RETURN|7|700' \
+    'nat|SCGKEG_PORTAL_NAT|-p tcp --dport 80 -j REDIRECT --to-ports 80|5|500' \
+    'nat|PREROUTING|-i wlan1 -m mac --mac-source aa:bb:cc:dd:ee:01 -p tcp --dport 80 -j SCGKEG_PORTAL_NAT|0|0' \
+    > "$IPT_STATE/counters"
+report=$(run_script portal.sh trial-report)
+assert_contains "$report" 'trial_nat=0 0' 'a zero counter remains a measured zero'
+assert_contains "$report" 'trial_redirect=5 500' 'the target counter ignores the preceding registered-device RETURN'
+assert_contains "$report" 'trial_control=0 0' 'the control counter also preserves a measured zero'
+assert_contains "$report" 'trial_raw=0 0' 'the broad-method raw counter follows its live probe-chain jump'
 run_script portal.sh trial-stop >/dev/null 2>&1
 assert_not_contains "$(ipt_show nat)" 'SCGKEG_PORTAL_NAT' 'trial-stop removes the nat chain'
+assert_not_contains "$(ipt_show nat)" 'SCGKEG_TRIAL_CTL' 'trial-stop removes the control-counter chain'
 assert_not_contains "$(ipt_show filter)" 'SCGKEG_TRIAL_FWD' 'trial-stop removes the forward companion chain'
 assert_not_contains "$(ipt_show raw)" 'SCGKEG_TRIAL_RAW' 'trial-stop removes the raw counter chain'
 
@@ -853,6 +909,10 @@ page=$(cgi GET /cgi-bin/register "scgkeg_id=$bound")
 assert_contains "$page" 'جهازك مسجل يا Ahmed Phone' 'reopening the page shows the registered state and name'
 page=$(cgi GET /generate_204 "scgkeg_id=$bound")
 assert_contains "$page" '204 No Content' 'a registered device probe gets a clean 204'
+page=$(cgi GET /check_network_status.txt "scgkeg_id=$bound")
+case "$page" in *'Status: 200 OK'*'NetworkManager is online'*) pass 'the Android network-status probe returns HTTP 200 with the online message' ;; *) fail 'the Android network-status probe returns HTTP 200 with the online message' ;; esac
+page=$(cgi GET /wifiredirect.html "scgkeg_id=$bound")
+assert_contains "$page" '204 No Content' 'the Wi-Fi redirect probe gets a clean 204'
 run_script portal.sh delete aa:bb:cc:dd:ee:01 >/dev/null 2>&1
 page=$(cgi GET /generate_204)
 assert_contains "$page" 'name="name"' 'an unregistered probe is answered 200 with the page in place by default'
