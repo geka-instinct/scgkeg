@@ -37,6 +37,7 @@ export SCGKEG_ROOT
 POLICY_FILE="${SCGKEG_POLICY_FILE:-$SCGKEG_DATA_DIR/global.conf}"
 DEVICES_FILE="${SCGKEG_DEVICES_FILE:-$SCGKEG_DATA_DIR/devices.conf}"
 FAIRSHARE_STATE="${SCGKEG_FAIRSHARE_STATE:-$SCGKEG_DATA_DIR/fairshare.state}"
+LIST_FILE="${SCGKEG_FAIRSHARE_LIST:-$SCGKEG_RUN_DIR/fairshare.list}"
 
 recorded_rate() {
     [ -f "$POLICY_FILE" ] || return 0
@@ -62,6 +63,7 @@ state_write() {
         printf 'count=%s\n' "$2"
         printf 'share=%s\n' "$3"
         printf 'applied_at=%s\n' "$4"
+        printf 'failed=%s\n' "${5:-0}"
     } > "$FAIRSHARE_STATE.new" 2>/dev/null || return 1
     "$SCGKEG_CHMOD" 0600 "$FAIRSHARE_STATE.new" 2>/dev/null || true
     "$SCGKEG_MV" -f "$FAIRSHARE_STATE.new" "$FAIRSHARE_STATE" 2>/dev/null || return 1
@@ -121,18 +123,43 @@ cmd_apply() {
     [ "$count" -gt 0 ] || { printf 'refused: no active device to share between\n' >&2; return 1; }
     share=$((total / count))
     [ "$share" -ge 1 ] || { printf 'refused: a ceiling of %s kbit/s between %s devices is under 1 kbit/s each\n' "$total" "$count" >&2; return 1; }
-    # The per-device result is printed as it happens; the count is not kept in
-    # a variable because the loop runs in a subshell and a counter there would
-    # be a number nobody could read afterwards.
-    printf '%s\n' "$rows" | while IFS='|' read -r mac ip iface; do
+    # The rows are read from a file, not from a pipe: a pipeline would run the
+    # loop in a subshell, and the counters of what applied and what did not
+    # would be numbers nobody could read afterwards. Those counters decide
+    # whether this pass may record a share as in force at all.
+    "$SCGKEG_MKDIR" -p "$SCGKEG_RUN_DIR" 2>/dev/null || true
+    printf '%s\n' "$rows" > "$LIST_FILE" || return 1
+    applied=0
+    failed=0
+    failed_list=""
+    while IFS='|' read -r mac ip iface; do
         [ -n "$ip" ] || continue
         if "$SCGKEG_SH" "$SCRIPT_DIR/qos_engine.sh" apply-device "$ip" "$share" "${iface:-}" >/dev/null 2>&1; then
+            applied=$((applied + 1))
             printf 'applied: %s %s kbit/s\n' "$mac" "$share"
         else
-            printf 'failed: %s\n' "$mac" >&2
+            failed=$((failed + 1))
+            failed_list="$failed_list $mac"
+            printf 'failed: %s\n' "$mac"
         fi
-    done
-    state_write "$total" "$count" "$share" "$("$SCGKEG_DATE" -u '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" || return 1
+    done < "$LIST_FILE"
+    "$SCGKEG_RM" -f "$LIST_FILE" 2>/dev/null || true
+    if [ "$applied" -eq 0 ]; then
+        # Nothing reached the kernel. Recording a share here would put a number
+        # on the page that no device is shaped by.
+        scgkeg_warn "fairshare: no device accepted the share"
+        scgkeg_audit fairshare.failed "ceiling=$total devices=$count share=$share"
+        printf 'refused: none of the %s devices accepted the share, so nothing is recorded as applied\n' "$count" >&2
+        return 1
+    fi
+    state_write "$total" "$count" "$share" "$("$SCGKEG_DATE" -u '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" "$failed" || return 1
+    if [ "$failed" -gt 0 ]; then
+        scgkeg_warn "fairshare: $failed of $count devices did not accept the share"
+        scgkeg_audit fairshare.partial "ceiling=$total devices=$count share=$share failed=$failed"
+        printf 'fair share: %s kbit/s each, applied to %s of %s devices;%s did not accept it and will be retried on the next pass\n' \
+            "$share" "$applied" "$count" "$failed_list"
+        return 1
+    fi
     scgkeg_audit fairshare.apply "ceiling=$total devices=$count share=$share"
     printf 'fair share: %s kbit/s each, %s devices, ceiling %s\n' "$share" "$count" "$total"
     return 0
@@ -144,6 +171,8 @@ cmd_status() {
     printf 'devices: %s\n' "$(state_field count)"
     printf 'share: %s kbit/s\n' "$(state_field share)"
     printf 'applied_at: %s\n' "$(state_field applied_at)"
+    failed=$(state_field failed)
+    case "$failed" in ''|0) ;; *) printf 'partly applied: %s device(s) did not accept the share\n' "$failed" ;; esac
     now=$(active_devices | "$SCGKEG_GREP" -c . 2>/dev/null || printf 0)
     printf 'active now: %s\n' "$now"
     if [ "$now" != "$(state_field count)" ]; then

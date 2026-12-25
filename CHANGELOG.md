@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- **Fair sharing no longer records a share the engine refused.** The apply printed a failure per device and then recorded the share as applied and wrote an apply record, so a pass where nothing reached the kernel still put a share on the page and in the audit trail. The device rows are now read from a file rather than a pipe, because a pipeline runs the loop in a subshell and the counters that decide this were unreadable there. If no device accepts the share, nothing is recorded and the pass fails; if some accept it, the state records how many refused, status says the share is only partly applied, the pass fails, and the next tick retries. `tests/test_fairshare_honesty.sh` fails on the old code in 11 of its 15 assertions and passes on this one.
+
 ### Added
 
 - **Fair sharing is readable and appliable from the WebUI.** A card on the Bandwidth page, beside the ceiling it divides, shows the current slices, previews a new ceiling and applies it. Previewing changes nothing; applying arms the button first and then asks once, because it rewrites every online device's limit. When the number of active devices has moved on, the card says the slices are stale instead of showing numbers that no longer hold, and it offers nothing that changes state while unarmed. `fairshare.sh` is in both allowlists in the same commit.
