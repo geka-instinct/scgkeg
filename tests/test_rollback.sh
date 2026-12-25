@@ -1,4 +1,6 @@
 #!/bin/sh
+# PROOF: rollback-auto — a failed apply or connectivity test restores the previous policy and logs why
+# PROOF: external-rules-safe — only SCGKEG's own rules are removed
 # V2-N4 — connection protection & automatic rollback.
 #
 # The wrapper around the four applies (qos_guarded_apply) snapshots the

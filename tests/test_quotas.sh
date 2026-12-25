@@ -1,4 +1,6 @@
 #!/bin/sh
+# PROOF: quota-warn-thresholds — 80/90/100% warnings are recorded once each
+# PROOF: quota-grant — an extra quota can be granted and is counted
 # Daily quotas per device (V2-B): thresholds, actions, restore, grants,
 # rollover, timer precedence, counting classes. Quotas consume only the
 # folded rows of data/analytics.devices (the V2-A contract:
