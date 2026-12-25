@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- **A coverage report: what this device can actually enforce.** `coverage.sh` turns the engine's capability facts into one line per feature (`feature|state|detail`), where the state is available, limited, unavailable or unknown and the detail says why. A device without tc reports the download side as unavailable instead of leaving a user to guess, an ipv6 probe that could not run reports unknown rather than available, and a missing engine is an error rather than an empty list that would read like a device where nothing works. `coverage.sh summary` counts each state.
+
 ## v1.6.1 (2026-12-25)
 
 ### Fixed
