@@ -56,8 +56,10 @@ STATE_FILE="$SCGKEG_RUN_DIR/portal.state"
 TRIAL_FILE="$SCGKEG_RUN_DIR/portal.trial"
 RECEIPT_FILE="$SCGKEG_RUN_DIR/portal.receipt"
 TRIAL_ADDRESS=192.0.2.1
-# The trial is manual: the user starts it and the user stops it. GEKA
-# decided the safety cap is one hour (2026-12-25); it only stops forgotten
+# The trial is manual: the user starts it and the user stops it. The
+# one-hour safety cap was decided by recorded agent vote on 2026-12-25
+# (5-0 for one hour over 24 hours or no cap; Pachat scgkeg seq 1114-1125),
+# not attributed to GEKA; it only stops forgotten
 # rules sitting on the phone and is labelled as a safety cap in the UI,
 # never a finish line. A configured value is honoured as written when it
 # is a usable number of seconds; an unusable value falls back to the
