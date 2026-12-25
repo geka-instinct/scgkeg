@@ -4,6 +4,10 @@
 
 ### Added
 
+- **Backup: export and restore the module's state as one text file.** Every file the module keeps is plain text, so a backup needs no archive tool: `backup.sh export` writes a header with a schema version and one marker per file, `verify` checks a file without writing, and `import` restores it. The file list is a whitelist of policy files, not a directory walk, so logs and the audit trail are not carried. An import refuses a schema version this build does not know, refuses a truncated file, refuses any name that would write outside config/ or data/, and copies the current state to `data/backup-<stamp>/` before it writes anything, so a wrong restore can itself be undone.
+
+### Added
+
 - **An audit trail, separate from the debug log.** Every command that changes state writes one line through `scgkeg_audit`: UTC time, who asked (`cli`, `webui`, `timer`, `schedule`, `groups`), a dotted action name and what it was applied to. The trail lives in its own file, is 0600, keeps one previous generation, and `audit.sh` reads it back (`show`, `history`, `count`, `since`, `source`). The debug log rotates away in a few thousand lines and answers "what did the engine do"; this answers "who changed this limit, and when" weeks later. Two properties are enforced by `tests/test_audit.sh`: every state-changing command in the module's dispatch tables carries a record, and a trail that cannot be written never fails the command it describes.
 
 - **The audit trail is readable from the WebUI.** A card on the Diagnostics page shows the last 50 records with time, who asked, what changed and the detail. It is read-only: it offers nothing that changes a limit, and the page says an empty trail means nothing has been recorded yet, not that nothing happened. `audit.sh` is in both allowlists (the bridge and the job runner) in the same commit, because the project's own test refuses an allowlisted script the page never calls.
