@@ -78,7 +78,7 @@ URI_PATH=${URI%%\?*}
 
 IS_PROBE=0
 case "$URI_PATH" in
-    */generate_204 | */gen_204 | /204 | */hotspot-detect.html | */ncsi.txt | */connecttest.txt | */success.txt | */canonical.html)
+    */generate_204 | */gen_204 | /204 | */hotspot-detect.html | */ncsi.txt | */connecttest.txt | */success.txt | */canonical.html | */check_network_status.txt | */wifiredirect.html)
         IS_PROBE=1
         ;;
 esac
@@ -189,7 +189,8 @@ REG_NAME=${REST%%|*}
 if [ "$STATE" = "registered" ]; then
     if [ "$IS_PROBE" = 1 ]; then
         case "$URI_PATH" in
-            */generate_204 | */gen_204 | /204)
+            */check_network_status.txt) printf 'Status: 200 OK\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\n\r\nNetworkManager is online\n'; exit 0 ;;
+            */generate_204 | */gen_204 | /204 | */check_network_status.txt | */wifiredirect.html)
                 printf 'Status: 204 No Content\r\n'
                 printf 'Cache-Control: no-store\r\n'
                 printf '\r\n'

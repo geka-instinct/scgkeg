@@ -165,7 +165,31 @@ case "$op" in
         exit 0
         ;;
     -L)
-        awk -F'|' -v t="$table" '$1 == t { print $2 " " $3 }' "$RULES"
+        c=${1:-}
+        if [ -f "$STATE/counters" ]; then
+            printf 'Chain %s (0 references)\n' "$c"
+            printf ' pkts bytes target prot opt in out source destination\n'
+            awk -F'|' -v t="$table" -v c="$c" -v cf="$STATE/counters" '
+                BEGIN {
+                    while ((getline line < cf) > 0) {
+                        n = split(line, a, "|")
+                        if (n >= 5) {
+                            key = a[1] SUBSEP a[2] SUBSEP a[3]
+                            packets[key] = a[4]
+                            bytes[key] = a[5]
+                        }
+                    }
+                    close(cf)
+                }
+                $1 == t && $2 == c {
+                    key = $1 SUBSEP $2 SUBSEP $3
+                    rule = $3
+                    gsub(/--dport /, "dpt:", rule)
+                    printf "%s %s %s\n", (key in packets ? packets[key] : 0), (key in bytes ? bytes[key] : 0), rule
+                }' "$RULES"
+        else
+            awk -F'|' -v t="$table" '$1 == t { print $2 " " $3 }' "$RULES"
+        fi
         exit 0
         ;;
     *)

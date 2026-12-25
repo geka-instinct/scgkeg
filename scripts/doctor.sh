@@ -1058,7 +1058,9 @@ check_portal() {
     pv_tfield() {
         printf '%s\n' "$pv_trial" | "$SCGKEG_SED" -n "s/^$1=//p"
     }
-    if [ "$(pv_tfield trial_armed)" = yes ]; then
+    # Guard on the trial record, not on "armed": armed now means the live rules
+    # were found, so guarding on it made the missing-rule warning unreachable.
+    if [ -n "$(pv_tfield trial_mac)" ] && [ "$(pv_tfield trial_mac)" != none ]; then
         if [ "$(pv_tfield trial_rule)" = absent ]; then
             bad portal "a one-client trial is armed but its rule is not in the kernel: the device it was armed for cannot be admitted (state $pv_state)"
             return 0

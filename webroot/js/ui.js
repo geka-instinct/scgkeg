@@ -818,6 +818,7 @@ async function deletePortalDevice(mac, button) {
 
 async function refreshPortal() {
   const stateCell = $("portalState");
+  const rulesCell = $("portalRules");
   const serverCell = $("portalServer");
   const v6Cell = $("portalV6");
   const enabledCell = $("portalEnabled");
@@ -836,6 +837,7 @@ async function refreshPortal() {
   if (data.status) {
     const fields = portalFields(data.status);
     if (stateCell) stateCell.textContent = portalWord(fields.state || "down");
+    if (rulesCell) rulesCell.textContent = portalWord(fields.rules || "unknown");
     if (serverCell) serverCell.textContent = portalWord(fields.server || "unknown");
     if (v6Cell) v6Cell.textContent = portalWord(fields.v6 || "unavailable");
     if (enabledCell) enabledCell.textContent = portalWord(fields.enabled || "no");
@@ -845,6 +847,7 @@ async function refreshPortal() {
     // from the dictionary too: "unknown" left raw turned the Arabic page
     // half-English at the moment something was wrong.
     if (stateCell) { stateCell.textContent = portalWord("unavailable"); stateCell.title = detail; }
+    if (rulesCell) rulesCell.textContent = portalWord("unknown");
     if (serverCell) serverCell.textContent = portalWord("unknown");
     if (v6Cell) v6Cell.textContent = portalWord("unknown");
     if (enabledCell) enabledCell.textContent = portalWord("unknown");
@@ -995,11 +998,19 @@ function parseReport(text) {
   return out;
 }
 
+function trialCounterValue(value) {
+  const raw = String(value || "").trim();
+  if (!raw || raw === "unavailable") return t("portal.trialCounterUnavailable");
+  const match = raw.match(/^(\d+)\s+(\d+)$/);
+  return match ? t("portal.trialCounterValue", { packets: match[1], bytes: match[2] }) : raw;
+}
+
 async function fillTrialReport() {
   const box = $("portalTrialReport");
+  const live = $("portalTrialLive");
   const counters = $("portalTrialCounters");
   const macs = $("portalTrialMacs");
-  if (!box || !counters || !macs) return;
+  if (!box || !live || !counters || !macs) return;
   let report;
   try {
     report = parseReport(await runJob(t("job.readingPortal"), "portal.sh", ["trial-report"]));
@@ -1007,28 +1018,36 @@ async function fillTrialReport() {
     // Hiding the box on a failed read made a broken panel look like a quiet
     // one. Say what happened instead.
     box.hidden = false;
-    counters.textContent = t("portal.trialReadFailed", { detail: error.message });
+    live.textContent = t("portal.trialReadFailed", { detail: error.message });
+    counters.textContent = "";
     macs.textContent = "";
     return;
   }
-  const measured = report.trial_raw || report.trial_nat || report.trial_redirect || report.trial_dns || report.trial_https;
-  if (!measured && !report.trial_evidence) {
-    counters.textContent = t("portal.trialNoEvidence");
-    macs.textContent = "";
-    return;
-  }
+  const ruleLabel = value => t(value === "present" ? "portal.trialRulePresent" : value === "absent" ? "portal.trialRuleAbsent" : "portal.trialRuleUnknown");
+  const armed = t(report.trial_armed === "yes" ? "portal.trialStateArmed" : "portal.trialStateNotArmed");
+  const remaining = /^\d+$/.test(String(report.trial_seconds_left || ""))
+    ? t("portal.trialSecondsLeft", { seconds: report.trial_seconds_left })
+    : t(report.trial_seconds_left === "none" ? "portal.trialTimeNone" : "portal.trialTimeUnknown");
+  live.textContent = t("portal.trialLiveStatus", {
+    armed,
+    rule: ruleLabel(report.trial_rule),
+    control: ruleLabel(report.trial_control_rule),
+    target: ruleLabel(report.trial_target_rule),
+    remaining,
+  });
   counters.textContent = t("portal.trialCounters", {
-    raw: report.trial_raw || "-",
-    nat: report.trial_nat || "-",
-    redirect: report.trial_redirect || "-",
-    dns: report.trial_dns || "-",
-    https: report.trial_https || "-",
+    raw: trialCounterValue(report.trial_raw),
+    nat: trialCounterValue(report.trial_nat),
+    redirect: trialCounterValue(report.trial_redirect),
+    control: trialCounterValue(report.trial_control),
+    dns: trialCounterValue(report.trial_dns),
+    https: trialCounterValue(report.trial_https),
   });
   macs.textContent = t("portal.trialMacs", {
     receipt: report.receipt_mac || "-",
     trial: report.trial_mac || "-",
   }) + (report.trial_method && report.trial_method !== "none" ? " · " + report.trial_method : "")
-    + (report.trial_reply ? " · " + t("portal.trialReply", {
+    + (report.trial_reply && report.trial_reply !== "none" ? " · " + t("portal.trialReply", {
       reply: report.trial_reply,
       registered: report.trial_device_registered || "-",
     }) : "");
