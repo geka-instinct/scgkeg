@@ -61,4 +61,18 @@ run_script reports.sh csv >/dev/null 2>&1
 run_script reports.sh periods >/dev/null 2>&1
 assert_eq "$(ls -l "$D" | awk '{print $5}')" "$before" "the reports do not touch the file"
 
+# A usage file that cannot be read is a failed read, not a week without usage.
+DATA="$STATE/data/analytics.devices"
+mkdir -p "$STATE/data"
+printf '2026-12-20|aa:bb:cc:dd:ee:01|1048576|2048|0\n' > "$DATA"
+before=$(run_script reports.sh top 7 5 2>&1)
+assert_contains "$before" "aa:bb:cc:dd:ee:01" "the report reads a good usage file"
+chmod 000 "$DATA"
+out=$(run_script reports.sh top 7 5 2>&1)
+assert_contains "$out" "could not read the usage file" "an unreadable usage file is reported as a failed read"
+assert_not_contains "$out" "no per-device usage" "an unreadable file is not reported as no usage"
+out=$(run_script reports.sh csv 7 2>&1)
+assert_contains "$out" "could not read the usage file" "the export says the same thing"
+chmod 644 "$DATA"
+
 finish

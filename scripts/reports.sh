@@ -70,10 +70,17 @@ cmd_top() {
         printf 'no per-device usage recorded yet\n'
         return 0
     fi
-    out=$("$SCGKEG_AWK" -F'|' -v start="$start" '
+    # The read is separated from the formatting so its own exit code survives:
+    # a pipeline would report the last command's status, and an unreadable file
+    # would then look like a week with no usage.
+    rows=$("$SCGKEG_AWK" -F'|' -v start="$start" '
         $1 >= start { down[$2] += $3; up[$2] += $4; drops[$2] += $5 }
         END { for (m in down) printf "%s|%d|%d|%d\n", m, down[m], up[m], drops[m] }
-    ' "$DATA_FILE" 2>/dev/null | "$SCGKEG_SORT" -t'|' -k2,2nr | "$SCGKEG_HEAD" -n "$count")
+    ' "$DATA_FILE" 2>/dev/null) || {
+        printf 'could not read the usage file, so this is not a report of no usage\n' >&2
+        return 1
+    }
+    out=$(printf '%s\n' "$rows" | "$SCGKEG_SORT" -t'|' -k2,2nr | "$SCGKEG_HEAD" -n "$count")
     if [ -z "$out" ]; then
         printf 'no per-device usage in the last %s days\n' "$days"
         return 0
@@ -137,7 +144,10 @@ cmd_csv() {
     start=$(window_start "$days") || return 1
     printf 'day,mac,down_bytes,up_bytes,up_drops\n'
     [ -f "$DATA_FILE" ] || return 0
-    "$SCGKEG_AWK" -F'|' -v start="$start" '$1 >= start { printf "%s,%s,%s,%s,%s\n", $1, $2, $3, $4, $5 }' "$DATA_FILE" 2>/dev/null
+    "$SCGKEG_AWK" -F'|' -v start="$start" '$1 >= start { printf "%s,%s,%s,%s,%s\n", $1, $2, $3, $4, $5 }' "$DATA_FILE" 2>/dev/null || {
+        printf 'could not read the usage file, so this is not an empty export\n' >&2
+        return 1
+    }
 }
 
 case "${1:-top}" in

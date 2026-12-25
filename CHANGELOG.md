@@ -7,6 +7,9 @@
 - **An undo can no longer delete policy it never captured.** The undo point copied only the policy files that existed when it was taken, and the restore removed every policy file it had no copy of, so "this file did not exist then" and "this file was not captured" were the same thing. A change to the global limit could therefore delete a device's limit and report the undo as done. The point now carries a list of every policy file with whether it existed, the restore follows that list and nothing else, and a point from before the list is refused instead of guessed at. Three swallowed failures are now reported: a capture that fails leaves no point and says so, a point that cannot be promoted no longer turns a successful change into a reported failure but says the undo point is missing, and a reconcile that fails after a restore is a partial undo rather than a success. `tests/test_undo_files.sh` fails on the old code in 7 of its 11 assertions.
 
 - **A schedule pass no longer reports a policy change it did not make.** The tick applied the window's limits and then recorded the window as applied and wrote a start record, whatever the engine said, and the same in reverse when a window ended: a restore that failed still cleared the state and recorded an end. A window whose limit did not reach the kernel is now recorded as partly applied with the half that failed, the pass returns a failure, the audit trail says `schedule.partial`, and the next pass retries only that half. A window that ends without the policy coming back keeps its state so the next pass retries, and records `schedule.end-failed` instead of an end. The page shows the partly-applied line rather than "in force". Found in review, reproduced with an engine that always fails, and `tests/test_schedule_honesty.sh` fails on the old code (12 of its 18 assertions) and passes on this one.
+- **A report that cannot read the usage file says so.** The heaviest-devices report and the CSV export piped the read through sort and head, so the pipeline's status was the last command's and an unreadable file looked like a week with no usage. The read is now separated from the formatting, and a read that fails says the file could not be read rather than reporting an empty period.
+- **A schedule pass no longer reports a policy change it did not make.** The tick applied the window's limits and then recorded the window as applied and wrote a start record, whatever the engine said, and the same in reverse when a window ended: a restore that failed still cleared the state and recorded an end. A window whose limit did not reach the kernel is now recorded as partly applied with the half that failed, the pass returns a failure, the audit trail says `schedule.partial`, and the next pass retries only that half. A window that ends without the policy coming back keeps its state so the next pass retries, and records `schedule.end-failed` instead of an end. The page shows the partly-applied line rather than "in force". Found in review, reproduced with an engine that always fails, and `tests/test_schedule_honesty.sh` fails on the old code (12 of its 18 assertions) and passes on this one.
+
 ### Added
 
 - **Undo is on the Bandwidth page.** A card shows the point the last change left behind: what it would take back, how old it is, and how long it stays usable. The button arms first and says "tap again to undo", because an undo is a state change; an expired point disables it instead of inviting a tap the engine would refuse. The card states the two limits a user needs before tapping: one change only, and it expires after 24 hours.
@@ -240,6 +243,7 @@ and a new section 9 in `tests/webui_bridge_test.mjs` (16 assertions).
   whenever a download ran. Caveat: on devices with hardware offload the
   RX counter may not count offloaded bytes, so the probe can still be
   inconclusive there; an independent reference is a future improvement.
+
 ### Tests
 
 - **Test mocks now model more than one device (mock diversification).**
@@ -268,6 +272,7 @@ and a new section 9 in `tests/webui_bridge_test.mjs` (16 assertions).
   IPA line only with the reference dmesg, and the diag bundle records
   the reference model/kernel instead of "Pixel Test". No module
   behaviour changed: mocks, fixtures and tests only.
+
 ### Added
 
 - **Runtime environment detection (`scripts/discovery.sh`).** A
@@ -283,6 +288,7 @@ and a new section 9 in `tests/webui_bridge_test.mjs` (16 assertions).
   `uname`/`getprop`; the diagnostic bundle includes `data/environment`
   through its existing data-directory dump. No Repeated Apply ×10: no QoS
   path is touched.
+
 ### Changed
 
 - **Tool resolution is now complete (S-30).** `tr`, `head`, `ls`, `cp`,
@@ -306,6 +312,7 @@ and a new section 9 in `tests/webui_bridge_test.mjs` (16 assertions).
   bundle also probes `/storage/emulated/0/Download` when `/sdcard` is
   absent. No behaviour change on the reference device: every resolved
   tool behaves identically where it already worked.
+
 ### Added
 
 - **Connection protection & automatic rollback (V2-N4).** Every
@@ -386,6 +393,7 @@ and a new section 9 in `tests/webui_bridge_test.mjs` (16 assertions).
   the phone has, whether an upstream outage leaves a good policy in
   place, and whether emergency cleanup leaves the hotspot usable all
   still need the on-device checks (D-1–D-9 in the feasibility review).
+
 ### Added
 
 - **Weekly per-device history (`analytics.sh history devices-weekly [mac]`, V2-C).**
@@ -654,6 +662,7 @@ and a new section 9 in `tests/webui_bridge_test.mjs` (16 assertions).
   bundle includes the events file as its own section. A dismiss action in
   the WebUI is a follow-up for after the WebUI responsiveness work (PR #4)
   merges. On-device verification is pending (device testing is paused).
+
 ### Fixed
 
 - **The diagnostic bundle now includes the supervisor log (`log/service.log`).**
@@ -670,6 +679,7 @@ and a new section 9 in `tests/webui_bridge_test.mjs` (16 assertions).
   where `SCGKEG_LOG_FILE` already is `service.log`, it is included once
   instead of twice. A missing `service.log` is reported as `(missing)`,
   like any other absent log.
+
 ### Added
 
 - **Doctor checks file modes, and boot repairs them (V2-I).** The connector
@@ -694,6 +704,7 @@ and a new section 9 in `tests/webui_bridge_test.mjs` (16 assertions).
   `database.sh` now also chmods 0600 on the write paths that did not
   (`delete`, `repair`, the schema rewrite in `migrate`), so the 0600 the
   doctor enforces holds on every write, not just on `set`.
+
 ### Fixed
 
 - **The offload guard now says why it failed.** Diagnostic `scgkeg-diag-20261204-114309` showed one bare warning — "could not disable tethering hardware offload" — with no way to tell whether the `settings` read, the write or the read-back had failed: both commands discarded their output. `offload.sh ensure` now captures the `settings get`/`put` exit status and output, and the warning carries the observed value, the put result and the read-back result; the success line records the observed value too, and `data/offload.changed` records the value that was set (the diag had no change record at all).
