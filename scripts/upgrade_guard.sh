@@ -65,10 +65,10 @@ cmd_check() {
     fi
     # Keep the newest KEEP backups, remove the rest by name (the names carry
     # the versions, not a timestamp, so sort by modification time instead).
-    count=$(ls -1 "$BACKUP_DIR" 2>/dev/null | "$SCGKEG_WC" -l | "$SCGKEG_TR" -d ' ')
+    count=$("$SCGKEG_LS" -1 "$BACKUP_DIR" 2>/dev/null | "$SCGKEG_WC" -l | "$SCGKEG_TR" -d ' ')
     case "$count" in ''|*[!0-9]*) count=0 ;; esac
     if [ "$count" -gt "$KEEP" ]; then
-        ls -1t "$BACKUP_DIR" 2>/dev/null | "$SCGKEG_TAIL" -n +$((KEEP + 1)) | while IFS= read -r old; do
+        "$SCGKEG_LS" -1t "$BACKUP_DIR" 2>/dev/null | "$SCGKEG_TAIL" -n +$((KEEP + 1)) | while IFS= read -r old; do
             [ -n "$old" ] || continue
             "$SCGKEG_RM" -f "$BACKUP_DIR/$old" 2>/dev/null || true
         done
@@ -83,7 +83,7 @@ cmd_status() {
     printf 'module version: %s\n' "$(module_version || printf 'unknown')"
     if [ -d "$BACKUP_DIR" ]; then
         printf 'backups:\n'
-        ls -1 "$BACKUP_DIR" 2>/dev/null | while IFS= read -r name; do printf '  %s\n' "$name"; done
+        "$SCGKEG_LS" -1 "$BACKUP_DIR" 2>/dev/null | while IFS= read -r name; do printf '  %s\n' "$name"; done
     else
         printf 'backups: none\n'
     fi
