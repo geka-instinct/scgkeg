@@ -179,6 +179,14 @@ printf '%s\n' "$CP_PID" > "$SCGKEG_RUN_DIR/portal.pid"
 doc=$(run_script doctor.sh 2>&1 || true)
 assert_contains "$doc" "OK   portal: preview only" "doctor portal: preview says nothing is intercepted"
 assert_contains "$doc" "served on 192.168.43.1" "doctor portal: preview names the address a device opens"
+# A trial whose rule is gone is the silent failure the doctor exists to name.
+# The guard is the trial record, not "armed": armed means the rules were found,
+# so guarding on it made this warning unreachable.
+printf '%s|aa:bb:cc:dd:ee:01|redirect|200|%s\n' "$(( $(date +%s) + 100 ))" "$(( $(date +%s) + 600 ))" \
+    > "$SCGKEG_RUN_DIR/portal.trial"
+doc=$(run_script doctor.sh 2>&1 || true)
+assert_contains "$doc" "a one-client trial is armed but its rule is not in the kernel" "doctor portal: a trial whose rule vanished is reported, not passed over"
+rm -f "$SCGKEG_RUN_DIR/portal.trial"
 kill "$CP_PID" 2>/dev/null || true
 rm -f "$SCGKEG_RUN_DIR/portal.state" "$SCGKEG_RUN_DIR/portal.pid"
 CP_SET 0
