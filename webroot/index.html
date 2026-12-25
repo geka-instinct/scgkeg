@@ -377,6 +377,21 @@
       <p class="hint" data-i18n="diag.auditEmptyHint">An empty trail means nothing has been recorded yet, not that nothing happened.</p>
     </div>
     <div class="card spaced">
+      <h2 data-i18n="backup.title">Backup</h2>
+      <p class="hint" data-i18n="backup.hint">One text file with the policy and settings. Restoring keeps the current state first, so a wrong restore can itself be undone.</p>
+      <div class="row">
+        <button id="backupExport" class="primary" type="button" data-i18n="backup.export">Save a backup</button>
+      </div>
+      <label class="field-label" for="backupPath" data-i18n="backup.pathLabel">Backup file on the device</label>
+      <input id="backupPath" placeholder="/sdcard/Download/scgkeg-backup.txt">
+      <div class="row">
+        <button id="backupVerify" type="button" data-i18n="backup.verify">Check the file</button>
+        <button id="backupRestore" class="danger" type="button" data-i18n="backup.restore">Restore this backup</button>
+      </div>
+      <pre id="backupOut" data-i18n="backup.idle">Save a backup, or type the path of one and check it first.</pre>
+      <p class="hint" data-i18n="backup.reconcileHint">After a restore the policy on disk changed, so the kernel follows on the next reconcile.</p>
+    </div>
+    <div class="card spaced">
       <h2 data-i18n="diag.readsTitle">Safe reads</h2>
       <div class="read-grid">
         <button id="readHotspotExplain" type="button" data-i18n="read.hotspotExplain">Hotspot explanation</button>

@@ -4,6 +4,8 @@
 
 ### Added
 
+- **Backup is on the Diagnostics page.** Save a backup to a path on the device, check a file before trusting it, and restore with a button that arms first. The path is typed because the bridge has no file picker, and a restore without a path is refused instead of guessed. The card says the kernel follows on the next reconcile, since the import changes the policy on disk and not the running kernel.
+
 - **Backup: export and restore the module's state as one text file.** Every file the module keeps is plain text, so a backup needs no archive tool: `backup.sh export` writes a header with a schema version and one marker per file, `verify` checks a file without writing, and `import` restores it. The file list is a whitelist of policy files, not a directory walk, so logs and the audit trail are not carried. An import refuses a schema version this build does not know, refuses a truncated file, refuses any name that would write outside config/ or data/, and copies the current state to `data/backup-<stamp>/` before it writes anything, so a wrong restore can itself be undone.
 
 ### Added
