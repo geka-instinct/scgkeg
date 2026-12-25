@@ -1,4 +1,5 @@
 #!/bin/sh
+# PROOF: ipv6-gate — the IPv6 gate mirrors the IPv4 shape and reports partial coverage
 # V2-F: full IPv6 per-device shaping (dual-stack).
 # Every case runs against the tc mock (which models `protocol ipv6` /
 # `match ip6 dst|src`); on-device verification is pending — device testing

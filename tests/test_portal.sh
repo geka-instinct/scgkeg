@@ -1,4 +1,7 @@
 #!/bin/sh
+# PROOF: portal-trial-expiry-removal — an expired trial removes every chain it installed, not just the nat jump
+# PROOF: portal-rules-partial — the half-installed gate reads rules=partial in both directions
+# PROOF: portal-read-clears-trial — a status read ends an expired trial and the cleared snapshot keeps what was there
 # The captive portal: the gate, the arming order, registration, and the
 # fail-open path. Every rule assertion is made against the iptables mock's
 # recorded state, so a rule that is claimed but not installed fails here.
