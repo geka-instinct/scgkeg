@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- **The upgrade guard uses the resolved tools.** Two `ls` calls in `upgrade_guard.sh` were bare, so the project's own tool-resolution test failed on this branch: a module that ships its own BusyBox and resolves `ls` to it must not fall back to whatever `ls` happens to be on `PATH` in the one place that prunes backups. The same fix covers the status command's listing. Found by CI on the pushed head, reproduced locally against the same tree, fixed in the script rather than in the test.
+
 ### Added
 
 - **A backup is taken when the module version changes.** `upgrade_guard.sh check` runs at the start of the supervisor cycle: the first time a new version runs it writes the state as it was to `data/backups/pre-<old>-to-<new>.txt`, before anything else reads those files. A fresh install writes nothing because there is nothing of the user's yet, an unchanged version writes nothing, and three backups are kept with the oldest pruned. A backup that cannot be written is logged and recorded in the audit trail but never fails the cycle: a guard that breaks the supervisor because it could not save a copy would be worse than the copy it skipped.
