@@ -151,13 +151,35 @@ cmd_status() {
     fi
 }
 
+# One pass for the supervisor: if a fair share is in force and the number of
+# active devices has changed, apply it again with the same ceiling. Silent when
+# nothing moved, so it costs one count per cycle.
+cmd_tick() {
+    [ -f "$FAIRSHARE_STATE" ] || return 0
+    ceiling=$(state_field ceiling)
+    [ -n "$ceiling" ] || return 0
+    want=$(state_field count)
+    now=$(active_devices | "$SCGKEG_GREP" -c . 2>/dev/null || printf 0)
+    case "$now" in ''|*[!0-9]*) now=0 ;; esac
+    [ "$now" = "$want" ] && return 0
+    # The count moved: the slices the kernel holds are no longer what the
+    # ceiling divided by the active devices says they should be.
+    scgkeg_log "fairshare: active devices $want -> $now, re-applying"
+    cmd_apply "$ceiling" >/dev/null 2>&1 || {
+        scgkeg_log "WARNING: fairshare re-apply failed with $now active devices"
+        return 0
+    }
+    return 0
+}
+
 case "${1:-plan}" in
     plan) shift; cmd_plan "${1:-}" ;;
     show) cmd_plan "" ;;
     apply) shift; cmd_apply "${1:-}" ;;
+    tick) cmd_tick ;;
     status) cmd_status ;;
     *)
-        printf 'Usage: %s {plan [RATE]|show|apply [RATE]|status}\n' "$0" >&2
+        printf 'Usage: %s {plan [RATE]|show|apply [RATE]|tick|status}\n' "$0" >&2
         exit 2
         ;;
 esac

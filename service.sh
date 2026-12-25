@@ -215,6 +215,7 @@ QOS="$SCRIPTDIR/qos_engine.sh"
 DEVICES="$SCRIPTDIR/device_manager.sh"
 ANALYTICS="$SCRIPTDIR/analytics.sh"
 TIMERS="$SCRIPTDIR/timers.sh"
+FAIRSHARE="$SCRIPTDIR/fairshare.sh"
 QUOTAS="$SCRIPTDIR/quotas.sh"
 OFFLOAD="$SCRIPTDIR/offload.sh"
 PROBE="$SCRIPTDIR/datapath_probe.sh"
@@ -265,6 +266,9 @@ while [ ! -e "$STOP_FILE" ]; do
             # out while the phone was off is never re-applied.
             if [ -f "$TIMERS" ]; then
                 run_sh "$TIMERS" tick >> "$LOG_FILE" 2>&1 || log "timer tick returned non-zero"
+            fi
+            if [ -f "$FAIRSHARE" ]; then
+                run_sh "$FAIRSHARE" tick >> "$LOG_FILE" 2>&1 || log "fairshare tick returned non-zero"
             fi
             if [ -f "$QOS" ]; then
                 run_sh "$QOS" reconcile >> "$LOG_FILE" 2>&1 || log "qos reconcile returned non-zero"

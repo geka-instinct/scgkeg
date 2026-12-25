@@ -4,6 +4,8 @@
 
 ### Added
 
+- **Fair sharing follows the devices.** The supervisor ticks it each cycle: when the number of active devices changes, the same ceiling is divided again and re-applied, and a device leaving hands its share back to the rest. The pass is silent when the count has not moved, so it costs one count per cycle, and a failed re-apply is logged rather than breaking the cycle.
+
 - **Fair sharing can be applied.** `fairshare.sh apply [RATE]` gives every online device the same per-device limit through the engine's existing per-device path, so fair sharing adds no new kernel code, and records what it applied. `status` says the ceiling, the count, the share and when it was applied, and says plainly when the number of active devices has moved on and the slices no longer match. It refuses a share below 1 kbit/s rather than installing a black hole, and refuses when there is no active device at all.
 
 - **Fair sharing, as a plan first.** `fairshare.sh plan [RATE]` divides a ceiling equally between the devices the manager marks online and prints the slice each would get, the remainder, and the per-device line. It applies nothing: the roadmap calls this the biggest engine change in the backlog, and a change that size should be reviewed as arithmetic before it touches a kernel. An offline device is not counted because it is not competing for anything, the slice rounds down, and the remainder is reported rather than handed to the first devices in file order, since a result that depends on the order of a file is the quiet unfairness this is meant to remove.

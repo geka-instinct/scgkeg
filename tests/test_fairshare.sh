@@ -93,4 +93,26 @@ run_script fairshare.sh plan 1024 >/dev/null 2>&1
 run_script fairshare.sh status >/dev/null 2>&1
 assert_eq "$(cat "$STATE/data/qos.devices" 2>/dev/null)" "$before" "the plan and the status write no policy"
 
+# (l) the tick follows the devices: a change re-applies, no change does nothing
+write_fixtures
+{
+    printf 'id1|192.168.43.5|aa:bb:cc:dd:ee:01|online|wlan1|-|-|1\n'
+    printf 'id2|192.168.43.6|aa:bb:cc:dd:ee:02|online|wlan1|-|-|1\n'
+} > "$DEV"
+run_script fairshare.sh apply 1024 >/dev/null 2>&1
+assert_eq "$(sed -n 's/^share=//p' "$STATE/data/fairshare.state")" "512" "the share is 512 with two devices"
+run_script fairshare.sh tick >/dev/null 2>&1
+assert_eq "$(sed -n 's/^share=//p' "$STATE/data/fairshare.state")" "512" "a tick with no change keeps the share"
+
+printf 'id1|192.168.43.5|aa:bb:cc:dd:ee:01|online|wlan1|-|-|1\n' > "$DEV"
+run_script fairshare.sh tick >/dev/null 2>&1 && pass "the tick ran after a device left" || fail "the tick failed"
+assert_eq "$(sed -n 's/^share=//p' "$STATE/data/fairshare.state")" "1024" "one device now gets the whole ceiling"
+assert_eq "$(sed -n 's/^count=//p' "$STATE/data/fairshare.state")" "1" "the state records the new count"
+
+# (m) the supervisor runs the tick, and tolerates a build without it
+grep -q 'FAIRSHARE" tick' "$PROJECT_ROOT/service.sh" \
+    && pass "the loop ticks fair sharing" || fail "the loop does not tick fair sharing"
+grep -q 'if \[ -f "$FAIRSHARE" \]' "$PROJECT_ROOT/service.sh" \
+    && pass "a build without the script skips it" || fail "the loop does not guard the tick"
+
 finish
