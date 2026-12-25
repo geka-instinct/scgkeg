@@ -296,14 +296,41 @@ undo_files() {
 
 # Take the pre-change copy. $1 is the dotted action, $2 the detail; both are
 # kept so `undo-info` can say what the point would take back.
+undo_capture_or_warn() {
+    # One entry point for the call sites: a capture that fails leaves no point
+    # at all, and the older point is dropped too, because it describes an older
+    # change and an undo would take back more than the user asked for.
+    undo_capture "$@" && return 0
+    "$SCGKEG_RM" -rf "$UNDO_LAST" "$UNDO_PENDING" 2>/dev/null || true
+    scgkeg_warn "no undo point for this change"
+    scgkeg_audit qos.undo-point-missing "${1:-change}"
+    return 0
+}
+
 undo_capture() {
     _uc_action="${1:-change}"
     _uc_detail="${2:-}"
     "$SCGKEG_RM" -rf "$UNDO_PENDING" 2>/dev/null || true
     "$SCGKEG_MKDIR" -p "$UNDO_PENDING" 2>/dev/null || return 1
+    # The manifest is what makes a restore safe. Without it, "the point has no
+    # copy of this file" and "this file did not exist when the point was taken"
+    # are the same thing, and a restore that removes every file it has no copy
+    # of deletes policy the change never touched.
+    : > "$UNDO_PENDING/files" 2>/dev/null || { "$SCGKEG_RM" -rf "$UNDO_PENDING"; return 1; }
     for _uc_file in $(undo_files); do
-        [ -f "$_uc_file" ] || continue
-        "$SCGKEG_CP" "$_uc_file" "$UNDO_PENDING/$(basename "$_uc_file")" 2>/dev/null || return 1
+        _uc_base=$(basename "$_uc_file")
+        if [ -f "$_uc_file" ]; then
+            if "$SCGKEG_CP" "$_uc_file" "$UNDO_PENDING/$_uc_base" 2>/dev/null; then
+                printf '%s|1\n' "$_uc_base" >> "$UNDO_PENDING/files" || { "$SCGKEG_RM" -rf "$UNDO_PENDING"; return 1; }
+            else
+                # A file that exists but could not be copied is a failed
+                # capture, not a file that was absent: no point at all.
+                "$SCGKEG_RM" -rf "$UNDO_PENDING"
+                return 1
+            fi
+        else
+            printf '%s|0\n' "$_uc_base" >> "$UNDO_PENDING/files" || { "$SCGKEG_RM" -rf "$UNDO_PENDING"; return 1; }
+        fi
     done
     _uc_now=$("$SCGKEG_DATE" -u '+%s' 2>/dev/null || true)
     case "$_uc_now" in ''|*[!0-9]*) _uc_now=0 ;; esac
@@ -318,7 +345,15 @@ undo_capture() {
 undo_promote() {
     [ -d "$UNDO_PENDING" ] || return 0
     "$SCGKEG_RM" -rf "$UNDO_LAST" 2>/dev/null || true
-    "$SCGKEG_MV" -f "$UNDO_PENDING" "$UNDO_LAST" 2>/dev/null || return 0
+    if ! "$SCGKEG_MV" -f "$UNDO_PENDING" "$UNDO_LAST" 2>/dev/null; then
+        # The change itself succeeded. Reporting the whole command as failed
+        # would invite a retry that applies it twice, so this says what is
+        # true: the change is in force, and there is no undo point for it.
+        "$SCGKEG_RM" -rf "$UNDO_PENDING" 2>/dev/null || true
+        scgkeg_warn "the change was applied, but no undo point could be kept"
+        scgkeg_audit qos.undo-point-failed "${_uc_action:-change}"
+        return 0
+    fi
     "$SCGKEG_CHMOD" 0700 "$UNDO_LAST" 2>/dev/null || true
     return 0
 }
@@ -375,10 +410,23 @@ undo_apply() (
             "$_ua_age" "$UNDO_MAX_SECONDS" >&2
         return 1
     fi
+    if [ ! -f "$UNDO_LAST/files" ]; then
+        printf 'refused: this undo point has no list of the files it holds, so there is no way to tell which files it should remove. Nothing was changed.\n' >&2
+        return 1
+    fi
     _ua_failed=""
-    for _ua_file in $(undo_files); do
-        _ua_base=$(basename "$_ua_file")
-        if [ -f "$UNDO_LAST/$_ua_base" ]; then
+    while IFS='|' read -r _ua_base _ua_present; do
+        [ -n "$_ua_base" ] || continue
+        case "$_ua_base" in */*|*..*) _ua_failed="$_ua_failed $_ua_base"; continue ;; esac
+        _ua_file=""
+        for _ua_candidate in $(undo_files); do
+            if [ "$(basename "$_ua_candidate")" = "$_ua_base" ]; then
+                _ua_file=$_ua_candidate
+                break
+            fi
+        done
+        [ -n "$_ua_file" ] || { _ua_failed="$_ua_failed $_ua_base"; continue; }
+        if [ "$_ua_present" = "1" ]; then
             if "$SCGKEG_CP" "$UNDO_LAST/$_ua_base" "$_ua_file.undo" 2>/dev/null \
                 && "$SCGKEG_MV" -f "$_ua_file.undo" "$_ua_file" 2>/dev/null; then
                 "$SCGKEG_CHMOD" 0600 "$_ua_file" 2>/dev/null || true
@@ -386,13 +434,18 @@ undo_apply() (
                 _ua_failed="$_ua_failed $_ua_base"
                 "$SCGKEG_RM" -f "$_ua_file.undo" 2>/dev/null || true
             fi
-        else
-            # Not there before the change: remove whatever the change created.
+        elif [ "$_ua_present" = "0" ]; then
+            # The manifest says this file did not exist before the change, so
+            # the change created it and taking the change back removes it.
             "$SCGKEG_RM" -f "$_ua_file" 2>/dev/null || _ua_failed="$_ua_failed $_ua_base"
+        else
+            _ua_failed="$_ua_failed $_ua_base"
         fi
-    done
-    # Make the kernel match the files we just restored.
-    reconcile >/dev/null 2>&1 || true
+    done < "$UNDO_LAST/files"
+    # Make the kernel match the files we just restored. A reconcile that fails
+    # leaves the files and the kernel disagreeing, which is a partial undo, not
+    # a success.
+    reconcile >/dev/null 2>&1 || _ua_failed="$_ua_failed reconcile"
     if [ -n "$_ua_failed" ]; then
         printf 'partial: these did not come back:%s\n' "$_ua_failed" >&2
         printf 'the undo point is kept so this can be retried; the kernel was reconciled to the files that did\n' >&2
@@ -4040,14 +4093,14 @@ offload_guard() {
 case "${1:-status}" in
     capabilities) capabilities ;;
     reconcile) reconcile ;;
-    apply-global) undo_capture qos.apply-global "${2:-} ${3:-}"; qos_guarded_apply apply-global "${2:-}" "${3:-}" apply_global "${2:-}" "${3:-}" && { scgkeg_timer_cancel_manual global global; offload_guard; scgkeg_audit qos.apply-global "${2:-} ${3:-}"; undo_promote; } || { _undo_rc=$?; undo_discard; exit "$_undo_rc"; } ;;
-    clear-global) undo_capture qos.clear-global ""; clear_global && { scgkeg_timer_cancel_manual global global; offload_guard; scgkeg_audit qos.clear-global ""; undo_promote; } || { _undo_rc=$?; undo_discard; exit "$_undo_rc"; } ;;
-    apply-device) undo_capture qos.apply-device "${2:-} ${3:-} ${4:-}"; qos_guarded_apply apply-device "${3:-}" "${4:-}" apply_device "${2:-}" "${3:-}" "${4:-}" && { bind_set down "${2:-}" "${3:-}"; scgkeg_timer_cancel_manual device "${2:-}"; offload_guard; scgkeg_audit qos.apply-device "${2:-} ${3:-} ${4:-}"; undo_promote; } || { _undo_rc=$?; undo_discard; exit "$_undo_rc"; } ;;
-    remove-device) undo_capture qos.remove-device "${2:-}"; remove_device "${2:-}"; rc=$?; bind_drop down "${2:-}"; [ "$rc" -eq 0 ] && { scgkeg_timer_cancel_manual device "${2:-}"; scgkeg_audit qos.remove-device "${2:-}"; undo_promote; }; [ "$rc" -eq 0 ] || undo_discard; offload_guard; exit "$rc" ;;
-    apply-global-up) undo_capture qos.apply-global-up "${2:-} ${3:-}"; qos_guarded_apply apply-global-up "${2:-}" "${3:-}" apply_global_up "${2:-}" "${3:-}" && { offload_guard; scgkeg_audit qos.apply-global-up "${2:-} ${3:-}"; undo_promote; } || { _undo_rc=$?; undo_discard; exit "$_undo_rc"; } ;;
-    clear-global-up) undo_capture qos.clear-global-up ""; clear_global_up && { offload_guard; scgkeg_audit qos.clear-global-up ""; undo_promote; } || { _undo_rc=$?; undo_discard; exit "$_undo_rc"; } ;;
-    apply-device-up) undo_capture qos.apply-device-up "${2:-} ${3:-} ${4:-}"; qos_guarded_apply apply-device-up "${3:-}" "${4:-}" apply_device_up "${2:-}" "${3:-}" "${4:-}" && { bind_set up "${2:-}" "${3:-}"; offload_guard; scgkeg_audit qos.apply-device-up "${2:-} ${3:-} ${4:-}"; undo_promote; } || { _undo_rc=$?; undo_discard; exit "$_undo_rc"; } ;;
-    remove-device-up) undo_capture qos.remove-device-up "${2:-}"; remove_device_up "${2:-}"; rc=$?; bind_drop up "${2:-}"; [ "$rc" -eq 0 ] && { scgkeg_audit qos.remove-device-up "${2:-}"; undo_promote; }; [ "$rc" -eq 0 ] || undo_discard; offload_guard; exit "$rc" ;;
+    apply-global) undo_capture_or_warn qos.apply-global "${2:-} ${3:-}"; qos_guarded_apply apply-global "${2:-}" "${3:-}" apply_global "${2:-}" "${3:-}" && { scgkeg_timer_cancel_manual global global; offload_guard; scgkeg_audit qos.apply-global "${2:-} ${3:-}"; undo_promote; } || { _undo_rc=$?; undo_discard; exit "$_undo_rc"; } ;;
+    clear-global) undo_capture_or_warn qos.clear-global ""; clear_global && { scgkeg_timer_cancel_manual global global; offload_guard; scgkeg_audit qos.clear-global ""; undo_promote; } || { _undo_rc=$?; undo_discard; exit "$_undo_rc"; } ;;
+    apply-device) undo_capture_or_warn qos.apply-device "${2:-} ${3:-} ${4:-}"; qos_guarded_apply apply-device "${3:-}" "${4:-}" apply_device "${2:-}" "${3:-}" "${4:-}" && { bind_set down "${2:-}" "${3:-}"; scgkeg_timer_cancel_manual device "${2:-}"; offload_guard; scgkeg_audit qos.apply-device "${2:-} ${3:-} ${4:-}"; undo_promote; } || { _undo_rc=$?; undo_discard; exit "$_undo_rc"; } ;;
+    remove-device) undo_capture_or_warn qos.remove-device "${2:-}"; remove_device "${2:-}"; rc=$?; bind_drop down "${2:-}"; [ "$rc" -eq 0 ] && { scgkeg_timer_cancel_manual device "${2:-}"; scgkeg_audit qos.remove-device "${2:-}"; undo_promote; }; [ "$rc" -eq 0 ] || undo_discard; offload_guard; exit "$rc" ;;
+    apply-global-up) undo_capture_or_warn qos.apply-global-up "${2:-} ${3:-}"; qos_guarded_apply apply-global-up "${2:-}" "${3:-}" apply_global_up "${2:-}" "${3:-}" && { offload_guard; scgkeg_audit qos.apply-global-up "${2:-} ${3:-}"; undo_promote; } || { _undo_rc=$?; undo_discard; exit "$_undo_rc"; } ;;
+    clear-global-up) undo_capture_or_warn qos.clear-global-up ""; clear_global_up && { offload_guard; scgkeg_audit qos.clear-global-up ""; undo_promote; } || { _undo_rc=$?; undo_discard; exit "$_undo_rc"; } ;;
+    apply-device-up) undo_capture_or_warn qos.apply-device-up "${2:-} ${3:-} ${4:-}"; qos_guarded_apply apply-device-up "${3:-}" "${4:-}" apply_device_up "${2:-}" "${3:-}" "${4:-}" && { bind_set up "${2:-}" "${3:-}"; offload_guard; scgkeg_audit qos.apply-device-up "${2:-} ${3:-} ${4:-}"; undo_promote; } || { _undo_rc=$?; undo_discard; exit "$_undo_rc"; } ;;
+    remove-device-up) undo_capture_or_warn qos.remove-device-up "${2:-}"; remove_device_up "${2:-}"; rc=$?; bind_drop up "${2:-}"; [ "$rc" -eq 0 ] && { scgkeg_audit qos.remove-device-up "${2:-}"; undo_promote; }; [ "$rc" -eq 0 ] || undo_discard; offload_guard; exit "$rc" ;;
     cleanup) cleanup && scgkeg_audit qos.cleanup ""; offload_guard ;;
     emergency-cleanup) emergency_cleanup && scgkeg_audit qos.emergency-cleanup "" ;;
     rollback-sweep) qos_rollback_sweep "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" "${10}" "${11}" "${12}" "${13}" ;;

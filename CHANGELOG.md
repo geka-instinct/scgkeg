@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- **An undo can no longer delete policy it never captured.** The undo point copied only the policy files that existed when it was taken, and the restore removed every policy file it had no copy of, so "this file did not exist then" and "this file was not captured" were the same thing. A change to the global limit could therefore delete a device's limit and report the undo as done. The point now carries a list of every policy file with whether it existed, the restore follows that list and nothing else, and a point from before the list is refused instead of guessed at. Three swallowed failures are now reported: a capture that fails leaves no point and says so, a point that cannot be promoted no longer turns a successful change into a reported failure but says the undo point is missing, and a reconcile that fails after a restore is a partial undo rather than a success. `tests/test_undo_files.sh` fails on the old code in 7 of its 11 assertions.
+
 ### Added
 
 - **Undo is on the Bandwidth page.** A card shows the point the last change left behind: what it would take back, how old it is, and how long it stays usable. The button arms first and says "tap again to undo", because an undo is a state change; an expired point disables it instead of inviting a tap the engine would refuse. The card states the two limits a user needs before tapping: one change only, and it expires after 24 hours.
