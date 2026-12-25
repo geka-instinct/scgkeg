@@ -49,7 +49,7 @@ fi
 scgkeg_init_state || exit 1
 
 JOBS_DIR="$SCGKEG_RUN_DIR/webui-jobs"
-ALLOWED_SCRIPTS="hotspot.sh qos_engine.sh device_manager.sh timers.sh proof.sh offload.sh analytics.sh database.sh doctor.sh diag_export.sh quotas.sh portal.sh"
+ALLOWED_SCRIPTS="hotspot.sh qos_engine.sh device_manager.sh timers.sh proof.sh offload.sh analytics.sh database.sh doctor.sh diag_export.sh quotas.sh portal.sh groups.sh audit.sh"
 
 valid_id() {
     case "${1:-}" in
@@ -134,7 +134,10 @@ run_job() {
     script="$2"
     shift 2
     trap '' HUP
-    "$SCGKEG_SH" "$script" "$@" >"$job/out" 2>"$job/err" < /dev/null
+    # Everything launched from the WebUI is tagged in the audit trail, so a
+    # change made by a tap is distinguishable from one made on the command
+    # line at the same second.
+    SCGKEG_AUDIT_SOURCE=webui "$SCGKEG_SH" "$script" "$@" >"$job/out" 2>"$job/err" < /dev/null
     code=$?
     printf '%s\n' "$code" > "$job/code" 2>/dev/null || true
     printf 'done\n' > "$job/status" 2>/dev/null || true

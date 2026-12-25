@@ -1013,13 +1013,13 @@ case "${1:-status}" in
 esac
 
 case "${1:-status}" in
-    set) quota_set "${2:-}" "${3:-}" "${4:-}" "${5:-}" "${6:-}" "${7:-}" "${8:-}" ;;
+    set) quota_set "${2:-}" "${3:-}" "${4:-}" "${5:-}" "${6:-}" "${7:-}" "${8:-}" && scgkeg_audit quotas.set "${2:-} ${3:-} ${4:-} ${5:-} ${6:-}" ;;
     get) quota_get "${2:-}" ;;
     list) quota_list ;;
     usage) quota_usage "${2:-}" ;;
     status) quota_status "${2:-}" ;;
-    grant) quota_grant "${2:-}" "${3:-}" "${4:-}" ;;
-    clear) quota_clear "${2:-}" ;;
+    grant) quota_grant "${2:-}" "${3:-}" "${4:-}" && scgkeg_audit quotas.grant "${2:-} ${3:-} ${4:-}" ;;
+    clear) quota_clear "${2:-}" && scgkeg_audit quotas.clear "${2:-}" ;;
     tick) quota_tick ;;
     evaluate) evaluate_mac "${2:-}" ;;
     active-rate) quota_active_rate "${2:-}" "${3:-}" ;;

@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Added
+
+- **An audit trail, separate from the debug log.** Every command that changes state writes one line through `scgkeg_audit`: UTC time, who asked (`cli`, `webui`, `timer`, `schedule`, `groups`), a dotted action name and what it was applied to. The trail lives in its own file, is 0600, keeps one previous generation, and `audit.sh` reads it back (`show`, `history`, `count`, `since`, `source`). The debug log rotates away in a few thousand lines and answers "what did the engine do"; this answers "who changed this limit, and when" weeks later. Two properties are enforced by `tests/test_audit.sh`: every state-changing command in the module's dispatch tables carries a record, and a trail that cannot be written never fails the command it describes.
+
+- **The audit trail is readable from the WebUI.** A card on the Diagnostics page shows the last 50 records with time, who asked, what changed and the detail. It is read-only: it offers nothing that changes a limit, and the page says an empty trail means nothing has been recorded yet, not that nothing happened. `audit.sh` is in both allowlists (the bridge and the job runner) in the same commit, because the project's own test refuses an allowlisted script the page never calls.
+
+- **A group rate, applied per member.** `set-rate NAME RATE`, `rate NAME` and `apply NAME`. The rate is stored in kbit/s after the same unit parsing every other rate uses, and `apply` sends it to each member through the existing per-device path, so the engine is untouched. A member with no current address is reported as skipped rather than applied to a stale one, and a group with no rate refuses to apply instead of guessing a default. This is a per-member rate: three devices in a 2 Mbit group get 2 Mbit each, not 2 Mbit between them, and the UI will say so.
+
+- **Device groups, as data first.** `groups.sh` keeps named groups and their memberships (`list`, `create`, `delete`, `add`, `remove`, `members`, `group-of`, `validate`). A device belongs to at most one group, so `add` moves it and logs the move; MACs are normalised to lowercase colon form, names are checked, both files are 0600 and written atomically, and `validate` names any damaged line. Nothing here touches a qdisc, class or filter: a group cannot change shaping until a later step reads it.
+
 ### Tests
 
 - **Trial expiry is asserted on the expiry path.** A trial armed with the probe method is proven to remove its control, probe, raw and forwarding chains and its 443 rejection when it expires, not only the nat jump, so a teardown that leaks on the path a user actually hits now fails the suite.

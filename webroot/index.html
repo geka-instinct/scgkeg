@@ -34,6 +34,7 @@
       <button class="tab active" type="button" data-tab="dashboard" aria-controls="dashboard" aria-current="page"><span class="nav-icon" aria-hidden="true">⌂</span><span data-i18n="tab.dashboard">Overview</span></button>
       <button class="tab" type="button" data-tab="bandwidth" aria-controls="bandwidth"><span class="nav-icon" aria-hidden="true">↕</span><span data-i18n="tab.bandwidth">Bandwidth</span></button>
       <button class="tab" type="button" data-tab="devices" aria-controls="devices"><span class="nav-icon" aria-hidden="true">▦</span><span data-i18n="tab.devices">Devices</span></button>
+      <button class="tab" type="button" data-tab="groups" aria-controls="groups"><span class="nav-icon" aria-hidden="true">◫</span><span data-i18n="tab.groups">Groups</span></button>
       <button class="tab" type="button" data-tab="portal" aria-controls="portal"><span class="nav-icon" aria-hidden="true">◉</span><span data-i18n="tab.portal">Portal</span></button>
       <button class="tab" type="button" data-tab="analytics" aria-controls="analytics"><span class="nav-icon" aria-hidden="true">⌁</span><span data-i18n="tab.analytics">Traffic</span></button>
       <button class="tab" type="button" data-tab="quotas" aria-controls="quotas"><span class="nav-icon" aria-hidden="true">◷</span><span data-i18n="tab.quotas">Quotas</span></button>
@@ -169,6 +170,38 @@
       </div>
       <div id="clientReadAt" class="age" data-i18n="age.notReadYet">not read yet</div>
       <p class="hint" data-i18n="clients.hint">The neighbour table as the kernel reports it.</p>
+    </div>
+  </section>
+
+  <section id="groups" aria-labelledby="screenGroups">
+    <div class="page-heading"><p class="eyebrow" data-i18n="app.subtitle">Hotspot traffic control</p><h2 id="screenGroups" data-i18n="screen.groups">Groups</h2><p data-i18n="screen.groupsHint">Name a set of devices once, then give the group one rate.</p></div>
+    <div class="card">
+      <h2 data-i18n="groups.title">Device groups</h2>
+      <div class="row">
+        <input id="groupName" maxlength="24" data-i18n-placeholder="groups.namePlaceholder" placeholder="Family, Guests, Work">
+        <button id="createGroup" class="primary" type="button" data-i18n="groups.create">Create group</button>
+        <button id="refreshGroups" type="button" data-i18n="common.refresh">Refresh</button>
+      </div>
+      <p class="hint" data-i18n="groups.perMemberHint">A group rate is per member: three devices in a 2 Mbit group get 2 Mbit each, not 2 Mbit between them.</p>
+      <div class="scroll">
+        <table>
+          <thead>
+            <tr><th data-i18n="groups.col.name">Group</th><th data-i18n="groups.col.members">Members</th><th data-i18n="groups.col.rate">Rate (kbit/s)</th><th data-i18n="groups.col.action">Action</th></tr>
+          </thead>
+          <tbody id="groupRows"><tr><td colspan="4" data-i18n="common.loading">Loading…</td></tr></tbody>
+        </table>
+      </div>
+      <div id="groupReadAt" class="age" data-i18n="age.notReadYet">not read yet</div>
+    </div>
+    <div class="card">
+      <h2 data-i18n="groups.membershipTitle">Membership</h2>
+      <div class="row">
+        <input id="memberGroup" maxlength="24" data-i18n-placeholder="groups.namePlaceholder" placeholder="Family, Guests, Work">
+        <input id="memberMac" maxlength="17" data-i18n-placeholder="devices.macPlaceholder" placeholder="aa:bb:cc:dd:ee:01">
+        <button id="addMember" type="button" data-i18n="groups.addMember">Add</button>
+        <button id="removeMember" class="danger" type="button" data-i18n="groups.removeMember">Remove</button>
+      </div>
+      <p class="hint" data-i18n="groups.membershipHint">A device is in one group at a time; adding it to another group moves it.</p>
     </div>
   </section>
 
@@ -330,6 +363,18 @@
       </div>
       <div id="envReadAt" class="age" data-i18n="age.notReadYet">not read yet</div>
       <p class="hint" data-i18n="diag.envHint">Recorded by the module on the device.</p>
+    </div>
+    <div class="card spaced">
+      <h2 data-i18n="diag.auditTitle">Audit trail</h2>
+      <p class="hint" data-i18n="diag.auditHint">Every change the module made, with who asked for it. Read-only: nothing here changes a limit.</p>
+      <div class="row"><button id="refreshAudit" type="button" data-i18n="common.refresh">Refresh</button></div>
+      <div class="scroll">
+        <table>
+          <thead><tr><th data-i18n="diag.audit.col.time">Time (UTC)</th><th data-i18n="diag.audit.col.source">Asked by</th><th data-i18n="diag.audit.col.action">Change</th><th data-i18n="diag.audit.col.detail">Detail</th></tr></thead>
+          <tbody id="auditRows"><tr><td colspan="4" data-i18n="common.loading">Loading…</td></tr></tbody>
+        </table>
+      </div>
+      <p class="hint" data-i18n="diag.auditEmptyHint">An empty trail means nothing has been recorded yet, not that nothing happened.</p>
     </div>
     <div class="card spaced">
       <h2 data-i18n="diag.readsTitle">Safe reads</h2>
