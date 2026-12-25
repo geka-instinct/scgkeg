@@ -503,6 +503,43 @@ async function refreshAdmin() {
   }
 }
 
+/* ---------- coverage: what this device can enforce ---------- */
+// coverage.sh prints feature|state|detail, one line per feature. The state is
+// translated, never shown as a raw token, and an unknown state is shown as
+// unknown rather than folded into working.
+async function refreshCoverage() {
+  const body = $("coverageRows");
+  if (body) body.replaceChildren(tableMessage(t("common.loading")));
+  try {
+    const read = await api.coverage();
+    if (!body) return;
+    if (!read.ok) {
+      body.replaceChildren(tableMessage(t("common.notAvailable", { detail: orUnknown(read.stderr || read.code) })));
+      return;
+    }
+    const rows = String(read.stdout || "").split(/\r?\n/).filter(Boolean).map(line => line.split("|"));
+    if (!rows.length) {
+      body.replaceChildren(tableMessage(t("coverage.empty")));
+      return;
+    }
+    body.replaceChildren(...rows.map(row => {
+      const tr = document.createElement("tr");
+      const feature = document.createElement("td");
+      feature.textContent = row[0] || "";
+      const state = document.createElement("td");
+      const stateKey = `coverage.state.${row[1] || "unknown"}`;
+      state.textContent = t(stateKey);
+      state.className = `coverage-${row[1] || "unknown"}`;
+      const why = document.createElement("td");
+      why.textContent = row[2] || "";
+      tr.append(feature, state, why);
+      return tr;
+    }));
+  } catch (error) {
+    if (body) body.replaceChildren(tableMessage(error.message));
+  }
+}
+
 async function runDoctor() {
   const button = $("runDoctor");
   try {
@@ -563,7 +600,7 @@ function refreshPage(name, { automatic = false, freshDevices = false } = {}) {
     } else if (name === "quotas") {
       await refreshQuotas();
     } else if (name === "admin") {
-      await Promise.all([refreshAdmin(), refreshEnvironment(), refreshQuotas()]);
+      await Promise.all([refreshAdmin(), refreshEnvironment(), refreshQuotas(), refreshCoverage()]);
     } else if (name === "display") {
       paintPrefControls();
     }
@@ -2143,6 +2180,7 @@ function bind() {
   });
   $("refreshLog")?.addEventListener("click", () => refreshPage("admin"));
   $("runDoctor")?.addEventListener("click", runDoctor);
+  $("refreshCoverage")?.addEventListener("click", () => refreshCoverage());
   $("runProof")?.addEventListener("click", async event => {
     const button = event.currentTarget;
     try {
