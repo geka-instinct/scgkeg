@@ -1002,6 +1002,32 @@ assert_contains "$(run_script portal.sh status)" 'rules=partial' 'the forwarding
 assert_contains "$(run_script portal.sh status)" 'rules=partial' 'the nat jump without the forwarding gate reads as partial'
 assert_not_contains "$(run_script portal.sh status)" 'rules=unknown' 'a readable iptables is never reported as unknown'
 
+# --- a read closes an expired trial, and the snapshot says what it found ----
+# Expiry must not wait for the supervisor, so the read entry points take an
+# expired trial down before they answer: status and trial-report are not pure
+# reads. That is deliberate rather than an accident, and this pins the chosen
+# behaviour together with its escape hatch - the clear writes its evidence
+# first, so what was left behind is still readable after the rules are gone.
+reset_env
+SCGKEG_PORTAL_TEST_FULL_GATE=0 run_script portal.sh tick >/dev/null 2>&1
+run_script portal.sh client-request 192.168.43.5 "$GW"
+run_script portal.sh trial aa:bb:cc:dd:ee:01 probe >/dev/null 2>&1
+printf '1|aa:bb:cc:dd:ee:01|probe|200\n' > "$RUN/portal.trial"
+# The engine's log, not the mock's: count_log counts iptables commands.
+tick_free_hits() { grep -c -e 'outside the supervisor tick' "$SCGKEG_LOG_FILE" 2>/dev/null || true; }
+before=$(tick_free_hits)
+run_script portal.sh status >/dev/null 2>&1
+after=$(tick_free_hits)
+assert_eq "$after" "$((before + 1))" 'the status read is what ended the expired trial, and it says so in the log'
+if [ -f "$RUN/portal.trial" ]; then fail "the expired record survived the status read"; else pass "the expired record is gone after the status read"; fi
+ev=$(run_script portal.sh trial-evidence)
+assert_contains "$ev" 'phase=cleared' 'the snapshot records that the trial was cleared, not that it vanished'
+assert_contains "$ev" 'SCGKEG_TRIAL_CTL' 'the cleared snapshot still shows the control chain that was installed when the read arrived'
+assert_contains "$ev" 'SCGKEG_PORTAL_NAT' 'the cleared snapshot still shows the interception chain the read removed'
+report=$(run_script portal.sh trial-report)
+assert_contains "$report" 'trial_armed=no' 'the report after the read does not claim an armed trial'
+assert_not_contains "$report" 'trial_seconds_left=-' 'and never prints a negative remaining time'
+
 # --- the webroot ------------------------------------------------------------
 
 for f in index.html cgi-bin/register cgi-bin/ping; do
