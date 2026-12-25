@@ -49,8 +49,48 @@ run_script fairshare.sh plan >/dev/null 2>&1 && fail "a plan with no ceiling suc
 # (f) an invalid rate is refused
 run_script fairshare.sh plan nonsense >/dev/null 2>&1 && fail "an invalid rate is accepted" || pass "an invalid rate is refused"
 
-# (g) this file never applies anything
-grep -q 'qos_engine' "$PROJECT_ROOT/scripts/fairshare.sh" \
-    && fail "the plan calls the engine" || pass "the plan never calls the engine"
+# (g) apply: every online device gets the same per-device limit
+write_fixtures
+{
+    printf 'id1|192.168.43.5|aa:bb:cc:dd:ee:01|online|wlan1|-|-|1\n'
+    printf 'id2|192.168.43.6|aa:bb:cc:dd:ee:02|online|wlan1|-|-|1\n'
+    printf 'id3|192.168.43.7|aa:bb:cc:dd:ee:03|offline|wlan1|-|-|1\n'
+} > "$DEV"
+out=$(run_script fairshare.sh apply 1024 2>&1) && pass "apply runs" || fail "apply failed: $out"
+assert_contains "$out" "512 kbit/s each" "the share is applied per device"
+assert_contains "$(cat "$STATE/data/qos.devices" 2>/dev/null)" "192.168.43.5|512" "the first device carries the share"
+assert_contains "$(cat "$STATE/data/qos.devices" 2>/dev/null)" "192.168.43.6|512" "the second device carries the share"
+assert_not_contains "$(cat "$STATE/data/qos.devices" 2>/dev/null)" "192.168.43.7|" "an offline device is not given a limit"
+assert_eq "$(sed -n 's/^share=//p' "$STATE/data/fairshare.state" 2>/dev/null)" "512" "the state records the share"
+
+# (h) the apply is in the audit trail
+run_script audit.sh history 20 2>/dev/null | grep -q 'fairshare.apply' \
+    && pass "the apply is recorded in the audit trail" || fail "the apply is not recorded"
+
+# (i) what is refused: no devices, and a share under 1 kbit/s
+printf 'id1|192.168.43.5|aa:bb:cc:dd:ee:01|offline|wlan1|-|-|1\n' > "$DEV"
+run_script fairshare.sh apply 1024 >/dev/null 2>&1 && fail "apply with no active device succeeded" || pass "apply with no active device is refused"
+{
+    printf 'id1|192.168.43.5|aa:bb:cc:dd:ee:01|online|wlan1|-|-|1\n'
+    printf 'id2|192.168.43.6|aa:bb:cc:dd:ee:02|online|wlan1|-|-|1\n'
+} > "$DEV"
+run_script fairshare.sh apply 1 >/dev/null 2>&1 && fail "a share under 1 kbit/s was applied" || pass "a share under 1 kbit/s is refused"
+
+# (j) status notices when the device count moved on
+run_script fairshare.sh apply 1024 >/dev/null 2>&1
+assert_not_contains "$(run_script fairshare.sh status 2>&1)" "stale" "status is not stale right after an apply"
+printf 'id1|192.168.43.5|aa:bb:cc:dd:ee:01|online|wlan1|-|-|1\n' > "$DEV"
+assert_contains "$(run_script fairshare.sh status 2>&1)" "stale" "status says when the slices no longer match"
+
+# (k) only the apply command moves the policy: the plan and the status are
+# reads, and the apply goes through the engine's existing per-device path
+grep -q 'qos_engine.sh" apply-device' "$PROJECT_ROOT/scripts/fairshare.sh" \
+    && pass "apply goes through the engine's per-device path" \
+    || fail "apply does not use the engine's per-device path"
+printf 'id1|192.168.43.5|aa:bb:cc:dd:ee:01|online|wlan1|-|-|1\n' > "$DEV"
+before=$(cat "$STATE/data/qos.devices" 2>/dev/null)
+run_script fairshare.sh plan 1024 >/dev/null 2>&1
+run_script fairshare.sh status >/dev/null 2>&1
+assert_eq "$(cat "$STATE/data/qos.devices" 2>/dev/null)" "$before" "the plan and the status write no policy"
 
 finish
