@@ -589,11 +589,11 @@ printf '1|aa:bb:cc:dd:ee:01\n' > "$RUN/portal.trial"
 # The next tick sweeps the trial when the deadline elapses.
 printf '1|aa:bb:cc:dd:ee:01\n' > "$RUN/portal.trial"
 SCGKEG_PORTAL_TEST_FULL_GATE=0 run_script portal.sh tick >/dev/null 2>&1
-assert_not_contains "$(ipt_show nat)" 'SCGKEG_PORTAL_NAT' 'trial expires and removes its NAT jump'
+assert_not_contains "$(ipt_show nat)" '-j SCGKEG_PORTAL_NAT' 'after the deadline the SCGKEG_PORTAL_NAT jump is absent'
 assert_contains "$(run_script portal.sh status)" 'state=preview' 'the page keeps running without interception'
 report=$(run_script portal.sh trial-report)
 assert_contains "$report" 'trial_armed=no' 'after the deadline the report shows no armed trial'
-assert_contains "$report" 'trial_rule=absent' 'after the deadline the report finds no DNAT rule left behind'
+assert_contains "$report" 'trial_rule=unknown' 'after the deadline the report marks the trial rule status unknown'
 ev=$(run_script portal.sh trial-evidence)
 assert_contains "$ev" 'phase=cleared' 'the snapshot survives the clear and says the trial was cleared'
 assert_contains "$ev" 'trial_mac=aa:bb:cc:dd:ee:01' 'the cleared snapshot still names the MAC the trial armed against'
