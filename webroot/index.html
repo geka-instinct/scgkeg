@@ -332,6 +332,17 @@
       <p class="hint" data-i18n="diag.envHint">Recorded by the module on the device.</p>
     </div>
     <div class="card spaced">
+      <h2 data-i18n="coverage.title">What this device can enforce</h2>
+      <p class="hint" data-i18n="coverage.hint">Read from the engine's own capability report. Unknown means the check could not decide, which is not the same as working.</p>
+      <div class="row"><button id="refreshCoverage" type="button" data-i18n="common.refresh">Refresh</button></div>
+      <div class="scroll">
+        <table>
+          <thead><tr><th data-i18n="coverage.col.feature">Feature</th><th data-i18n="coverage.col.state">State</th><th data-i18n="coverage.col.why">Why</th></tr></thead>
+          <tbody id="coverageRows"><tr><td colspan="3" data-i18n="common.loading">Loading…</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+    <div class="card spaced">
       <h2 data-i18n="diag.readsTitle">Safe reads</h2>
       <div class="read-grid">
         <button id="readHotspotExplain" type="button" data-i18n="read.hotspotExplain">Hotspot explanation</button>

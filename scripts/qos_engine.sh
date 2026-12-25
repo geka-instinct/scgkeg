@@ -1390,6 +1390,11 @@ capabilities() (
     fi
     printf 'tc_ipv6=%s\n' "$cap_ipv6"
     [ "$cap_ipv6" = "0" ] && printf 'tc_ipv6_error=%s\n' "${SCGKEG_TC_IPV6_ERROR:-probe failed}"
+    # The line above is conditional, so a healthy device that could not probe
+    # ipv6 used to end the subshell on a failed test and report exit 1 for a
+    # report it had printed in full. Any caller that checks the status then
+    # threw the report away.
+    return 0
 )
 
 require_tc() {
