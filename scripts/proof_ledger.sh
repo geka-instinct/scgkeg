@@ -38,6 +38,10 @@ esac
 [ -n "$ROOTDIR" ] || ROOTDIR=.
 SCGKEG_ROOT="$ROOTDIR"
 export SCGKEG_ROOT
+# check re-runs this script to regenerate the file it is comparing, so it
+# needs its own path rather than a relative $0 that depends on the caller's
+# working directory.
+SELF="$ROOTDIR/scripts/proof_ledger.sh"
 COMMON="$ROOTDIR/scripts/common.sh"
 TESTS_DIR="$ROOTDIR/tests"
 OUT="$ROOTDIR/docs/PROOF-LEDGER.md"
@@ -136,9 +140,10 @@ device_state() {
 }
 
 if [ "$SUBCOMMAND" = check ]; then
-    # Drift guard. The ledger is only worth reading if it lists exactly what
-    # the tree declares; a committed copy that lags the tests is the same
-    # failure the ledger exists to end, one level up.
+    # Two guards. First the claim sets, so the failure message names what is
+    # missing or stale. Then the whole file, regenerated from the provenance
+    # it carries, so a hand edit anywhere - header, table or provenance -
+    # fails instead of quietly removing what the ledger says about itself.
     [ -f "$OUT" ] || { printf 'proof_ledger.sh: %s does not exist\n' "$OUT" >&2; exit 1; }
     _ck_declared="${TMPDIR:-/tmp}/proof_ledger.declared.$$"
     _ck_listed="${TMPDIR:-/tmp}/proof_ledger.listed.$$"
@@ -161,19 +166,45 @@ if [ "$SUBCOMMAND" = check ]; then
             [ -n "$_ck_s" ] && printf '  %s\n' "$_ck_s" >&2
         done
     fi
+
+    _ck_res="${TMPDIR:-/tmp}/proof_ledger.res.$$"
+    _ck_dev="${TMPDIR:-/tmp}/proof_ledger.dev.$$"
+    _ck_dev1="${TMPDIR:-/tmp}/proof_ledger.dev1.$$"
+    _ck_regen="${TMPDIR:-/tmp}/proof_ledger.regen.$$"
+    "$SCGKEG_SED" -n 's/^result: //p' "$OUT" > "$_ck_res"
+    "$SCGKEG_SED" -n 's/^device: //p' "$OUT" > "$_ck_dev"
+    "$SCGKEG_SED" -n '1p' "$_ck_dev" > "$_ck_dev1"
+    if [ -s "$_ck_res" ] && [ -s "$_ck_dev1" ]; then
+        _ck_sh=${SCGKEG_SH:-/bin/sh}
+        [ -x "$_ck_sh" ] || _ck_sh=/bin/sh
+        "$_ck_sh" "$SELF" generate --out "$_ck_regen" --results "$_ck_res" --device "$_ck_dev1" >/dev/null 2>&1
+        if ! diff -q "$OUT" "$_ck_regen" >/dev/null 2>&1; then
+            _ck_rc=1
+            printf 'proof_ledger.sh: %s is not what the generator produces; first difference:\n' "$OUT" >&2
+            diff "$OUT" "$_ck_regen" 2>/dev/null | "$SCGKEG_SED" -n '1,12p' >&2
+        fi
+    else
+        _ck_rc=1
+        printf 'proof_ledger.sh: %s carries no provenance block, so it cannot be reproduced;\n' "$OUT" >&2
+        printf 'regenerate it instead of editing it.\n' >&2
+    fi
+
     if [ "$_ck_rc" = 0 ]; then
         _ck_count=$("$SCGKEG_GREP" -c '' "$_ck_declared" 2>/dev/null || true)
         case "$_ck_count" in ''|*[!0-9]*) _ck_count=0 ;; esac
-        printf 'proof ledger in sync with the tests (%s claim(s))\n' "$_ck_count"
+        printf 'proof ledger matches the generator exactly (%s claim(s), header and provenance included)\n' "$_ck_count"
     else
-        printf 'regenerate with: scripts/proof_ledger.sh generate\n' >&2
+        printf 'regenerate with: scripts/proof_ledger.sh generate --results FILE [--device FILE]\n' >&2
     fi
-    "$SCGKEG_RM" -f "$_ck_declared" "$_ck_listed" 2>/dev/null || true
+    "$SCGKEG_RM" -f "$_ck_declared" "$_ck_listed" "$_ck_res" "$_ck_dev" "$_ck_dev1" "$_ck_regen" 2>/dev/null || true
     exit "$_ck_rc"
 fi
 
 PROOF_LEDGER_RESULT_CACHE="${TMPDIR:-/tmp}/proof_ledger.results.$$"
 export PROOF_LEDGER_RESULT_CACHE
+PROV_FILE="${TMPDIR:-/tmp}/proof_ledger.prov.$$"
+: > "$PROV_FILE"
+export PROV_FILE
 
 {
     printf '# Proof ledger\n\n'
@@ -181,14 +212,22 @@ export PROOF_LEDGER_RESULT_CACHE
     printf 'A feature is only listed as covered when a test file declares it with a\n'
     printf '`# PROOF:` line.\n\n'
     printf 'What this ledger checks: that every claim declared in the tree is listed\n'
-    printf 'here, and that nothing is listed without a claim. `scripts/proof_ledger.sh\n'
-    printf 'check` compares those two sets and fails when they differ, and the test\n'
-    printf 'suite runs it, so a committed copy that drifts from the tests fails CI.\n\n'
-    printf 'What it does not check: the Result column. Those numbers are a snapshot\n'
-    printf 'from the last invocation that supplied results (`--run` or `--results`),\n'
-    printf 'and check does not verify them. A wrong number there is not caught here,\n'
-    printf 'and a row that reads passing may have stopped passing since this file was\n'
-    printf 'generated.\n\n'
+    printf 'here, that nothing is listed without a claim, and that the whole file,\n'
+    printf 'header and provenance included, is exactly what the generator produces\n'
+    printf 'from those claims and the recorded results. `scripts/proof_ledger.sh\n'
+    printf 'check` fails on any difference, a hand edit anywhere included, and the\n'
+    printf 'test suite runs it, so a committed copy that drifts fails CI.\n\n'
+    printf 'What it does not check: whether the recorded results are still true. They\n'
+    printf 'are a snapshot from the last invocation that supplied results (`--run` or\n'
+    printf '`--results`), recorded in the provenance block so the file can be\n'
+    printf 'reproduced exactly. A row that reads passing may have stopped passing\n'
+    printf 'since this file was generated. An edit that changes the table and the\n'
+    printf 'provenance together is indistinguishable from a real run, so only a fresh\n'
+    printf '`--run` refreshes the numbers; everything else in the file is compared.\n\n'
+    printf 'One more way the count can drop without this noticing: deleting a test\n'
+    printf 'file, its row here and its provenance line together leaves a file the\n'
+    printf 'generator would produce from what is left. That shows up in git history\n'
+    printf 'and in review, not here.\n\n'
     printf 'What nothing here can check: device behaviour. The last section names\n'
     printf 'those paths, and a green row is never device proof.\n\n'
     printf 'Device: %s\n\n' "$(device_state)"
@@ -196,7 +235,13 @@ export PROOF_LEDGER_RESULT_CACHE
     printf '|---|---|---|---|\n'
     printf '%s' "$rows" | while IFS='|' read -r id test text; do
         [ -n "$id" ] || continue
-        printf '| `%s` | `%s` | %s | %s |\n' "$id" "$test" "$text" "$(result_for "$test")"
+        _pl_res=$(result_for "$test")
+        printf '| `%s` | `%s` | %s | %s |\n' "$id" "$test" "$text" "$_pl_res"
+        # Recorded so the file can be regenerated byte for byte: check reads
+        # this block back instead of running the suites again.
+        if [ -n "${PROV_FILE:-}" ] && ! "$SCGKEG_GREP" -qF "result: $test|" "$PROV_FILE" 2>/dev/null; then
+            printf 'result: %s|%s\n' "$test" "$_pl_res" >> "$PROV_FILE"
+        fi
     done
     printf '\n## What this ledger cannot prove\n\n'
     printf 'These are asserted by nothing here and need a real device:\n\n'
@@ -213,7 +258,15 @@ export PROOF_LEDGER_RESULT_CACHE
     else
         printf 'None: every test file declares at least one claim.\n'
     fi
+    printf '\n## Provenance\n\n'
+    printf 'What `check` regenerates this file from. Editing it is editing the file.\n\n'
+    printf '```\n'
+    printf 'device: %s\n' "$(device_state)"
+    if [ -n "${PROV_FILE:-}" ] && [ -f "$PROV_FILE" ]; then
+        "$SCGKEG_CAT" "$PROV_FILE"
+    fi
+    printf '```\n'
 } > "$OUT" 2>/dev/null || { printf 'proof_ledger.sh: cannot write %s\n' "$OUT" >&2; exit 1; }
 
-"$SCGKEG_RM" -f "$PROOF_LEDGER_RESULT_CACHE" 2>/dev/null || true
+"$SCGKEG_RM" -f "$PROOF_LEDGER_RESULT_CACHE" "$PROV_FILE" 2>/dev/null || true
 printf 'proof ledger written to %s (%s claim(s))\n' "$OUT" "$(printf '%s' "$rows" | "$SCGKEG_GREP" -c '|' 2>/dev/null || printf 0)"
