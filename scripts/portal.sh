@@ -2189,7 +2189,13 @@ if [ -z "${SCGKEG_NO_MAIN:-}" ]; then
     scgkeg_init_state || { printf 'portal.sh: cannot create the state directory\n' >&2; exit 1; }
     IPT=""
     # Any entry point closes an expired trial before answering, so teardown
-    # does not wait for the supervisor tick to come round.
+    # does not wait for the supervisor tick to come round. That makes the read
+    # commands mutate: `status` and `trial-report` clear an expired trial
+    # before they reply. It is deliberate - a trial that outlives its window is
+    # the failure that cut a device's internet off on 2026-12-10, and waiting
+    # for a tick that may never run is how it outlived it - and the clear
+    # writes its evidence snapshot first, so what was left behind is still
+    # readable afterwards. tests/test_portal.sh pins both halves.
     case "${1:-}" in
         trial-stop | down) ;;
         *) portal_trial_expire_if_due ;;

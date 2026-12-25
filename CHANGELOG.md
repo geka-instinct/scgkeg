@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Tests
+
+- **Trial expiry is asserted on the expiry path.** A trial armed with the probe method is proven to remove its control, probe, raw and forwarding chains and its 443 rejection when it expires, not only the nat jump, so a teardown that leaks on the path a user actually hits now fails the suite.
+
+- **`rules=partial` has a test.** The half-installed state the portal status calls partial is built in both directions and asserted, so the WebUI row cannot report a half-installed gate as anything else.
+
+### Documented
+
+- **Reading the portal status can end an expired trial.** `portal.sh status` and `portal.sh trial-report` clear an expired trial before they answer, by design: teardown must not wait for the supervisor tick, which may never come. The clear writes its evidence snapshot before it removes anything, so what was left behind stays readable from `portal.sh trial-evidence`. This is now stated in the code and covered by a test.
+
 ## v1.6.1 (2026-12-25)
 
 ### Fixed

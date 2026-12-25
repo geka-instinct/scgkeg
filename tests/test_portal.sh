@@ -954,6 +954,80 @@ assert_contains "$page" "Location: http://$GW/cgi-bin/register" 'the redirect na
 run_script portal.sh reply-set 200 >/dev/null 2>&1
 
 
+# --- an expired trial takes every chain it installed with it ---------------
+# The expiry path is the one a user actually hits: the window closes while the
+# supervisor may not be running, and the next entry point takes the trial down.
+# Only the nat jump was asserted there, so a leak of the control, raw or
+# forwarding chains on that path would have left the suite green. The probe
+# method is the one that installs all of them, so it is the one armed here: a
+# raw jump, a control chain, a probe chain, the scoped nat chain and a
+# forwarding chain that rejects 443.
+reset_env
+SCGKEG_PORTAL_TEST_FULL_GATE=0 run_script portal.sh tick >/dev/null 2>&1
+run_script portal.sh client-request 192.168.43.5 "$GW"
+run_script portal.sh trial aa:bb:cc:dd:ee:01 probe >/dev/null 2>&1
+assert_eq "$?" 0 'a probe-method trial arms, so the expiry path has every chain to remove'
+assert_contains "$(ipt_show nat)" 'SCGKEG_TRIAL_CTL' 'the armed trial holds the control chain'
+assert_contains "$(ipt_show nat)" 'SCGKEG_TRIAL_PROBE' 'the armed trial holds the probe chain'
+assert_contains "$(ipt_show nat)" 'SCGKEG_PORTAL_NAT' 'the armed trial holds the scoped interception chain'
+assert_contains "$(ipt_show raw)" 'SCGKEG_TRIAL_RAW' 'the armed trial holds the raw jump'
+assert_contains "$(ipt_show filter)" 'SCGKEG_TRIAL_FWD' 'the armed trial holds the forwarding chain'
+assert_contains "$(ipt_show filter)" 'tcp-reset' 'the armed trial rejects 443 for that device'
+# A record whose window has closed, then a status read: that is the expiry
+# path, and no supervisor tick runs between the arm and the read.
+printf '1|aa:bb:cc:dd:ee:01|probe|200\n' > "$RUN/portal.trial"
+run_script portal.sh status >/dev/null 2>&1
+assert_not_contains "$(ipt_show nat)" 'SCGKEG_TRIAL_CTL' 'expiry removes the control chain and its jump'
+assert_not_contains "$(ipt_show nat)" 'SCGKEG_TRIAL_PROBE' 'expiry removes the probe chain and its jump'
+assert_not_contains "$(ipt_show nat)" 'SCGKEG_PORTAL_NAT' 'expiry removes the scoped interception chain and its jump'
+assert_not_contains "$(ipt_show raw)" 'SCGKEG_TRIAL_RAW' 'expiry removes the raw chain and its jump'
+assert_not_contains "$(ipt_show filter)" 'SCGKEG_TRIAL_FWD' 'expiry removes the forwarding chain and its jump'
+assert_not_contains "$(ipt_show filter)" 'tcp-reset' 'expiry removes the 443 rejection'
+if [ -f "$RUN/portal.trial" ]; then fail "the expired record survived the expiry path"; else pass "the expired record is gone after the expiry path"; fi
+
+# --- rules=partial has a test ----------------------------------------------
+# portal_live_rules answers present, absent, partial or unknown, and the WebUI
+# shows it as the "full portal rules" row. The partial branch had no test at
+# all, so a half-installed gate could answer anything and the suite would stay
+# green. This builds the state that branch names: the forwarding gate without
+# its nat jump, and then the nat jump without the forwarding gate.
+reset_env
+run_script portal.sh arm >/dev/null 2>&1
+assert_eq "$?" 0 'the full gate arms, so there is a present state to break'
+assert_contains "$(run_script portal.sh status)" 'rules=present' 'both jumps installed reads as present'
+"$BIN/iptables" -t nat -D PREROUTING -i "$IFACE" -j SCGKEG_PORTAL_NAT
+assert_contains "$(run_script portal.sh status)" 'rules=partial' 'the forwarding gate without its nat jump reads as partial'
+"$BIN/iptables" -t nat -I PREROUTING 1 -i "$IFACE" -j SCGKEG_PORTAL_NAT
+"$BIN/iptables" -D FORWARD -i "$IFACE" -j SCGKEG_PORTAL
+assert_contains "$(run_script portal.sh status)" 'rules=partial' 'the nat jump without the forwarding gate reads as partial'
+assert_not_contains "$(run_script portal.sh status)" 'rules=unknown' 'a readable iptables is never reported as unknown'
+
+# --- a read closes an expired trial, and the snapshot says what it found ----
+# Expiry must not wait for the supervisor, so the read entry points take an
+# expired trial down before they answer: status and trial-report are not pure
+# reads. That is deliberate rather than an accident, and this pins the chosen
+# behaviour together with its escape hatch - the clear writes its evidence
+# first, so what was left behind is still readable after the rules are gone.
+reset_env
+SCGKEG_PORTAL_TEST_FULL_GATE=0 run_script portal.sh tick >/dev/null 2>&1
+run_script portal.sh client-request 192.168.43.5 "$GW"
+run_script portal.sh trial aa:bb:cc:dd:ee:01 probe >/dev/null 2>&1
+printf '1|aa:bb:cc:dd:ee:01|probe|200\n' > "$RUN/portal.trial"
+# The engine's log, not the mock's: count_log counts iptables commands.
+tick_free_hits() { grep -c -e 'outside the supervisor tick' "$SCGKEG_LOG_FILE" 2>/dev/null || true; }
+before=$(tick_free_hits)
+run_script portal.sh status >/dev/null 2>&1
+after=$(tick_free_hits)
+assert_eq "$after" "$((before + 1))" 'the status read is what ended the expired trial, and it says so in the log'
+if [ -f "$RUN/portal.trial" ]; then fail "the expired record survived the status read"; else pass "the expired record is gone after the status read"; fi
+ev=$(run_script portal.sh trial-evidence)
+assert_contains "$ev" 'phase=cleared' 'the snapshot records that the trial was cleared, not that it vanished'
+assert_contains "$ev" 'SCGKEG_TRIAL_CTL' 'the cleared snapshot still shows the control chain that was installed when the read arrived'
+assert_contains "$ev" 'SCGKEG_PORTAL_NAT' 'the cleared snapshot still shows the interception chain the read removed'
+report=$(run_script portal.sh trial-report)
+assert_contains "$report" 'trial_armed=no' 'the report after the read does not claim an armed trial'
+assert_not_contains "$report" 'trial_seconds_left=-' 'and never prints a negative remaining time'
+
 # --- the webroot ------------------------------------------------------------
 
 for f in index.html cgi-bin/register cgi-bin/ping; do
