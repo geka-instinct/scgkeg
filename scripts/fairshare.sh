@@ -36,6 +36,7 @@ export SCGKEG_ROOT
 
 POLICY_FILE="${SCGKEG_POLICY_FILE:-$SCGKEG_DATA_DIR/global.conf}"
 DEVICES_FILE="${SCGKEG_DEVICES_FILE:-$SCGKEG_DATA_DIR/devices.conf}"
+FAIRSHARE_STATE="${SCGKEG_FAIRSHARE_STATE:-$SCGKEG_DATA_DIR/fairshare.state}"
 
 recorded_rate() {
     [ -f "$POLICY_FILE" ] || return 0
@@ -46,6 +47,30 @@ recorded_rate() {
 active_devices() {
     [ -f "$DEVICES_FILE" ] || return 0
     "$SCGKEG_AWK" -F'|' '$4 == "online" { print $3 }' "$DEVICES_FILE" 2>/dev/null
+}
+
+# mac|address|ip for the same rows, for the apply path only.
+active_rows() {
+    [ -f "$DEVICES_FILE" ] || return 0
+    "$SCGKEG_AWK" -F'|' '$4 == "online" && $2 != "" { print $3 "|" $2 "|" $5 }' "$DEVICES_FILE" 2>/dev/null
+}
+
+state_write() {
+    "$SCGKEG_MKDIR" -p "$SCGKEG_DATA_DIR" 2>/dev/null || return 1
+    {
+        printf 'ceiling=%s\n' "$1"
+        printf 'count=%s\n' "$2"
+        printf 'share=%s\n' "$3"
+        printf 'applied_at=%s\n' "$4"
+    } > "$FAIRSHARE_STATE.new" 2>/dev/null || return 1
+    "$SCGKEG_CHMOD" 0600 "$FAIRSHARE_STATE.new" 2>/dev/null || true
+    "$SCGKEG_MV" -f "$FAIRSHARE_STATE.new" "$FAIRSHARE_STATE" 2>/dev/null || return 1
+    return 0
+}
+
+state_field() {
+    [ -f "$FAIRSHARE_STATE" ] || return 0
+    "$SCGKEG_SED" -n "s/^$1=//p" "$FAIRSHARE_STATE" 2>/dev/null | "$SCGKEG_HEAD" -n 1
 }
 
 cmd_plan() {
@@ -77,11 +102,62 @@ cmd_plan() {
     return 0
 }
 
+# Apply the plan: every online device gets the same per-device limit, through
+# the engine's existing per-device path, so fair sharing adds no new kernel
+# code. Refused rather than approximated when the numbers would be meaningless:
+# a share below 1 kbit/s is not a limit, it is a black hole.
+cmd_apply() {
+    rate=${1:-}
+    if [ -z "$rate" ]; then
+        rate=$(recorded_rate)
+        [ -n "$rate" ] || { printf 'no global limit is recorded, and none was given\n' >&2; return 1; }
+        total=$rate
+    else
+        total=$(scgkeg_rate_kbps "$rate") || { printf 'invalid rate: %s\n' "$rate" >&2; return 1; }
+    fi
+    rows=$(active_rows)
+    count=$(printf '%s' "$rows" | "$SCGKEG_GREP" -c . 2>/dev/null || printf 0)
+    case "$count" in ''|*[!0-9]*) count=0 ;; esac
+    [ "$count" -gt 0 ] || { printf 'refused: no active device to share between\n' >&2; return 1; }
+    share=$((total / count))
+    [ "$share" -ge 1 ] || { printf 'refused: a ceiling of %s kbit/s between %s devices is under 1 kbit/s each\n' "$total" "$count" >&2; return 1; }
+    # The per-device result is printed as it happens; the count is not kept in
+    # a variable because the loop runs in a subshell and a counter there would
+    # be a number nobody could read afterwards.
+    printf '%s\n' "$rows" | while IFS='|' read -r mac ip iface; do
+        [ -n "$ip" ] || continue
+        if "$SCGKEG_SH" "$SCRIPT_DIR/qos_engine.sh" apply-device "$ip" "$share" "${iface:-}" >/dev/null 2>&1; then
+            printf 'applied: %s %s kbit/s\n' "$mac" "$share"
+        else
+            printf 'failed: %s\n' "$mac" >&2
+        fi
+    done
+    state_write "$total" "$count" "$share" "$("$SCGKEG_DATE" -u '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" || return 1
+    scgkeg_audit fairshare.apply "ceiling=$total devices=$count share=$share"
+    printf 'fair share: %s kbit/s each, %s devices, ceiling %s\n' "$share" "$count" "$total"
+    return 0
+}
+
+cmd_status() {
+    [ -f "$FAIRSHARE_STATE" ] || { printf 'no fair share applied\n'; return 0; }
+    printf 'ceiling: %s kbit/s\n' "$(state_field ceiling)"
+    printf 'devices: %s\n' "$(state_field count)"
+    printf 'share: %s kbit/s\n' "$(state_field share)"
+    printf 'applied_at: %s\n' "$(state_field applied_at)"
+    now=$(active_devices | "$SCGKEG_GREP" -c . 2>/dev/null || printf 0)
+    printf 'active now: %s\n' "$now"
+    if [ "$now" != "$(state_field count)" ]; then
+        printf 'stale: the number of active devices changed, so the slices no longer match\n'
+    fi
+}
+
 case "${1:-plan}" in
     plan) shift; cmd_plan "${1:-}" ;;
     show) cmd_plan "" ;;
+    apply) shift; cmd_apply "${1:-}" ;;
+    status) cmd_status ;;
     *)
-        printf 'Usage: %s {plan [RATE]|show}\n' "$0" >&2
+        printf 'Usage: %s {plan [RATE]|show|apply [RATE]|status}\n' "$0" >&2
         exit 2
         ;;
 esac
