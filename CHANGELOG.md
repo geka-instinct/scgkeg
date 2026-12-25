@@ -16,6 +16,8 @@
 
 ### Added
 
+- **The coverage report is on the Diagnostics page.** A card lists each feature with its state and the reason, translating the state rather than printing the token, and keeping "unknown" as its own word in both languages instead of folding it into working. Read-only. `coverage.sh` went into both allowlists in the same commit.
+
 - **A coverage report: what this device can actually enforce.** `coverage.sh` turns the engine's capability facts into one line per feature (`feature|state|detail`), where the state is available, limited, unavailable or unknown and the detail says why. A device without tc reports the download side as unavailable instead of leaving a user to guess, an ipv6 probe that could not run reports unknown rather than available, and a missing engine is an error rather than an empty list that would read like a device where nothing works. `coverage.sh summary` counts each state.
 
 - **Undo is on the Bandwidth page.** A card shows the point the last change left behind: what it would take back, how old it is, and how long it stays usable. The button arms first and says "tap again to undo", because an undo is a state change; an expired point disables it instead of inviting a tap the engine would refuse. The card states the two limits a user needs before tapping: one change only, and it expires after 24 hours.
