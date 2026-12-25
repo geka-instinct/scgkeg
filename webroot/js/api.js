@@ -890,6 +890,11 @@ export const api = {
   async clearQuota(mac) {
     return run("quotas.sh", ["clear", assertMAC(mac)]);
   },
+  // A name the owner chose for a device. The backend normalises the MAC and
+  // strips anything that would need escaping, so the page sends what was typed.
+  async deviceName(mac, name) {
+    return run("device_manager.sh", ["name", assertMAC(mac), String(name || "")]);
+  },
   async sampleNow() {
     return run("analytics.sh", ["sample"]);
   },

@@ -595,6 +595,12 @@ export default {
   "api.auditCount": "عدد سطور غير صالح للسجل.",
   "api.doctorRunning": "Doctor لسه شغال على الجهاز (مفيش رد في 120 ثانية). ممكن يخلص، فشوف تاني بدل ما تعيد التشغيل.",
   "charts.rx": "استقبال",
-  "charts.tx": "إرسال"
+  "charts.tx": "إرسال",
+  "device.nameLabel": "الاسم",
+  "device.namePlaceholder": "انت بتقول على الجهاز ده إيه",
+  "device.nameSave": "احفظ الاسم",
+  "device.nameClear": "امسح الاسم",
+  "device.nameHint": "بيتحفظ جنب سجل الجهاز، فالتحديث ما بيشيلوش. الخانة الفاضية بتمسح الاسم والقايمة بترجع لاسم الشبكة اللي الجهاز قاله.",
+  "device.nameSaved": "الاسم اتحفظ.",
 
 };

@@ -593,6 +593,12 @@ export default {
   "api.auditCount": "Invalid audit line count.",
   "api.doctorRunning": "Doctor is still running on the device (no answer within 120s). It may still complete — check again instead of re-running.",
   "charts.rx": "RX",
-  "charts.tx": "TX"
+  "charts.tx": "TX",
+  "device.nameLabel": "Name",
+  "device.namePlaceholder": "What you call this device",
+  "device.nameSave": "Save name",
+  "device.nameClear": "Clear name",
+  "device.nameHint": "Saved beside the device record, so a refresh cannot take it away. An empty field clears the name and the listing falls back to the hostname the phone reported.",
+  "device.nameSaved": "The name is saved.",
 
 };

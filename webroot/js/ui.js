@@ -1490,6 +1490,57 @@ function detailBlock(titleKey, id) {
   return box;
 }
 
+// The name the owner calls this phone, as a row on the identity block. The
+// field starts empty and shows the current name as a placeholder: pre-filling
+// it with the DHCP hostname would turn one tap on Save into "store whatever
+// the phone called itself" as if the owner had chosen it.
+function deviceRenameRow(record) {
+  // The name the owner calls this phone. The field starts empty and shows the
+  // current name as a placeholder: pre-filling it with the DHCP hostname would
+  // turn one tap on Save into "store whatever the phone called itself" as if
+  // the owner had chosen it.
+  const row = document.createElement("div");
+  row.className = "row";
+  const nameLabel = document.createElement("label");
+  nameLabel.className = "field-label";
+  nameLabel.textContent = t("device.nameLabel");
+  const nameInput = document.createElement("input");
+  nameInput.id = "deviceNameInput";
+  nameInput.placeholder = record.name || t("device.namePlaceholder");
+  const nameSave = document.createElement("button");
+  nameSave.type = "button";
+  nameSave.id = "deviceNameSave";
+  nameSave.textContent = t("device.nameSave");
+  const nameClear = document.createElement("button");
+  nameClear.type = "button";
+  nameClear.id = "deviceNameClear";
+  nameClear.textContent = t("device.nameClear");
+  const rename = async (value) => {
+    if (!record.mac) return;
+    try {
+      nameSave.disabled = true;
+      nameClear.disabled = true;
+      await api.deviceName(record.mac, value);
+      notice(t("device.nameSaved"), "ok");
+      await refreshDeviceDetail();
+    } catch (error) {
+      notice(error.message, "");
+    } finally {
+      nameSave.disabled = false;
+      nameClear.disabled = false;
+    }
+  };
+  nameSave.addEventListener("click", () => rename(nameInput.value));
+  nameClear.addEventListener("click", () => { nameInput.value = ""; rename(""); });
+  row.append(nameLabel, nameInput, nameSave, nameClear);
+  const hint = document.createElement("p");
+  hint.className = "hint";
+  hint.textContent = t("device.nameHint");
+  const wrapper = document.createElement("div");
+  wrapper.append(row, hint);
+  return wrapper;
+}
+
 function devicePage(record) {
   const body = $("deviceBody");
   if (!body) return;
@@ -1510,6 +1561,8 @@ function devicePage(record) {
     detailField("device.fields.state", record.offline ? t("devices.offlineLastSeen", { age: relativeTime(record.lastSeen) }) : orUnknown(record.state))
   );
   identity.appendChild(kv);
+
+  identity.appendChild(deviceRenameRow(record));
   body.appendChild(identity);
 
   const policy = detailBlock("device.policy");
