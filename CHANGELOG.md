@@ -24,6 +24,8 @@
 
 ### Added
 
+- **Backup: export and restore the module's state as one text file.** Every file the module keeps is plain text, so a backup needs no archive tool: `backup.sh export` writes a header with a schema version and one marker per file, `verify` checks a file without writing, and `import` restores it. The file list is a whitelist of policy files, not a directory walk, so logs and the audit trail are not carried. An import refuses a schema version this build does not know, refuses a truncated file, refuses any name that would write outside config/ or data/, and copies the current state to `data/backup-<stamp>/` before it writes anything, so a wrong restore can itself be undone.
+
 - **Fair sharing is readable and appliable from the WebUI.** A card on the Bandwidth page, beside the ceiling it divides, shows the current slices, previews a new ceiling and applies it. Previewing changes nothing; applying arms the button first and then asks once, because it rewrites every online device's limit. When the number of active devices has moved on, the card says the slices are stale instead of showing numbers that no longer hold, and it offers nothing that changes state while unarmed. `fairshare.sh` is in both allowlists in the same commit.
 
 - **Fair sharing follows the devices.** The supervisor ticks it each cycle: when the number of active devices changes, the same ceiling is divided again and re-applied, and a device leaving hands its share back to the rest. The pass is silent when the count has not moved, so it costs one count per cycle, and a failed re-apply is logged rather than breaking the cycle.
