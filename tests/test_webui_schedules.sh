@@ -62,4 +62,13 @@ for lang in en ar; do
     done
 done
 
+# A window that applied only partly must not be shown as simply in force.
+grep -q 'partly applied' "$PROJECT_ROOT/webroot/js/ui.js" \
+    && pass "the card reads the partly-applied line from the status" \
+    || fail "the card ignores a partly-applied window"
+for lang in en ar; do
+    grep -q '"sched.partly"' "$PROJECT_ROOT/webroot/js/lang/$lang.js" \
+        && pass "$lang says a window applied only partly" || fail "$lang has no sched.partly"
+done
+
 finish

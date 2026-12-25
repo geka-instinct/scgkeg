@@ -402,6 +402,7 @@ export default {
   "sched.hint": "Named windows with their own limits. Days are 0 for Sunday to 6 for Saturday, and times are UTC; the local time is shown beside them for reading only.",
   "sched.none": "No window is in force right now.",
   "sched.inForce": "In force: {name}, until {end}.",
+  "sched.partly": "Only partly applied: {part} did not apply, and the next pass retries it.",
   "sched.col.name": "Name",
   "sched.col.days": "Days",
   "sched.col.window": "Window (UTC)",

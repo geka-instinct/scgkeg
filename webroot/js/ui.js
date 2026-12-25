@@ -596,9 +596,13 @@ async function refreshSchedules() {
       const text = status.ok ? String(status.stdout || "").trim() : "";
       const applied = /^name:\s*(.+)$/m.exec(text);
       const ends = /^ends_at:\s*(.+)$/m.exec(text);
-      now.textContent = applied
+      // A window that applied only partly is shown as such. The page must not
+      // say "in force" when half of it never reached the kernel.
+      const partly = /^partly applied:\s*(.+)$/m.exec(text);
+      const line = applied
         ? t("sched.inForce", { name: applied[1], end: ends ? `${ends[1]} (${localTimeOf((ends[1].split(" ")[1] || "").slice(0, 5))} ${t("sched.local")})` : "?" })
         : t("sched.none");
+      now.textContent = partly && applied ? `${line} ${t("sched.partly", { part: partly[1] })}` : line;
     }
   } catch (error) {
     if (body) body.replaceChildren(tableMessage(error.message));

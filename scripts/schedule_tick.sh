@@ -15,8 +15,11 @@
 # What "what it was before the window" means is recorded when the window
 # starts: the download and upload rate from the policy files at that moment.
 #
-# State file, one line:
-#   name|applied_at|ends_at|base_down|base_up
+# State file, one line per field:
+#   name, applied_at, ends_at, base_down, base_up, and failed: which half of
+#   the window did not apply. A window that applied only partly is recorded as
+#   partly applied, not as applied: a pass that cannot move the policy must
+#   not leave the page saying it did.
 #
 # Usage:
 #   schedule_tick.sh run [WHEN]    one pass; WHEN defaults to now (UTC)
@@ -56,6 +59,7 @@ state_write() {
         printf 'ends_at=%s\n' "$3"
         printf 'base_down=%s\n' "$4"
         printf 'base_up=%s\n' "$5"
+        printf 'failed=%s\n' "${6:-}"
     } > "$STATE_FILE.new" 2>/dev/null || return 1
     "$SCGKEG_CHMOD" 0600 "$STATE_FILE.new" 2>/dev/null || true
     "$SCGKEG_MV" -f "$STATE_FILE.new" "$STATE_FILE" 2>/dev/null || return 1
@@ -64,6 +68,43 @@ state_write() {
 
 engine() {
     "$SCGKEG_SH" "$SCRIPT_DIR/qos_engine.sh" "$@" 2>/dev/null
+}
+
+# retry_failed NAME PENDING DOWN UP END BASE_DOWN BASE_UP WHEN
+# Tries again only the halves named in PENDING, and records what is still
+# outstanding. Nothing here reports a success it did not get.
+retry_failed() {
+    r_name=$1
+    r_pending=$2
+    r_down=$3
+    r_up=$4
+    r_end=$5
+    r_base_down=$6
+    r_base_up=$7
+    r_when=$8
+    left=""
+    case ",$r_pending," in
+        *,down,*)
+            if [ "$r_down" != "0" ]; then
+                engine apply-global "$r_down" >/dev/null 2>&1 || left=down
+            fi
+            ;;
+    esac
+    case ",$r_pending," in
+        *,up,*)
+            if [ "$r_up" != "0" ]; then
+                engine apply-global-up "$r_up" >/dev/null 2>&1 || left="${left:+$left,}up"
+            fi
+            ;;
+    esac
+    state_write "$r_name" "$r_when" "$r_end" "$r_base_down" "$r_base_up" "$left" || return 1
+    if [ -n "$left" ]; then
+        scgkeg_warn "schedule $r_name still partly applied (failed: $left)"
+        scgkeg_audit schedule.retry-failed "$r_name failed=$left"
+        return 1
+    fi
+    scgkeg_audit schedule.retry "$r_name"
+    return 0
 }
 
 cmd_run() {
@@ -79,15 +120,25 @@ cmd_run() {
         [ -n "$current" ] || return 0
         base_down=$(state_field base_down)
         base_up=$(state_field base_up)
+        fail=""
         if [ -n "$base_down" ] && [ "$base_down" != "0" ]; then
-            engine apply-global "$base_down" >/dev/null 2>&1 || true
+            engine apply-global "$base_down" >/dev/null 2>&1 || fail=down
         else
-            engine clear-global >/dev/null 2>&1 || true
+            engine clear-global >/dev/null 2>&1 || fail=down
         fi
         if [ -n "$base_up" ] && [ "$base_up" != "0" ]; then
-            engine apply-global-up "$base_up" >/dev/null 2>&1 || true
+            engine apply-global-up "$base_up" >/dev/null 2>&1 || fail="${fail:+$fail,}up"
         else
-            engine clear-global-up >/dev/null 2>&1 || true
+            engine clear-global-up >/dev/null 2>&1 || fail="${fail:+$fail,}up"
+        fi
+        if [ -n "$fail" ]; then
+            # The window is over but the policy did not come back. Keeping the
+            # state is what makes the next pass try again; deleting it would
+            # leave the window's limit in force with nothing recording it.
+            scgkeg_warn "schedule $current ended but the policy was not restored (failed: $fail)"
+            scgkeg_audit schedule.end-failed "$current failed=$fail"
+            printf 'the window ended but restoring the policy failed (%s); the state is kept so the next pass retries\n' "$fail" >&2
+            return 1
         fi
         scgkeg_audit schedule.end "$current base=${base_down:-0}/${base_up:-0}"
         "$SCGKEG_RM" -f "$STATE_FILE" 2>/dev/null || true
@@ -106,7 +157,14 @@ cmd_run() {
         # The same window is still in force. If someone changed the policy by
         # hand since it was applied, that change wins and is left alone; it is
         # put back to the base policy when the window ends, like any other.
-        return 0
+        # The exception is a half that failed to apply last time: that one is
+        # retried here, because otherwise a failed apply would stay failed for
+        # the whole window.
+        pending=$(state_field failed)
+        [ -n "$pending" ] || return 0
+        retry_failed "$a_name" "$pending" "$a_down" "$a_up" "$a_end" \
+            "$(state_field base_down)" "$(state_field base_up)" "$when"
+        return $?
     fi
 
     # A different window (or the first one): record the base and apply.
@@ -114,13 +172,22 @@ cmd_run() {
     base_up=$(rate_of "$POLICY_UP_FILE")
     [ -n "$base_down" ] || base_down=0
     [ -n "$base_up" ] || base_up=0
+    fail=""
     if [ "$a_down" != "0" ]; then
-        engine apply-global "$a_down" >/dev/null 2>&1 || true
+        engine apply-global "$a_down" >/dev/null 2>&1 || fail=down
     fi
     if [ "$a_up" != "0" ]; then
-        engine apply-global-up "$a_up" >/dev/null 2>&1 || true
+        engine apply-global-up "$a_up" >/dev/null 2>&1 || fail="${fail:+$fail,}up"
     fi
-    state_write "$a_name" "$when" "$a_end" "$base_down" "$base_up" || return 1
+    # The state records what actually happened. A window whose limit did not
+    # apply is not written as applied, and one half that failed is named.
+    state_write "$a_name" "$when" "$a_end" "$base_down" "$base_up" "$fail" || return 1
+    if [ -n "$fail" ]; then
+        scgkeg_warn "schedule $a_name applied only partly (failed: $fail)"
+        scgkeg_audit schedule.partial "$a_name failed=$fail down=$a_down up=$a_up until=$a_end"
+        printf 'schedule %s applied only partly: %s did not apply and will be retried on the next pass\n' "$a_name" "$fail" >&2
+        return 1
+    fi
     scgkeg_audit schedule.start "$a_name down=$a_down up=$a_up until=$a_end base=$base_down/$base_up"
     return 0
 }
@@ -131,6 +198,10 @@ cmd_status() {
     printf 'applied_at: %s\n' "$(state_field applied_at)"
     printf 'ends_at: %s\n' "$(state_field ends_at)"
     printf 'base: %s/%s\n' "$(state_field base_down)" "$(state_field base_up)"
+    failed=$(state_field failed)
+    if [ -n "$failed" ]; then
+        printf 'partly applied: %s did not apply, and the next pass retries it\n' "$failed"
+    fi
 }
 
 case "${1:-run}" in
