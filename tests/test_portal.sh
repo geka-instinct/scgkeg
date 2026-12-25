@@ -985,6 +985,23 @@ assert_not_contains "$(ipt_show filter)" 'SCGKEG_TRIAL_FWD' 'expiry removes the 
 assert_not_contains "$(ipt_show filter)" 'tcp-reset' 'expiry removes the 443 rejection'
 if [ -f "$RUN/portal.trial" ]; then fail "the expired record survived the expiry path"; else pass "the expired record is gone after the expiry path"; fi
 
+# --- rules=partial has a test ----------------------------------------------
+# portal_live_rules answers present, absent, partial or unknown, and the WebUI
+# shows it as the "full portal rules" row. The partial branch had no test at
+# all, so a half-installed gate could answer anything and the suite would stay
+# green. This builds the state that branch names: the forwarding gate without
+# its nat jump, and then the nat jump without the forwarding gate.
+reset_env
+run_script portal.sh arm >/dev/null 2>&1
+assert_eq "$?" 0 'the full gate arms, so there is a present state to break'
+assert_contains "$(run_script portal.sh status)" 'rules=present' 'both jumps installed reads as present'
+"$BIN/iptables" -t nat -D PREROUTING -i "$IFACE" -j SCGKEG_PORTAL_NAT
+assert_contains "$(run_script portal.sh status)" 'rules=partial' 'the forwarding gate without its nat jump reads as partial'
+"$BIN/iptables" -t nat -I PREROUTING 1 -i "$IFACE" -j SCGKEG_PORTAL_NAT
+"$BIN/iptables" -D FORWARD -i "$IFACE" -j SCGKEG_PORTAL
+assert_contains "$(run_script portal.sh status)" 'rules=partial' 'the nat jump without the forwarding gate reads as partial'
+assert_not_contains "$(run_script portal.sh status)" 'rules=unknown' 'a readable iptables is never reported as unknown'
+
 # --- the webroot ------------------------------------------------------------
 
 for f in index.html cgi-bin/register cgi-bin/ping; do
