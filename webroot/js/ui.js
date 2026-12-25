@@ -503,6 +503,144 @@ async function refreshAdmin() {
   }
 }
 
+/* ---------- schedules: named windows with their own limits ---------- */
+// schedules.sh list prints name|days|start|end|down|up|enabled, and
+// schedule_tick.sh status says what is applied and until when. The page shows
+// both: the records, and the window in force with its end in local time, so a
+// user can tell what is happening without converting UTC in their head.
+function localTimeOf(hhmm) {
+  const match = /^(\d{2}):(\d{2})$/.exec(String(hhmm || ""));
+  if (!match) return "";
+  const now = new Date();
+  const utc = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), Number(match[1]), Number(match[2])));
+  return `${String(utc.getHours()).padStart(2, "0")}:${String(utc.getMinutes()).padStart(2, "0")}`;
+}
+
+function scheduleDaysLabel(days) {
+  if (days === "all") return t("sched.daysAll");
+  return String(days || "").split(",").map(day => t(`sched.day.${day}`)).join(", ");
+}
+
+async function refreshSchedules() {
+  const body = $("schedRows");
+  const now = $("schedNow");
+  if (body) body.replaceChildren(tableMessage(t("common.loading")));
+  try {
+    const [list, status] = await Promise.all([api.schedules(), api.scheduleStatus()]);
+    if (body) {
+      if (!list.ok) {
+        body.replaceChildren(tableMessage(t("common.notAvailable", { detail: orUnknown(list.stderr || list.code) })));
+      } else {
+        const rows = String(list.stdout || "").trim().split(/\r?\n/).filter(Boolean).map(line => line.split("|"));
+        if (!rows.length) {
+          body.replaceChildren(tableMessage(t("sched.empty")));
+        } else {
+          body.replaceChildren(...rows.map(row => {
+            const [name, days, start, end, down, up, enabled] = row;
+            const tr = document.createElement("tr");
+            for (const value of [name, scheduleDaysLabel(days), `${start}-${end} (${localTimeOf(start)}-${localTimeOf(end)} ${t("sched.local")})`, down, up, enabled === "1" ? t("sched.on") : t("sched.off")]) {
+              const td = document.createElement("td");
+              td.textContent = value;
+              tr.appendChild(td);
+            }
+            const cell = document.createElement("td");
+            const toggle = document.createElement("button");
+            toggle.type = "button";
+            toggle.textContent = enabled === "1" ? t("sched.disable") : t("sched.enable");
+            toggle.addEventListener("click", async () => {
+              try {
+                busy(toggle, true);
+                await runJob(t("job.scheduleToggle"), "schedules.sh", [enabled === "1" ? "disable" : "enable", name]);
+                await refreshSchedules();
+              } catch (error) {
+                noticeError(error);
+              } finally {
+                busy(toggle, false);
+              }
+            });
+            const remove = document.createElement("button");
+            remove.type = "button";
+            remove.className = "danger";
+            remove.textContent = t("common.remove");
+            remove.addEventListener("click", async () => {
+              if (!remove.dataset.armed) {
+                remove.dataset.armed = "1";
+                remove.dataset.label = remove.textContent;
+                remove.textContent = t("sched.confirmRemove", { name });
+                clearTimeout(remove._disarmTimer);
+                remove._disarmTimer = setTimeout(() => {
+                  delete remove.dataset.armed;
+                  if (remove.dataset.label) remove.textContent = remove.dataset.label;
+                }, 6000);
+                return;
+              }
+              clearTimeout(remove._disarmTimer);
+              try {
+                busy(remove, true);
+                await runJob(t("job.scheduleRemove"), "schedules.sh", ["remove", name]);
+                await refreshSchedules();
+              } catch (error) {
+                noticeError(error);
+              } finally {
+                busy(remove, false);
+              }
+            });
+            cell.append(toggle, remove);
+            tr.appendChild(cell);
+            return tr;
+          }));
+        }
+      }
+    }
+    if (now) {
+      const text = status.ok ? String(status.stdout || "").trim() : "";
+      const applied = /^name:\s*(.+)$/m.exec(text);
+      const ends = /^ends_at:\s*(.+)$/m.exec(text);
+      now.textContent = applied
+        ? t("sched.inForce", { name: applied[1], end: ends ? `${ends[1]} (${localTimeOf((ends[1].split(" ")[1] || "").slice(0, 5))} ${t("sched.local")})` : "?" })
+        : t("sched.none");
+    }
+  } catch (error) {
+    if (body) body.replaceChildren(tableMessage(error.message));
+  }
+}
+
+/* ---------- reports: the heaviest devices over a window ---------- */
+// reports.sh top prints "device|down|up|drops" with a header line, sizes
+// already formatted for a person. The page shows it as it comes: reformatting
+// a number the report already rounded would be a second opinion nobody asked
+// for.
+async function refreshReport() {
+  const body = $("reportRows");
+  if (body) body.replaceChildren(tableMessage(t("common.loading")));
+  try {
+    const days = ($("reportDays") && $("reportDays").value) || "7";
+    const read = await api.reportTop(days, 10);
+    if (!body) return;
+    if (!read.ok) {
+      body.replaceChildren(tableMessage(t("common.notAvailable", { detail: orUnknown(read.stderr || read.code) })));
+      return;
+    }
+    const lines = String(read.stdout || "").trim().split(/\r?\n/).filter(Boolean);
+    const rows = lines.slice(1).map(line => line.split("|"));
+    if (!rows.length) {
+      body.replaceChildren(tableMessage(t("reports.empty")));
+      return;
+    }
+    body.replaceChildren(...rows.map(row => {
+      const tr = document.createElement("tr");
+      for (const value of [row[0], row[1], row[2], row[3]]) {
+        const td = document.createElement("td");
+        td.textContent = value || "";
+        tr.appendChild(td);
+      }
+      return tr;
+    }));
+  } catch (error) {
+    if (body) body.replaceChildren(tableMessage(error.message));
+  }
+}
+
 async function runDoctor() {
   const button = $("runDoctor");
   try {
@@ -561,11 +699,13 @@ function refreshPage(name, { automatic = false, freshDevices = false } = {}) {
     } else if (name === "portal") {
       await refreshPortal();
     } else if (name === "analytics") {
-      await Promise.all([refreshAnalytics(), refreshTrafficDevices()]);
+      await Promise.all([refreshAnalytics(), refreshTrafficDevices(), refreshReport()]);
     } else if (name === "quotas") {
       await refreshQuotas();
     } else if (name === "groups") {
       await refreshGroups();
+    } else if (name === "bandwidth") {
+      await refreshSchedules();
     } else if (name === "admin") {
       await Promise.all([refreshAdmin(), refreshEnvironment(), refreshQuotas(), refreshAudit()]);
     } else if (name === "display") {
@@ -2411,6 +2551,25 @@ function bind() {
     }
   });
   $("refreshLog")?.addEventListener("click", () => refreshPage("admin"));
+  $("schedAdd")?.addEventListener("click", async event => {
+    const button = event.currentTarget;
+    const value = id => ($(id) && $(id).value ? $(id).value.trim() : "");
+    try {
+      busy(button, true);
+      await runJob(t("job.scheduleAdd"), "schedules.sh", [
+        value("schedName"), value("schedDays") || "all", value("schedStart"), value("schedEnd"), value("schedDown"), value("schedUp") || "0",
+      ]);
+      await refreshSchedules();
+    } catch (error) {
+      noticeError(error);
+    } finally {
+      busy(button, false);
+    }
+  });
+
+  $("refreshReport")?.addEventListener("click", () => refreshReport());
+  $("reportDays")?.addEventListener("change", () => refreshReport());
+
   $("runDoctor")?.addEventListener("click", runDoctor);
   $("runProof")?.addEventListener("click", async event => {
     const button = event.currentTarget;
