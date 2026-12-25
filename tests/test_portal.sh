@@ -954,6 +954,37 @@ assert_contains "$page" "Location: http://$GW/cgi-bin/register" 'the redirect na
 run_script portal.sh reply-set 200 >/dev/null 2>&1
 
 
+# --- an expired trial takes every chain it installed with it ---------------
+# The expiry path is the one a user actually hits: the window closes while the
+# supervisor may not be running, and the next entry point takes the trial down.
+# Only the nat jump was asserted there, so a leak of the control, raw or
+# forwarding chains on that path would have left the suite green. The probe
+# method is the one that installs all of them, so it is the one armed here: a
+# raw jump, a control chain, a probe chain, the scoped nat chain and a
+# forwarding chain that rejects 443.
+reset_env
+SCGKEG_PORTAL_TEST_FULL_GATE=0 run_script portal.sh tick >/dev/null 2>&1
+run_script portal.sh client-request 192.168.43.5 "$GW"
+run_script portal.sh trial aa:bb:cc:dd:ee:01 probe >/dev/null 2>&1
+assert_eq "$?" 0 'a probe-method trial arms, so the expiry path has every chain to remove'
+assert_contains "$(ipt_show nat)" 'SCGKEG_TRIAL_CTL' 'the armed trial holds the control chain'
+assert_contains "$(ipt_show nat)" 'SCGKEG_TRIAL_PROBE' 'the armed trial holds the probe chain'
+assert_contains "$(ipt_show nat)" 'SCGKEG_PORTAL_NAT' 'the armed trial holds the scoped interception chain'
+assert_contains "$(ipt_show raw)" 'SCGKEG_TRIAL_RAW' 'the armed trial holds the raw jump'
+assert_contains "$(ipt_show filter)" 'SCGKEG_TRIAL_FWD' 'the armed trial holds the forwarding chain'
+assert_contains "$(ipt_show filter)" 'tcp-reset' 'the armed trial rejects 443 for that device'
+# A record whose window has closed, then a status read: that is the expiry
+# path, and no supervisor tick runs between the arm and the read.
+printf '1|aa:bb:cc:dd:ee:01|probe|200\n' > "$RUN/portal.trial"
+run_script portal.sh status >/dev/null 2>&1
+assert_not_contains "$(ipt_show nat)" 'SCGKEG_TRIAL_CTL' 'expiry removes the control chain and its jump'
+assert_not_contains "$(ipt_show nat)" 'SCGKEG_TRIAL_PROBE' 'expiry removes the probe chain and its jump'
+assert_not_contains "$(ipt_show nat)" 'SCGKEG_PORTAL_NAT' 'expiry removes the scoped interception chain and its jump'
+assert_not_contains "$(ipt_show raw)" 'SCGKEG_TRIAL_RAW' 'expiry removes the raw chain and its jump'
+assert_not_contains "$(ipt_show filter)" 'SCGKEG_TRIAL_FWD' 'expiry removes the forwarding chain and its jump'
+assert_not_contains "$(ipt_show filter)" 'tcp-reset' 'expiry removes the 443 rejection'
+if [ -f "$RUN/portal.trial" ]; then fail "the expired record survived the expiry path"; else pass "the expired record is gone after the expiry path"; fi
+
 # --- the webroot ------------------------------------------------------------
 
 for f in index.html cgi-bin/register cgi-bin/ping; do
