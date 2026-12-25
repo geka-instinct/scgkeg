@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## v1.6.1 (2026-12-25)
+
+### Fixed
+
+- **Portal trial status now reads back live state.** The Portal page and diagnostics distinguish armed, not armed and unknown from the live rules instead of trusting a stale trial file, show remaining trial time, and report unavailable counters as unavailable instead of zero.
+- **Portal trials have a fixed maximum end.** Reloading the registration page cannot extend a trial past its hard deadline, expired trials are cleaned up on any status read, and an invalid maximum-duration value falls back to the default.
+- **Trial counters say what they count.** The control counter is labelled as counting all devices on the interface, not only the trial device, and the doctor can warn when a trial's rule has disappeared.
+
+### Note
+
+- The full portal interception gate remains disabled and preview-only until it is verified on a device; fail-open behaviour is unchanged. CI on the fix commit passed in full; no device test of this release has been run yet.
+
 ## v1.6.0 (2026-12-24)
 
 ### Added
