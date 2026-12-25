@@ -562,11 +562,16 @@ if [ "$deadline_after" = "$deadline_before" ]; then
 else
     fail "a page hit moved the manual trial deadline ($deadline_before -> $deadline_after)"
 fi
-if [ "$deadline_before" -gt "$(( $(date +%s) + 3600 ))" ]; then
-    pass "the manual trial deadline is only the generous safety cap"
+if [ "$deadline_before" -gt "$(( $(date +%s) + 3000 ))" ] && [ "$deadline_before" -le "$(( $(date +%s) + 3600 ))" ]; then
+    pass "the manual trial deadline is only the one-hour safety cap"
 else
-    fail "the manual trial deadline is a short forced window ($deadline_before)"
+    fail "the manual trial deadline is not the one-hour safety cap ($deadline_before)"
 fi
+assert_contains "$(run_script portal.sh trial-report)" 'trial_safety_cap_seconds=3600' 'the executed safety cap is reported explicitly'
+cap_report=$(SCGKEG_PORTAL_TRIAL_MAX=120 run_script portal.sh trial-report)
+assert_contains "$cap_report" 'trial_safety_cap_seconds=120' 'a configured cap below one hour is honoured, not silently replaced'
+cap_report=$(SCGKEG_PORTAL_TRIAL_MAX=5 run_script portal.sh trial-report)
+assert_contains "$cap_report" 'trial_safety_cap_seconds=3600' 'an unusable cap falls back to one hour and says so explicitly'
 # A hit from a different device must not extend it.
 deadline_armed=$(cut -d'|' -f1 "$RUN/portal.trial")
 sleep 1

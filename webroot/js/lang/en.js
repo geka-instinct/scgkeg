@@ -70,7 +70,7 @@ export default {
   "portal.col.neighbour": "Neighbour",
   "portal.enum.preview": "Preview only",
   "portal.previewFirst": "Open this address on the connected test device. When you see the SCGKEG test page, tap Refresh here.",
-  "portal.previewNext": "Open this test address on that same device whenever you are ready. The test runs until you stop it (24-hour safety cap):",
+  "portal.previewNext": "Open this test address on that same device whenever you are ready. The test runs until you stop it (one-hour safety cap; you end the test):",
   "portal.previewStart": "Test on that device only",
   "portal.previewStop": "Stop interception test",
   "portal.method": "Interception method",

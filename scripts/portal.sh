@@ -56,14 +56,18 @@ STATE_FILE="$SCGKEG_RUN_DIR/portal.state"
 TRIAL_FILE="$SCGKEG_RUN_DIR/portal.trial"
 RECEIPT_FILE="$SCGKEG_RUN_DIR/portal.receipt"
 TRIAL_ADDRESS=192.0.2.1
-# The trial is manual: the user starts it and the user stops it. This is
-# only a generous safety cap so forgotten rules cannot sit on the phone
-# forever; it is labelled as a safety cap in the UI, never a finish line.
-TRIAL_MAX_SECONDS=${SCGKEG_PORTAL_TRIAL_MAX:-86400}
+# The trial is manual: the user starts it and the user stops it. GEKA
+# decided the safety cap is one hour (2026-12-25); it only stops forgotten
+# rules sitting on the phone and is labelled as a safety cap in the UI,
+# never a finish line. A configured value is honoured as written when it
+# is a usable number of seconds; an unusable value falls back to the
+# one-hour cap, and the executed cap is always reported explicitly
+# (trial_safety_cap_seconds) so nothing is substituted silently.
+TRIAL_MAX_SECONDS=${SCGKEG_PORTAL_TRIAL_MAX:-3600}
 case "$TRIAL_MAX_SECONDS" in
-    '' | *[!0-9]*) TRIAL_MAX_SECONDS=86400 ;;
+    '' | *[!0-9]*) TRIAL_MAX_SECONDS=3600 ;;
 esac
-if ! [ "$TRIAL_MAX_SECONDS" -ge 3600 ] 2>/dev/null; then TRIAL_MAX_SECONDS=86400; fi
+if ! [ "$TRIAL_MAX_SECONDS" -ge 60 ] 2>/dev/null; then TRIAL_MAX_SECONDS=3600; fi
 # The trial writes its own evidence before anything clears it: a failed
 # trial has three causes that look identical from the client, and the rule
 # and its counters are gone within a minute of the window closing.
@@ -120,7 +124,7 @@ portal.sh — SCGKEG captive portal
   mac-for-ip IP         print the MAC that address resolves to
   client-request IP HOST
                         record a CGI request: the receipt a trial needs
-  trial MAC [METHOD]    arm the one-device trial until the user stops it (24h safety cap) from the
+  trial MAC [METHOD]    arm the one-device trial until the user stops it (1h safety cap, user stops it) from the
                         last page hit; METHOD is one of redirect (default),
                         dnat-gateway, dnat-loopback, redirect-altport,
                         redirect-all, probe, probe-ips, all-http-redirect.
@@ -1601,6 +1605,7 @@ portal_trial_report() {
     _rtr_absolute=$(portal_trial_absolute)
     printf 'trial_absolute_deadline=%s\n' "${_rtr_absolute:-none}"
     printf 'trial_seconds_left=%s\n' "$PORTAL_TRIAL_SECONDS"
+    printf 'trial_safety_cap_seconds=%s\n' "$TRIAL_MAX_SECONDS"
     printf 'trial_mac_matches_receipt=%s\n' "$PORTAL_TRIAL_MAC_MATCHES"
     if [ -z "$IPT" ]; then
         printf 'iptables=none\n'
