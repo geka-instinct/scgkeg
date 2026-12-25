@@ -56,17 +56,14 @@ STATE_FILE="$SCGKEG_RUN_DIR/portal.state"
 TRIAL_FILE="$SCGKEG_RUN_DIR/portal.trial"
 RECEIPT_FILE="$SCGKEG_RUN_DIR/portal.receipt"
 TRIAL_ADDRESS=192.0.2.1
-# A page hit may extend the window, but never past this: without a hard
-# end the two-minute trial is really "two minutes since the last hit", and a
-# device that keeps reloading the page keeps the gate open indefinitely.
-TRIAL_MAX_SECONDS=${SCGKEG_PORTAL_TRIAL_MAX:-600}
-# A value that is not a whole number, or is shorter than the window it
-# bounds, would make the arithmetic below meaningless; fall back rather
-# than arm a trial with a deadline that cannot be computed.
+# The trial is manual: the user starts it and the user stops it. This is
+# only a generous safety cap so forgotten rules cannot sit on the phone
+# forever; it is labelled as a safety cap in the UI, never a finish line.
+TRIAL_MAX_SECONDS=${SCGKEG_PORTAL_TRIAL_MAX:-86400}
 case "$TRIAL_MAX_SECONDS" in
-    '' | *[!0-9]*) TRIAL_MAX_SECONDS=600 ;;
+    '' | *[!0-9]*) TRIAL_MAX_SECONDS=86400 ;;
 esac
-if ! [ "$TRIAL_MAX_SECONDS" -ge 120 ] 2>/dev/null; then TRIAL_MAX_SECONDS=600; fi
+if ! [ "$TRIAL_MAX_SECONDS" -ge 3600 ] 2>/dev/null; then TRIAL_MAX_SECONDS=86400; fi
 # The trial writes its own evidence before anything clears it: a failed
 # trial has three causes that look identical from the client, and the rule
 # and its counters are gone within a minute of the window closing.
@@ -123,7 +120,7 @@ portal.sh — SCGKEG captive portal
   mac-for-ip IP         print the MAC that address resolves to
   client-request IP HOST
                         record a CGI request: the receipt a trial needs
-  trial MAC [METHOD]    arm the one-device trial for two minutes from the
+  trial MAC [METHOD]    arm the one-device trial until the user stops it (24h safety cap) from the
                         last page hit; METHOD is one of redirect (default),
                         dnat-gateway, dnat-loopback, redirect-altport,
                         redirect-all, probe, probe-ips, all-http-redirect.
@@ -151,7 +148,7 @@ portal_enabled() {
 
 # The interception methods the one-device trial can switch between, so a
 # device test can tell which mechanism this ROM actually honours instead of
-# guessing. Every method is trial-scoped: one MAC, two minutes, no FORWARD
+# guessing. Every method is trial-scoped: one MAC, manual start/stop, no FORWARD
 # DROP, and the full gate stays off. redirect is the shipped default and the
 # only method the full gate uses; the others exist to be proven or ruled out
 # on the device, one at a time, from the WebUI selector.
@@ -172,7 +169,7 @@ portal_enabled() {
 #                    RETURN exemptions first, DNS is left honest (port 53
 #                    allowed through, never blocked, counted), and :443 is
 #                    reset so the HTTP and HTTPS probes agree the network
-#                    is a portal. One device, two minutes, own chains only.
+#                    is a portal. One device, manual start/stop, own chains only.
 portal_trial_method_valid() {
     case "${1:-}" in
         redirect | dnat-gateway | dnat-loopback | redirect-altport | redirect-all | probe | probe-ips | all-http-redirect) return 0 ;;
@@ -994,32 +991,9 @@ portal_down() {
 # timer that started while they were still reading: every hit from the device
 # the trial is armed for restarts the window.
 portal_trial_touch() {
-    [ -f "$TRIAL_FILE" ] || return 0
-    _ptt_deadline=""
-    _ptt_mac=""
-    _ptt_method=""
-    _ptt_reply=""
-    _ptt_absolute=""
-    IFS='|' read -r _ptt_deadline _ptt_mac _ptt_method _ptt_reply _ptt_absolute < "$TRIAL_FILE" || return 0
-    [ "${_ptt_mac:-}" = "$1" ] || return 0
-    _ptt_now=$(scgkeg_now) || return 0
-    scgkeg_valid_uint "$_ptt_now" && [ "$_ptt_now" -gt 0 ] || return 0
-    portal_trial_method_valid "${_ptt_method:-}" || _ptt_method=redirect
-    portal_reply_valid "${_ptt_reply:-}" || _ptt_reply=$(portal_reply_style)
-    # A file written before the absolute end existed has no fifth field: its
-    # own deadline becomes the end, so it can be extended no further than what
-    # was already promised. A trial cannot gain time by being old.
-    if ! scgkeg_valid_uint "${_ptt_absolute:-}"; then
-        _ptt_absolute=$_ptt_deadline
-    fi
-    if ! scgkeg_valid_uint "${_ptt_absolute:-}" || [ "$_ptt_now" -ge "$_ptt_absolute" ]; then
-        portal_log "trial window closed at its absolute end; the page hit from $1 does not reopen it"
-        return 0
-    fi
-    _ptt_next=$((_ptt_now + 120))
-    [ "$_ptt_next" -le "$_ptt_absolute" ] || _ptt_next=$_ptt_absolute
-    scgkeg_atomic_write "$TRIAL_FILE" "$_ptt_next|$1|$_ptt_method|$_ptt_reply|$_ptt_absolute" || return 0
-    portal_log "trial clock restarted at the page hit from $1 (absolute end $_ptt_absolute)"
+    # Manual trial: a page hit never moves any deadline. The user who
+    # started the trial ends it; only the labelled safety cap closes it.
+    return 0
 }
 
 portal_client_receipt() {
@@ -1131,7 +1105,7 @@ portal_trial() {
     # deadline|mac|method|reply|absolute-end. The absolute end is written once,
     # at arm time, and never rewritten: it is the part a page hit cannot move.
     if ! scgkeg_atomic_write "$TRIAL_FILE" \
-        "$((_ptr_now + 120))|$1|$_ptr_method|$_ptr_reply|$((_ptr_now + TRIAL_MAX_SECONDS))"; then
+        "$((_ptr_now + TRIAL_MAX_SECONDS))|$1|$_ptr_method|$_ptr_reply|$((_ptr_now + TRIAL_MAX_SECONDS))"; then
         portal_trial_refuse 1 "the trial file could not be written"
         return 1
     fi
@@ -1182,7 +1156,7 @@ portal_trial() {
     fi
     portal_trial_evidence "armed"
     portal_log "one-client trial activated (method $_ptr_method)"
-    printf 'trial armed for %s until %s; method %s; the interception rule is present; reply %s\n' "$1" "$((_ptr_now + 120))" "$_ptr_method" "$_ptr_reply"
+    printf 'trial armed for %s until you stop it (safety cap %s); method %s; the interception rule is present; reply %s\n' "$1" "$((_ptr_now + TRIAL_MAX_SECONDS))" "$_ptr_method" "$_ptr_reply"
 }
 
 # The method's terminal rule inside the nat chain. REDIRECT names no address;

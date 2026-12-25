@@ -551,22 +551,27 @@ assert_contains "$report" 'trial_control_rule=present' 'the control jump remains
 assert_contains "$report" 'trial_nat_rule=present' 'the scoped interception jump remains independently visible'
 assert_contains "$report" 'trial_target_rule=absent' 'the report identifies the missing target rule'
 "$BIN/iptables" -t nat -A SCGKEG_PORTAL_NAT -p tcp --dport 80 -j REDIRECT --to-ports 80
-# The window restarts when the device the trial is armed for hits the page, so
-# a person who has to read the address and type it is not racing the clock.
+# Manual trial: no racing any clock. A page hit never moves the deadline,
+# and the only deadline is the generous labelled safety cap.
 deadline_before=$(cut -d'|' -f1 "$RUN/portal.trial")
 sleep 1
 run_script portal.sh client-request 192.168.43.5 "$GW"
 deadline_after=$(cut -d'|' -f1 "$RUN/portal.trial")
-if [ -n "$deadline_before" ] && [ -n "$deadline_after" ] && [ "$deadline_after" -gt "$deadline_before" ]; then
-    pass "the trial window restarts when the armed device hits the page"
+if [ "$deadline_after" = "$deadline_before" ]; then
+    pass "a page hit does not move the manual trial deadline"
 else
-    fail "the trial window did not restart on the page hit ($deadline_before -> $deadline_after)"
+    fail "a page hit moved the manual trial deadline ($deadline_before -> $deadline_after)"
+fi
+if [ "$deadline_before" -gt "$(( $(date +%s) + 3600 ))" ]; then
+    pass "the manual trial deadline is only the generous safety cap"
+else
+    fail "the manual trial deadline is a short forced window ($deadline_before)"
 fi
 # A hit from a different device must not extend it.
 deadline_armed=$(cut -d'|' -f1 "$RUN/portal.trial")
 sleep 1
 run_script portal.sh client-request 192.168.43.9 "$GW"
-assert_eq "$(cut -d'|' -f1 "$RUN/portal.trial")" "$deadline_armed" 'another device hitting the page does not extend the window'
+assert_eq "$(cut -d'|' -f1 "$RUN/portal.trial")" "$deadline_armed" 'another device hitting the page does not move the deadline'
 
 ev=$(run_script portal.sh trial-evidence)
 assert_contains "$ev" 'phase=armed' 'the snapshot records the arming phase'
@@ -599,9 +604,7 @@ report=$(run_script portal.sh trial-report)
 assert_contains "$report" 'trial_armed=no' 'after the deadline the report shows no armed trial'
 assert_contains "$report" 'trial_rule=unknown' 'after the deadline the report marks the trial rule status unknown'
 
-# A page hit may restart the window, but the absolute end written at arm time
-# is a hard stop: a device that keeps reloading the page cannot hold the gate
-# open for ever, and the renewal can never push the deadline past that end.
+# The safety cap written at arm time is the only automatic end.
 reset_env
 SCGKEG_PORTAL_TEST_FULL_GATE=0 run_script portal.sh tick >/dev/null 2>&1
 run_script portal.sh client-request 192.168.43.5 "$GW"
