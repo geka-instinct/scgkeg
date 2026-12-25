@@ -55,6 +55,9 @@ scgkeg_init_state || exit 1
 
 CLIENTS_FILE="$SCGKEG_DATA_DIR/clients.snapshot"
 DEVICES_FILE="$SCGKEG_DATA_DIR/devices.conf"
+# Names the user gave a device, mac|name. The DHCP hostname is a guess: a
+# phone called "android-1f2e" is nobody's idea of their sister's phone.
+NAMES_FILE="$SCGKEG_DATA_DIR/device.names"
 DEVICES_V6_FILE="$SCGKEG_DATA_DIR/devices.v6"
 BIND_FILE="$SCGKEG_DATA_DIR/device.bind"
 QOS_DEVICES="$SCGKEG_DATA_DIR/qos.devices"
@@ -192,6 +195,8 @@ list_devices() {
     [ -f "$timers" ] || timers=/dev/null
     oui="$SCGKEG_ROOT/scripts/oui.txt"
     [ -f "$oui" ] || oui=/dev/null
+    user_names="$NAMES_FILE"
+    [ -f "$user_names" ] || user_names=/dev/null
     leases=$(dhcp_leases_file)
     now=$(scgkeg_now)
     # The timer expiries are read in BEGIN, not as a first input file.
@@ -206,7 +211,7 @@ list_devices() {
     # nothing (its stderr was discarded here).
     # The OUI table and the DHCP leases are read the same way, in BEGIN,
     # so the whole listing is one awk pass with no per-row process spawns.
-    "$SCGKEG_AWK" -F'|' -v OFS='|' -v now="$now" -v timers="$timers" -v oui="$oui" -v leases="$leases" '
+    "$SCGKEG_AWK" -F'|' -v OFS='|' -v now="$now" -v timers="$timers" -v oui="$oui" -v leases="$leases" -v given="$user_names" '
         BEGIN {
             while ((getline line < timers) > 0) {
                 n = split(line, f, "[|]")
@@ -225,6 +230,14 @@ list_devices() {
                 if (n >= 4 && f[4] != "*" && f[4] != "") names[tolower(f[2])] = f[4]
             }
             close(leases)
+            # The name the user gave this device. Read after the leases so it
+            # wins: a hostname is what the phone called itself, this is what
+            # the owner calls it.
+            while ((getline line < given) > 0) {
+                n = split(line, f, "[|]")
+                if (n >= 2 && f[1] != "") chosen[tolower(f[1])] = f[2]
+            }
+            close(given)
         }
         {
             t = "-"
@@ -241,7 +254,7 @@ list_devices() {
             c = substr(mac, 2, 1)
             random = (c == "2" || c == "6" || c == "a" || c == "e")
             v = vendor[toupper(substr(mac, 1, 8))]
-            name = names[mac]
+            name = (mac in chosen) ? chosen[mac] : names[mac]
             gsub(/[^A-Za-z0-9 ._-]/, "", name)
             gsub(/[-_]/, " ", name)
             gsub(/  +/, " ", name)
@@ -259,6 +272,63 @@ list_devices() {
             }
             print $0, t, shown, name, badge
         }' "$DEVICES_FILE" 2>/dev/null || true
+}
+
+# A name the user chose for a device. Kept apart from devices.conf, which the
+# discovery refresh rewrites: a name typed once must survive every refresh.
+normalise_mac() {
+    printf '%s' "${1:-}" | "$SCGKEG_TR" 'A-Z' 'a-z'
+}
+
+valid_mac() {
+    case "${1:-}" in
+        [0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Letters, digits, spaces and the three separators a person actually types.
+# Everything else is dropped rather than escaped: this string ends up in a
+# listing and in the page, and a name that needs escaping is a name that will
+# be shown wrong somewhere.
+clean_name() {
+    printf '%s' "${1:-}" | "$SCGKEG_TR" -d '|<>&$`;"\\' | "$SCGKEG_CUT" -c1-24
+}
+
+write_names() {
+    # write_names MAC NAME: replace or add one entry, atomically.
+    mac=$1
+    name=$2
+    tmp="$NAMES_FILE.new.$$"
+    {
+        [ -f "$NAMES_FILE" ] || : > "$NAMES_FILE"
+        "$SCGKEG_AWK" -F'|' -v mac="$mac" 'tolower($1) != mac' "$NAMES_FILE"
+        [ -z "$name" ] || printf '%s|%s\n' "$mac" "$name"
+    } > "$tmp" 2>/dev/null || { "$SCGKEG_RM" -f "$tmp"; return 1; }
+    "$SCGKEG_CHMOD" 0600 "$tmp" 2>/dev/null || true
+    "$SCGKEG_MV" -f "$tmp" "$NAMES_FILE" 2>/dev/null || { "$SCGKEG_RM" -f "$tmp"; return 1; }
+    return 0
+}
+
+name_device() {
+    mac=$(normalise_mac "${1:-}")
+    valid_mac "$mac" || { printf 'Usage: %s name MAC [NAME]\n' "$0" >&2; return 2; }
+    name=$(clean_name "${2:-}")
+    write_names "$mac" "$name" || return 1
+    if [ -z "$name" ]; then
+        scgkeg_log "device name cleared: $mac"
+        scgkeg_audit device.unname "$mac"
+        printf 'Cleared the name for %s\n' "$mac"
+    else
+        scgkeg_log "device named: $mac as $name"
+        scgkeg_audit device.name "$mac $name"
+        printf 'Named %s: %s\n' "$mac" "$name"
+    fi
+}
+
+list_names() {
+    [ -f "$NAMES_FILE" ] || return 0
+    "$SCGKEG_CAT" "$NAMES_FILE" 2>/dev/null || true
 }
 
 apply_policy() {
@@ -306,9 +376,11 @@ case "${1:-status}" in
     apply) apply_policy "${2:-}" "${3:-}" "${4:-}" ;;
     remove) remove_policy "${2:-}" ;;
     clear) clear_policies ;;
+    name) name_device "${2:-}" "${3:-}" ;;
+    names) list_names ;;
     status) list_devices ;;
     *)
-        printf 'Usage: %s {refresh|list|apply IP RATE [IFACE]|remove IP|clear|status}\n' "$0" >&2
+        printf 'Usage: %s {refresh|list|apply IP RATE [IFACE]|remove IP|clear|name MAC [NAME]|names|status}\n' "$0" >&2
         exit 2
         ;;
 esac
