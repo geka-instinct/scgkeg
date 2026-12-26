@@ -40,6 +40,7 @@ Device: unknown (no device record supplied)
 | `coverage-state-names-no-enforcement` | `test_coverage` | the four states are supported, limited, unsupported and unknown, and no line says a limit is in force | 37 passed, 0 failed |
 | `coverage-portal-unproven` | `test_coverage` | the portal line says that the login page appearing to a client is unproven rather than reporting a working portal | 37 passed, 0 failed |
 | `coverage-stale-measurement-is-unknown` | `test_coverage` | a recorded measurement whose policy signature no longer matches is reported unknown with the command to re-measure, never as a measurement | 37 passed, 0 failed |
+| `fairshare-keeps-an-explicit-limit-above-the-share` | `test_fairshare` | a device whose own limit is above the share keeps it, is not overwritten with the share, and is not recorded as fair sharing's own | 43 passed, 0 failed |
 | `fairshare-tick-retries-partial` | `test_fairshare_tick` | a share some devices refused is retried on the next tick instead of being left as recorded | 38 passed, 0 failed |
 | `fairshare-tick-uses-current-ceiling` | `test_fairshare_tick` | with a policy in force that disagrees with the recorded ceiling, the tick divides the policy, not the recorded number | 38 passed, 0 failed |
 | `fairshare-tick-keeps-the-last-ceiling-without-a-policy` | `test_fairshare_tick` | with no policy in force the tick keeps the last recorded ceiling and says so, rather than dropping to no limit | 38 passed, 0 failed |
@@ -93,7 +94,6 @@ These are asserted by nothing here and need a real device:
 - `test_deps` declares no claim
 - `test_diag` declares no claim
 - `test_discovery` declares no claim
-- `test_fairshare` declares no claim
 - `test_fairshare_honesty` declares no claim
 - `test_fairshare_limits` declares no claim
 - `test_file_modes` declares no claim
@@ -138,6 +138,7 @@ What `check` regenerates this file from. Editing it is editing the file.
 device: unknown (no device record supplied)
 result: test_audit|51 passed, 0 failed
 result: test_coverage|37 passed, 0 failed
+result: test_fairshare|43 passed, 0 failed
 result: test_fairshare_tick|38 passed, 0 failed
 result: test_groups|34 passed, 0 failed
 result: test_ipv6|132 passed, 0 failed
