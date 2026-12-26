@@ -11,6 +11,7 @@
 # PROOF: fairshare-tick-keeps-the-old-ceiling-after-a-partial-pass — a pass that left a device refused does not record the new policy as applied, so the change is still there to retry
 # PROOF: fairshare-tick-applies-once-with-no-recorded-ceiling — a state that records no applied ceiling is unknown, not matching, so the policy in force is applied once
 # PROOF: fairshare-tick-records-a-partial-once — a device that keeps refusing does not write a partial record every cycle: the same failing set is one record, and the retry still happens on each tick
+# PROOF: fairshare-tick-reapplies-a-share-with-no-age — a recorded share whose age cannot be read is unknown, not fresh, so the tick re-applies it instead of leaving the slices unmeasured
 # PROOF: fairshare-tick-follows-the-policy — a policy change with the device set unchanged re-applies on the next tick instead of leaving the devices on a slice from the old ceiling until the share ages out
 # PROOF: fairshare-tick-follows-the-device-set — a swap that keeps the count the same still re-applies, because the devices are not the ones the share was written for
 set -u
@@ -120,6 +121,23 @@ printf '192.168.43.5' > "$TMP/refuse"
 run_fair tick >/dev/null 2>&1
 assert_eq "$(grep -c 'fairshare.partial' "$AUDIT" 2>/dev/null)" "2" "a different device refusing wrote a new partial record"
 rm -f "$TMP/refuse"
+
+# (k) a share with no readable age is unknown, not fresh: the tick re-applies
+engine
+printf 'LIMIT_KPS=1024\n' > "$POL"
+two_devices
+run_fair apply 1024 >/dev/null 2>&1
+grep -v '^applied_epoch=' "$ST" > "$ST.tmp" && mv "$ST.tmp" "$ST"
+: > "$LOG"
+run_fair tick >/dev/null 2>&1
+calls=$(applied_count)
+[ "$calls" -gt 0 ] && pass "the tick re-applied a share with no readable age ($calls engine calls)" \
+    || fail "the tick left a share with no readable age in place, so nothing would ever measure it"
+assert_contains "$(state_value applied_epoch)" "" "the re-apply recorded a fresh age" 2>/dev/null || true
+case "$(state_value applied_epoch)" in
+    ''|*[!0-9]*) fail "the re-apply did not record an age" ;;
+    *) pass "the re-apply recorded an age" ;;
+esac
 
 # (b) a policy in force that disagrees with the recorded ceiling wins
 engine

@@ -686,6 +686,44 @@ async function refreshCoverage() {
 // so the button arms first. The preview exists so a user can see the slice
 // before it is real: the number that matters is what each phone gets, not the
 // ceiling they typed.
+// The sentence the card shows for a status read. Kept pure and exported so it
+// can be tested without a browser: the card claimed "each to 2 devices" after a
+// pass that reached one, and called a policy change a device change, and both
+// were lines nobody could fail a test on.
+export function fairshareStatusLine(text, t) {
+  const body = String(text || "");
+  const field = name => {
+    const match = new RegExp(`^${name}:\\s*(.+)$`, "m").exec(body);
+    return match ? match[1].trim() : "";
+  };
+  const carrying = field("carrying");
+  const carryingCount = carrying ? carrying.split(" of ")[0] : field("devices");
+  const line = t("fair.inForce", {
+    share: field("share"),
+    carrying: carryingCount,
+    count: field("devices"),
+    ceiling: field("ceiling"),
+  });
+  let reason = "";
+  if (/^stale: the policy changed/m.test(body)) reason = t("fair.stalePolicy");
+  else if (/^stale:/m.test(body)) reason = t("fair.stale");
+  const above = field("above");
+  if (!above) return reason ? `${line} ${reason}` : line;
+  // The status prints "above: 1 device(s) keep a limit above the share, so the
+  // total can exceed the ceiling": a whole sentence, not a count. Taking the
+  // number out of it is what keeps the card from pasting the sentence into the
+  // slot where the number goes.
+  const aboveMatch = /^(\d+)/.exec(above);
+  const aboveCount = aboveMatch ? aboveMatch[1] : above;
+  // Whether the ceiling is a cap is decided once, by the status, which says so
+  // on its own "ceiling enforced" line. The card repeats that answer rather
+  // than working it out again from a different field.
+  const enforced = /^ceiling enforced: yes/m.test(body);
+  const capSentence = enforced ? t("fair.ceilingEnforced") : t("fair.divisionTarget");
+  const note = ` ${t("fair.aboveShare", { count: aboveCount })} ${capSentence}`;
+  return reason ? `${line} ${reason}${note}` : `${line}${note}`;
+}
+
 async function refreshFairshare() {
   const now = $("fairNow");
   if (!now) return;
@@ -704,8 +742,16 @@ async function refreshFairshare() {
       const match = new RegExp(`^${name}:\\s*(.+)$`, "m").exec(text);
       return match ? match[1].trim() : "";
     };
-    const line = t("fair.inForce", { share: field("share"), count: field("devices"), ceiling: field("ceiling") });
-    now.textContent = field("active now") && /^stale:/m.test(text) ? `${line} ${t("fair.stale")}` : line;
+    const carrying = field("carrying");
+    const carryingCount = carrying ? carrying.split(" of ")[0] : field("devices");
+    const line = t("fair.inForce", { share: field("share"), carrying: carryingCount, count: field("devices"), ceiling: field("ceiling") });
+    // Two different staleness reasons, and the card says which one it has: a
+    // device set that moved is not the same as a policy that moved, and the
+    // old line blamed the devices for both.
+    let reason = "";
+    if (/^stale: the policy changed/m.test(text)) reason = t("fair.stalePolicy");
+    else if (/^stale:/m.test(text)) reason = t("fair.stale");
+    now.textContent = fairshareStatusLine(text, t);
   } catch (error) {
     now.textContent = error.message;
   }

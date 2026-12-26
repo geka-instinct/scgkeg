@@ -1,6 +1,8 @@
 #!/bin/sh
 # Fair sharing, as a plan: the slice each active device would get.
 #
+# PROOF: fairshare-keeps-an-explicit-limit-above-the-share — a device whose own limit is above the share keeps it, is not overwritten with the share, and is not recorded as fair sharing's own
+#
 # Nothing here applies anything, and the tests are written to keep it that way:
 # the arithmetic is checked against numbers a person can verify, the remainder
 # is reported rather than handed out, an offline device is not counted, and the
@@ -126,5 +128,76 @@ grep -q 'FAIRSHARE" tick' "$PROJECT_ROOT/service.sh" \
     && pass "the loop ticks fair sharing" || fail "the loop does not tick fair sharing"
 grep -q 'if \[ -f "$FAIRSHARE" \]' "$PROJECT_ROOT/service.sh" \
     && pass "a build without the script skips it" || fail "the loop does not guard the tick"
+
+# (i) an explicit limit ABOVE the share is kept, not overwritten. The earlier
+# form only preserved limits under the share, so a device set to 4096 was
+# silently given the 512 share and then recorded as fair sharing's own; the
+# person's number was gone and the tick never brought it back.
+write_fixtures
+{
+    printf 'id1|192.168.43.5|aa:bb:cc:dd:ee:01|online|wlan1|-|-|1\n'
+    printf 'id2|192.168.43.6|aa:bb:cc:dd:ee:02|online|wlan1|-|-|1\n'
+} > "$DEV"
+printf 'LIMIT_KPS=1024\n' > "$POL"
+mkdir -p "$STATE/data"
+{
+    printf '192.168.43.5|4096\n'
+    printf '192.168.43.6|100\n'
+} > "$STATE/data/qos.devices"
+out=$(run_script fairshare.sh apply 1024 2>&1)
+assert_contains "$out" "kept: aa:bb:cc:dd:ee:01 at its own 4096 kbit/s, above the 512 share" "a limit above the share is kept and named as above it"
+assert_contains "$out" "kept: aa:bb:cc:dd:ee:02 at its own 100 kbit/s, under the 512 share" "a limit under the share is kept as before"
+assert_contains "$(cat "$STATE/data/qos.devices" 2>/dev/null)" "192.168.43.5|4096" "the device above the share still carries its own limit"
+assert_contains "$(cat "$STATE/data/qos.devices" 2>/dev/null)" "192.168.43.6|100" "the device under the share still carries its own limit"
+assert_not_contains "$(cat "$STATE/data/qos.devices" 2>/dev/null)" "192.168.43.5|512" "the device above the share was not overwritten with the share"
+assert_contains "$(cat "$STATE/data/fairshare.state" 2>/dev/null)" "owned=" "the state records no device as fair sharing's own"
+assert_not_contains "$(sed -n 's/^owned=//p' "$STATE/data/fairshare.state" 2>/dev/null)" "aa:bb:cc:dd:ee:01" "the overwritten device is not recorded as ours"
+status=$(run_script fairshare.sh status 2>&1)
+assert_contains "$status" "carrying: 0 of 2" "the status says how many devices actually carry the share, not how many were addressed"
+assert_contains "$status" "above: 1 device(s)" "the status names the device held above the share"
+assert_contains "$status" "ceiling enforced: yes" "the status says a policy ceiling is enforced"
+assert_contains "$status" "the ceiling is enforced globally by the policy in force" "the above-share line says a policy ceiling is enforced"
+assert_not_contains "$status" "so the total can exceed the ceiling" "the above-share line does not claim the total can exceed a policy ceiling"
+assert_contains "$status" "note: the ceiling is enforced globally by the policy in force" "with LIMIT_KPS in force the status does not call the ceiling a division target"
+assert_not_contains "$status" "division target" "the status does not claim a policy ceiling is only divided"
+
+# With no policy the same status must say the ceiling is not enforced, and must
+# not borrow the sentence that belongs to a policy ceiling.
+rm -f "$POL"
+status_no=$(run_script fairshare.sh status 2>&1)
+assert_contains "$status_no" "ceiling enforced: no" "with no policy the status says the ceiling is not enforced"
+case "$status_no" in
+    *"enforced globally"*) fail "the status claimed a global enforcement with no policy" ;;
+    *) pass "the status does not claim a global enforcement that is not there" ;;
+esac
+
+# (n) the ceiling is raised underneath an explicit limit. The limit survives the
+# raise, the slices recompute from the new ceiling, and the device is still
+# named as above the share because it still is. This is the case that catches a
+# raise being treated as a reason to overwrite a person's own number.
+write_fixtures
+{
+    printf 'id1|192.168.43.5|aa:bb:cc:dd:ee:01|online|wlan1|-|-|1\n'
+    printf 'id2|192.168.43.6|aa:bb:cc:dd:ee:02|online|wlan1|-|-|1\n'
+} > "$DEV"
+printf 'LIMIT_KPS=1024\n' > "$POL"
+{
+    printf '192.168.43.5|8192\n'
+    printf '192.168.43.6|0\n'
+} > "$STATE/data/qos.devices"
+run_script fairshare.sh apply 1024 >/dev/null 2>&1
+assert_contains "$(sed -n 's/^share=//p' "$STATE/data/fairshare.state")" "512" "at the old ceiling the share is 512"
+assert_contains "$(cat "$STATE/data/qos.devices")" "192.168.43.5|8192" "the explicit limit is kept at the old ceiling"
+
+printf 'LIMIT_KPS=8192\n' > "$POL"
+run_script fairshare.sh tick >/dev/null 2>&1
+assert_eq "$(sed -n 's/^share=//p' "$STATE/data/fairshare.state")" "4096" "the slices recompute from the raised ceiling"
+assert_eq "$(sed -n 's/^ceiling=//p' "$STATE/data/fairshare.state")" "8192" "the state records the raised ceiling"
+assert_contains "$(cat "$STATE/data/qos.devices")" "192.168.43.5|8192" "the explicit limit survives the raise"
+assert_not_contains "$(sed -n 's/^owned=//p' "$STATE/data/fairshare.state")" "aa:bb:cc:dd:ee:01" "the kept limit is not recorded as fair sharing's own"
+status_raise=$(run_script fairshare.sh status 2>&1)
+assert_contains "$status_raise" "ceiling: 8192 kbit/s" "the status reports the raised ceiling"
+assert_contains "$status_raise" "above: 1 device(s)" "the device is still named as above the share"
+assert_contains "$status_raise" "note: the ceiling is enforced globally by the policy in force" "the raised ceiling is a policy ceiling and is described as enforced"
 
 finish
