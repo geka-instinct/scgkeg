@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Security
+
+- **A crafted state bundle can no longer write outside the state directory.** Import validated the file names it announced, but the extractor trusted every marker line in the bundle: a marker with no fields after the name never appeared in that list, so its path was never checked, and the extractor wrote to whatever path it named. Reproduced on the pushed head with a bundle that wrote a file outside the state directory as the user running the import, which on a device is root. The extractor now checks every marker against the list of files the module keeps, refuses a malformed marker, refuses a closing marker that names a different file, and reads the announced names from a file instead of letting the shell expand them into more names than the bundle contains. Four regression tests cover the cases, and a valid bundle still imports.
+
 ### Added
 
 - **The setup can be carried to another phone.** `transfer.sh export [FILE]` writes one plain-text bundle of the settings, limits, device bindings, timers, quotas, groups and per-device totals, and `transfer.sh import FILE` puts them back. `inspect FILE` reads a bundle's header and says whether this version can import it, without touching anything. The bundle never carries a token, the audit trail, the logs, the analytics samples or the running engine's snapshots: it is meant to be carried around, so nothing in it should be worth stealing. A bundle from a newer schema is refused rather than guessed at, a bundle from a newer module needs `--force`, and a bundle naming a file the module does not keep is refused whole. Import backs up what it replaces, validates every file's checksum before writing any of it, and says plainly that the rules the engine is running were not touched.
