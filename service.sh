@@ -216,6 +216,7 @@ DEVICES="$SCRIPTDIR/device_manager.sh"
 ANALYTICS="$SCRIPTDIR/analytics.sh"
 TIMERS="$SCRIPTDIR/timers.sh"
 SCHEDULE_TICK="$SCRIPTDIR/schedule_tick.sh"
+FAIRSHARE="$SCRIPTDIR/fairshare.sh"
 QUOTAS="$SCRIPTDIR/quotas.sh"
 OFFLOAD="$SCRIPTDIR/offload.sh"
 PROBE="$SCRIPTDIR/datapath_probe.sh"
@@ -274,6 +275,12 @@ while [ ! -e "$STOP_FILE" ]; do
             # one read per cycle.
             if [ -f "$SCHEDULE_TICK" ]; then
                 run_sh "$SCHEDULE_TICK" run >> "$LOG_FILE" 2>&1 || log "schedule tick returned non-zero"
+            fi
+            # Fair sharing follows the devices every cycle, after the windows
+            # are settled and before the reconcile, so a device that joined or
+            # left is counted before the policy is written.
+            if [ -f "$FAIRSHARE" ]; then
+                run_sh "$FAIRSHARE" tick >> "$LOG_FILE" 2>&1 || log "fairshare tick returned non-zero"
             fi
             if [ -f "$QOS" ]; then
                 run_sh "$QOS" reconcile >> "$LOG_FILE" 2>&1 || log "qos reconcile returned non-zero"

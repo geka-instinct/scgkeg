@@ -40,6 +40,17 @@ Device: unknown (no device record supplied)
 | `coverage-state-names-no-enforcement` | `test_coverage` | the four states are supported, limited, unsupported and unknown, and no line says a limit is in force | 37 passed, 0 failed |
 | `coverage-portal-unproven` | `test_coverage` | the portal line says that the login page appearing to a client is unproven rather than reporting a working portal | 37 passed, 0 failed |
 | `coverage-stale-measurement-is-unknown` | `test_coverage` | a recorded measurement whose policy signature no longer matches is reported unknown with the command to re-measure, never as a measurement | 37 passed, 0 failed |
+| `fairshare-tick-retries-partial` | `test_fairshare_tick` | a share some devices refused is retried on the next tick instead of being left as recorded | 38 passed, 0 failed |
+| `fairshare-tick-uses-current-ceiling` | `test_fairshare_tick` | with a policy in force that disagrees with the recorded ceiling, the tick divides the policy, not the recorded number | 38 passed, 0 failed |
+| `fairshare-tick-keeps-the-last-ceiling-without-a-policy` | `test_fairshare_tick` | with no policy in force the tick keeps the last recorded ceiling and says so, rather than dropping to no limit | 38 passed, 0 failed |
+| `fairshare-tick-settles-a-held-pass` | `test_fairshare_tick` | a pass where every device keeps its own lower limit is recorded, so the tick settles instead of re-firing the same held pass every cycle | 38 passed, 0 failed |
+| `fairshare-status-held-is-not-a-share` | `test_fairshare_tick` | a held pass reports that no share is in place instead of printing a slice no device is carrying | 38 passed, 0 failed |
+| `fairshare-status-policy-change-is-stale` | `test_fairshare_tick` | the status says the policy changed since the share was applied, before any tick has re-divided | 38 passed, 0 failed |
+| `fairshare-tick-keeps-the-old-ceiling-after-a-partial-pass` | `test_fairshare_tick` | a pass that left a device refused does not record the new policy as applied, so the change is still there to retry | 38 passed, 0 failed |
+| `fairshare-tick-applies-once-with-no-recorded-ceiling` | `test_fairshare_tick` | a state that records no applied ceiling is unknown, not matching, so the policy in force is applied once | 38 passed, 0 failed |
+| `fairshare-tick-records-a-partial-once` | `test_fairshare_tick` | a device that keeps refusing does not write a partial record every cycle: the same failing set is one record, and the retry still happens on each tick | 38 passed, 0 failed |
+| `fairshare-tick-follows-the-policy` | `test_fairshare_tick` | a policy change with the device set unchanged re-applies on the next tick instead of leaving the devices on a slice from the old ceiling until the share ages out | 38 passed, 0 failed |
+| `fairshare-tick-follows-the-device-set` | `test_fairshare_tick` | a swap that keeps the count the same still re-applies, because the devices are not the ones the share was written for | 38 passed, 0 failed |
 | `groups-records-validated` | `test_groups` | a group name and its members are validated at the store: a duplicate name, an invalid name, a name carrying the record separator, and an invalid device address are each refused | 34 passed, 0 failed |
 | `ipv6-gate` | `test_ipv6` | the IPv6 gate mirrors the IPv4 shape and reports partial coverage | 132 passed, 0 failed |
 | `portal-trial-expiry-removal` | `test_portal` | an expired trial removes every chain it installed, not just the nat jump | 412 passed, 0 failed |
@@ -79,6 +90,9 @@ These are asserted by nothing here and need a real device:
 - `test_deps` declares no claim
 - `test_diag` declares no claim
 - `test_discovery` declares no claim
+- `test_fairshare` declares no claim
+- `test_fairshare_honesty` declares no claim
+- `test_fairshare_limits` declares no claim
 - `test_file_modes` declares no claim
 - `test_fixtures` declares no claim
 - `test_fq_codel` declares no claim
@@ -103,6 +117,7 @@ These are asserted by nothing here and need a real device:
 - `test_webui_audit` declares no claim
 - `test_webui_bridge` declares no claim
 - `test_webui_coverage` declares no claim
+- `test_webui_fairshare` declares no claim
 - `test_webui_groups` declares no claim
 - `test_webui_i18n` declares no claim
 - `test_webui_job` declares no claim
@@ -120,6 +135,7 @@ What `check` regenerates this file from. Editing it is editing the file.
 device: unknown (no device record supplied)
 result: test_audit|51 passed, 0 failed
 result: test_coverage|37 passed, 0 failed
+result: test_fairshare_tick|38 passed, 0 failed
 result: test_groups|34 passed, 0 failed
 result: test_ipv6|132 passed, 0 failed
 result: test_portal|412 passed, 0 failed
