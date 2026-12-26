@@ -128,6 +128,50 @@ assert_contains "$out" "not a regular file" "a directory in a state file's place
 assert_eq "$(cat "$DATA/global.conf")" "LIMIT_KPS=5555" "the refusal left the other files alone"
 rmdir "$DATA/groups.conf"
 
+# A bundle is a file someone hands you. A marker with no fields after the name
+# is invisible to the list of announced names, and an extractor that trusts it
+# would write to whatever path it names, as root. Every one of these must be
+# refused whole, and nothing may appear outside the state directory.
+craft() {
+    # craft FILE MARKER-BLOCK (the block is one line, with \n for newlines)
+    python3 - "$1" "$2" <<'PY2'
+import sys, hashlib
+out, extra = sys.argv[1], sys.argv[2].replace("\\n", "\n")
+good = "LIMIT_KPS=2048\n"
+body = "SCGKEG-STATE 1\nmodule=scgkeg\nversion=v1.6.1\nversionCode=161001\nschema=1\n"
+body += "created=2026-12-26T00:00:00Z\nfiles=1\n"
+body += ">>>FILE global.conf 1 " + hashlib.sha256(good.encode()).hexdigest() + "\n"
+body += good + ">>>END global.conf\n"
+body += extra
+body += ">>>ENDSCGKEG\n"
+open(out, "w").write(body + ">>>SUM %s\n" % hashlib.sha256(body.encode()).hexdigest())
+PY2
+}
+
+ESCAPE="$TMP/escaped-by-bundle"
+rm -f "$ESCAPE"
+craft "$TMP/hidden-path.txt" '>>>FILE ../../escaped-by-bundle\nPWNED\n>>>END ../../escaped-by-bundle\n'
+out=$(run_script transfer.sh import "$TMP/hidden-path.txt" 2>&1)
+assert_contains "$out" "malformed" "a marker with no fields after the name is refused"
+[ -e "$ESCAPE" ] && fail "the bundle wrote a file outside the state directory" || pass "nothing was written outside the state directory"
+
+craft "$TMP/glob-name.txt" '>>>FILE *\nPWNED\n>>>END *\n'
+out=$(run_script transfer.sh import "$TMP/glob-name.txt" 2>&1)
+assert_contains "$out" "refusing the whole bundle" "a marker naming a glob is refused"
+
+craft "$TMP/mismatch.txt" '>>>FILE global.conf 1 x\nPWNED\n>>>END devices.conf\n'
+out=$(run_script transfer.sh import "$TMP/mismatch.txt" 2>&1)
+assert_contains "$out" "does not match" "a closing marker that names another file is refused"
+
+craft "$TMP/absolute.txt" '>>>FILE /tmp/absolute-write\nPWNED\n>>>END /tmp/absolute-write\n'
+out=$(run_script transfer.sh import "$TMP/absolute.txt" 2>&1)
+assert_contains "$out" "refusing the whole bundle" "a marker naming an absolute path is refused"
+[ -e /tmp/absolute-write ] && fail "an absolute path from a bundle was written" || pass "no absolute path from a bundle was written"
+
+# The ordinary bundle still imports after all that.
+out=$(run_script transfer.sh import "$BUNDLE" 2>&1)
+assert_contains "$out" "Imported" "a valid bundle still imports after the refusals"
+
 # Not a bundle at all.
 printf 'hello\n' > "$TMP/notabundle.txt"
 out=$(run_script transfer.sh import "$TMP/notabundle.txt" 2>&1)

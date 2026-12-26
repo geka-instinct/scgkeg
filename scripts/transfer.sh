@@ -296,33 +296,67 @@ bundle_import() {
         printf 'the bundle carries no state files\n'
         return 1
     fi
-
     work="$SCGKEG_RUN_DIR/import.$$"
     extract="$work/extract"
     rollback="$work/rollback"
     "$SCGKEG_RM" -rf "$work" 2>/dev/null || true
     "$SCGKEG_MKDIR" -p "$extract" "$rollback" || { printf 'transfer.sh: cannot create %s\n' "$work" >&2; return 1; }
 
-    # Nothing is written until every name and every checksum has passed: a
-    # bundle that is wrong at its last file must leave the device untouched,
-    # not half-imported.
-    for name in $names; do
-        portable_path "$name" >/dev/null || {
-            printf 'the bundle names a file this module does not keep (%s); refusing the whole bundle\n' "$name"
+    # The names are read from a file, never expanded: a name is data from an
+    # untrusted file, and word splitting or a glob would turn it into more
+    # names than the bundle announced.
+    printf '%s\n' "$names" > "$work/names" || { "$SCGKEG_RM" -rf "$work"; return 1; }
+
+    # Nothing is written until every name has passed. The check has to happen
+    # inside the extractor, not only over the list of names it announces: a
+    # marker line with no fields after the name is invisible to that list, and
+    # an extractor that trusts the marker would write to whatever path it
+    # names. A bundle is a file someone can hand you, so every marker is
+    # checked against the list of files this module keeps, and a marker that
+    # does not match is the end of the whole bundle.
+    allowed=" $(printf '%s' "$PORTABLE_FILES" | "$SCGKEG_TR" '\n' ' ') "
+    "$SCGKEG_AWK" -v dir="$extract" -v allowed="$allowed" '
+        function refuse(why) {
+            printf "transfer.sh: %s\n", why > "/dev/stderr"
+            bad = 1
+            exit 3
+        }
+        /^>>>FILE / {
+            if (NF != 4) refuse("a file marker in the bundle is malformed")
+            name = $2
+            if (name !~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/) refuse("a file name in the bundle is not a plain name: " name)
+            if (index(allowed, " " name " ") == 0) refuse("the bundle names a file this module does not keep (" name ")")
+            if (open != "") refuse("a file block in the bundle was not closed: " open)
+            open = name
+            next
+        }
+        /^>>>END / {
+            if (NF != 2 || $2 != open) refuse("a closing marker does not match the file it closes")
+            open = ""
+            next
+        }
+        /^>>>ENDSCGKEG$/ { open = ""; next }
+        /^>>>SUM / { open = ""; next }
+        open != "" { print > (dir "/" open) }
+        END { if (bad) exit 3 }
+    ' "$file" || { printf 'transfer.sh: cannot read the bundle; refusing the whole bundle\n' >&2; "$SCGKEG_RM" -rf "$work"; return 1; }
+
+    # Belt and braces: whatever is in the extract directory must be a name
+    # this module keeps, or the bundle goes back.
+    for extracted in "$extract"/*; do
+        [ -e "$extracted" ] || continue
+        case "${extracted##*/}" in
+            ''|*/*|*..*|*[!A-Za-z0-9._-]*) printf 'transfer.sh: refusing a bundle that extracted an unexpected name\n' >&2; "$SCGKEG_RM" -rf "$work"; return 1 ;;
+        esac
+        portable_path "${extracted##*/}" >/dev/null || {
+            printf 'transfer.sh: refusing a bundle that extracted an unexpected name (%s)\n' "${extracted##*/}" >&2
             "$SCGKEG_RM" -rf "$work"
             return 1
         }
     done
 
-    "$SCGKEG_AWK" -v dir="$extract" '
-        /^>>>FILE / { name = $2; next }
-        /^>>>END /   { name = ""; next }
-        /^>>>ENDSCGKEG$/ { name = ""; next }
-        /^>>>SUM /   { name = ""; next }
-        name != ""   { print > (dir "/" name) }
-    ' "$file" || { printf 'transfer.sh: cannot read the bundle\n' >&2; "$SCGKEG_RM" -rf "$work"; return 1; }
-
-    for name in $names; do
+    while IFS= read -r name; do
+        [ -n "$name" ] || continue
         want=$("$SCGKEG_SED" -n "s/^>>>FILE $name [0-9]* \([^ ]*\)$/\1/p" "$file" 2>/dev/null | "$SCGKEG_HEAD" -n 1)
         [ -f "$extract/$name" ] || { printf 'the bundle announces %s but does not carry it\n' "$name"; "$SCGKEG_RM" -rf "$work"; return 1; }
         if [ "$want" != "unavailable" ] && [ -n "$want" ]; then
@@ -333,27 +367,29 @@ bundle_import() {
                 return 1
             fi
         fi
-    done
+    done < "$work/names"
 
     # A target that is not a regular file (a directory left by a bad restore,
     # say) would swallow the replace; refuse before touching anything.
-    for name in $names; do
+    while IFS= read -r name; do
+        [ -n "$name" ] || continue
         path=$(portable_path "$name")
         if [ -e "$path" ] && [ ! -f "$path" ]; then
             printf '%s is not a regular file; refusing to replace it\n' "$path"
             "$SCGKEG_RM" -rf "$work"
             return 1
         fi
-    done
+    done < "$work/names"
 
     "$SCGKEG_MKDIR" -p "$SCGKEG_CONFIG_DIR" "$SCGKEG_DATA_DIR" 2>/dev/null || true
 
     # Keep a copy of what is about to be replaced, then take a database backup
     # as well, so the user has a restore point with or without this script.
-    for name in $names; do
+    while IFS= read -r name; do
+        [ -n "$name" ] || continue
         path=$(portable_path "$name")
         [ -f "$path" ] && "$SCGKEG_CP" -f "$path" "$rollback/$name" 2>/dev/null
-    done
+    done < "$work/names"
     "${SCGKEG_SH:-/system/bin/sh}" "$SCRIPT_DIR/database.sh" backup >/dev/null 2>&1 || \
         printf 'Warning: the usual database backup could not be written; the copy in %s is the restore point.\n' "$rollback"
 
@@ -361,7 +397,8 @@ bundle_import() {
     replaced=''
     created=''
     same=''
-    for name in $names; do
+    while IFS= read -r name; do
+        [ -n "$name" ] || continue
         path=$(portable_path "$name")
         if [ -f "$path" ] && "$SCGKEG_CMP" -s "$extract/$name" "$path" 2>/dev/null; then
             same="$same $name"
@@ -379,15 +416,16 @@ bundle_import() {
         else
             printf 'transfer.sh: could not write %s; putting back what was there\n' "$path"
             "$SCGKEG_RM" -f "$path.import.$$" 2>/dev/null || true
-            for back in $names; do
+            while IFS= read -r back; do
+                [ -n "$back" ] || continue
                 bpath=$(portable_path "$back")
                 [ -f "$rollback/$back" ] || continue
                 "$SCGKEG_CP" -f "$rollback/$back" "$bpath" 2>/dev/null || true
-            done
+            done < "$work/names"
             "$SCGKEG_RM" -rf "$work"
             return 1
         fi
-    done
+    done < "$work/names"
     "$SCGKEG_RM" -rf "$work"
 
     scgkeg_log "state bundle imported: $file changed=$changed"
