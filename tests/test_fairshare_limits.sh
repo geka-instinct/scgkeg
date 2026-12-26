@@ -75,7 +75,19 @@ old=$(( $(date -u '+%s') - 7200 ))
 printf 'ceiling=6000\ncount=2\nshare=3000\napplied_at=2026-01-01 00:00:00\nfailed=0\nheld=0\nowned= aa:bb:cc:dd:ee:01 aa:bb:cc:dd:ee:02\napplied_epoch=%s\n' "$old" > "$ST"
 printf '192.168.43.5|3000|1:101|wlan1|0\n192.168.43.6|3000|1:102|wlan1|0\n' > "$QDEV"
 status=$(run_fair status 2>&1)
-assert_contains "$status" "stale: applied 7200 s ago" "status calls an aged share stale on its own"
+# The age is measured with the wall clock, so the exact number moves: assert a
+# range, or a second of delay under load turns this into a flapping test.
+age=$(printf '%s\n' "$status" | sed -n 's/.*stale: applied \([0-9][0-9]*\) s ago.*/\1/p' | head -n 1)
+case "${age:-}" in
+    ''|*[!0-9]*) fail "status did not call an aged share stale on its own" ;;
+    *)
+        if [ "$age" -ge 7200 ] && [ "$age" -le 7300 ]; then
+            pass "status calls an aged share stale on its own (${age} s)"
+        else
+            fail "status reported an unexpected age for an aged share: ${age}"
+        fi
+        ;;
+esac
 : > "$ENGINE_LOG"
 run_fair tick >/dev/null 2>&1 || fail "tick failed on an aged share"
 assert_contains "$(cat "$ENGINE_LOG")" "apply-device" "tick re-applies a share that has aged out"

@@ -76,7 +76,11 @@ run_script fairshare.sh apply 1024 >/dev/null 2>&1 && fail "apply with no active
 } > "$DEV"
 run_script fairshare.sh apply 1 >/dev/null 2>&1 && fail "a share under 1 kbit/s was applied" || pass "a share under 1 kbit/s is refused"
 
-# (j) status notices when the device count moved on
+# (j) status notices when the device count moved on. The policy is set to the
+# ceiling being applied, so that "right after an apply" is a share in step with
+# the policy: otherwise the policy-change line fires and this case would be
+# asserting something else entirely.
+printf 'LIMIT_KPS=1024\n' > "$POL"
 run_script fairshare.sh apply 1024 >/dev/null 2>&1
 assert_not_contains "$(run_script fairshare.sh status 2>&1)" "stale" "status is not stale right after an apply"
 printf 'id1|192.168.43.5|aa:bb:cc:dd:ee:01|online|wlan1|-|-|1\n' > "$DEV"
@@ -99,6 +103,9 @@ write_fixtures
     printf 'id1|192.168.43.5|aa:bb:cc:dd:ee:01|online|wlan1|-|-|1\n'
     printf 'id2|192.168.43.6|aa:bb:cc:dd:ee:02|online|wlan1|-|-|1\n'
 } > "$DEV"
+# The policy has to agree with what is applied here, or "no change" is not a
+# no-change case: a tick that found a different policy would rightly re-divide.
+printf 'LIMIT_KPS=1024\n' > "$POL"
 run_script fairshare.sh apply 1024 >/dev/null 2>&1
 assert_eq "$(sed -n 's/^share=//p' "$STATE/data/fairshare.state")" "512" "the share is 512 with two devices"
 run_script fairshare.sh tick >/dev/null 2>&1

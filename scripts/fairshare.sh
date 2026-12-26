@@ -170,6 +170,7 @@ cmd_apply() {
     owned_list=""
     prev_share=$(state_field share)
     prev_owned=$(state_field owned)
+    prev_ceiling=$(state_field ceiling)
     while IFS='|' read -r mac ip iface; do
         [ -n "$ip" ] || continue
         target=$share
@@ -219,7 +220,15 @@ cmd_apply() {
         printf 'refused: none of the %s devices accepted the share, so nothing is recorded as applied\n' "$count" >&2
         return 1
     fi
-    state_write "$total" "$count" "$share" "$("$SCGKEG_DATE" -u '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" "$failed" "$held" "$owned_list" "$seen_list" applied || return 1
+    # The ceiling in the state is the one that fully reached the kernel. A pass
+    # that left a device refused does not get to record the new policy as
+    # applied: the change it was carrying would go with it, and the tick would
+    # have nothing left to compare against.
+    recorded_total=$total
+    if [ "$failed" -gt 0 ] && [ -n "$prev_ceiling" ]; then
+        recorded_total=$prev_ceiling
+    fi
+    state_write "$recorded_total" "$count" "$share" "$("$SCGKEG_DATE" -u '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" "$failed" "$held" "$owned_list" "$seen_list" applied || return 1
     if [ "$failed" -gt 0 ]; then
         scgkeg_warn "fairshare: $failed of $count devices did not accept the share"
         scgkeg_audit fairshare.partial "ceiling=$total devices=$count share=$share failed=$failed"
@@ -269,6 +278,16 @@ cmd_status() {
     if [ "$now" != "$(state_field count)" ]; then
         printf 'stale: the number of active devices changed, so the slices no longer match\n'
     fi
+    # A policy change is a stale share too, and the page has to say so before
+    # the next tick re-divides: until it does, the phones carry slices from a
+    # ceiling that no longer applies, and if the service is stopped they carry
+    # them indefinitely.
+    applied_ceiling=$(state_field ceiling)
+    current_ceiling=$(recorded_rate)
+    if [ -n "$current_ceiling" ] && [ -n "$applied_ceiling" ] && [ "$current_ceiling" != "$applied_ceiling" ]; then
+        printf 'stale: the policy changed since this share was applied (%s kbit/s applied, %s kbit/s now)\n' \
+            "$applied_ceiling" "$current_ceiling"
+    fi
     # The count is not the only way a share goes out of date: the same devices
     # an hour later are not the same situation, and the page has to say so.
     age=$(state_age_seconds)
@@ -312,6 +331,30 @@ cmd_tick() {
         return 0
     fi
     if [ "$now" = "$want" ]; then
+        # The policy can change with every device still here: a person raises or
+        # lowers the limit and the slices on the phones are computed from the
+        # number that no longer applies. Waiting for the share to age out would
+        # leave them there for up to the age limit, so the policy is compared
+        # the same way the device set is.
+        want_ceiling=$(state_field ceiling)
+        if [ -z "$want_ceiling" ]; then
+            # A state from before the ceiling was recorded says nothing about
+            # which policy its slices came from. Unknown is not the same as
+            # matching, so the policy in force is applied once.
+            why="the state records no applied ceiling, so the policy in force is applied once"
+        elif [ "$ceiling" != "$want_ceiling" ]; then
+            why="the policy changed from $want_ceiling to $ceiling kbit/s, re-applying"
+        else
+            why=""
+        fi
+        if [ -n "$why" ]; then
+            scgkeg_log "fairshare: $why"
+            cmd_apply "$ceiling" >/dev/null 2>&1 || {
+                scgkeg_log "WARNING: fairshare re-apply after a policy change failed"
+                return 0
+            }
+            return 0
+        fi
         # The count can be right while the devices behind it changed: one phone
         # leaves and another joins in the same pass, and the new one carries no
         # share. The set recorded with the share is what says whether the share

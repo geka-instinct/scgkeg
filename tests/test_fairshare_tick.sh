@@ -7,6 +7,10 @@
 # PROOF: fairshare-tick-keeps-the-last-ceiling-without-a-policy — with no policy in force the tick keeps the last recorded ceiling and says so, rather than dropping to no limit
 # PROOF: fairshare-tick-settles-a-held-pass — a pass where every device keeps its own lower limit is recorded, so the tick settles instead of re-firing the same held pass every cycle
 # PROOF: fairshare-status-held-is-not-a-share — a held pass reports that no share is in place instead of printing a slice no device is carrying
+# PROOF: fairshare-status-policy-change-is-stale — the status says the policy changed since the share was applied, before any tick has re-divided
+# PROOF: fairshare-tick-keeps-the-old-ceiling-after-a-partial-pass — a pass that left a device refused does not record the new policy as applied, so the change is still there to retry
+# PROOF: fairshare-tick-applies-once-with-no-recorded-ceiling — a state that records no applied ceiling is unknown, not matching, so the policy in force is applied once
+# PROOF: fairshare-tick-follows-the-policy — a policy change with the device set unchanged re-applies on the next tick instead of leaving the devices on a slice from the old ceiling until the share ages out
 # PROOF: fairshare-tick-follows-the-device-set — a swap that keeps the count the same still re-applies, because the devices are not the ones the share was written for
 set -u
 . "$(dirname "$0")/lib.sh"
@@ -58,6 +62,36 @@ after=$(applied_count)
 [ "$after" -gt "$before" ] && pass "the tick re-applied after a partial failure" \
     || fail "the tick skipped a partial failure: the refused device is still unlimited"
 assert_eq "$(state_value failed)" "0" "the retry cleared the failure once the engine accepted the share"
+
+# (g) a partial pass does not record the new policy as applied: the old ceiling
+# stays, so the change it was carrying is still there for the next tick
+engine
+printf '192.168.43.6' > "$TMP/refuse"
+printf 'LIMIT_KPS=1024\n' > "$POL"
+two_devices
+run_fair apply 1024 >/dev/null 2>&1
+assert_eq "$(state_value ceiling)" "1024" "the full pass recorded the 1024 ceiling"
+printf 'LIMIT_KPS=4096\n' > "$POL"
+run_fair apply 4096 >/dev/null 2>&1
+assert_eq "$(state_value ceiling)" "1024" "a partial pass did not record the new policy as applied"
+assert_eq "$(state_value failed)" "1" "the partial pass is recorded as unfinished"
+rm -f "$TMP/refuse"
+: > "$LOG"
+run_fair tick >/dev/null 2>&1
+assert_eq "$(state_value ceiling)" "4096" "the retry recorded the new ceiling once every device took it"
+assert_contains "$(cat "$LOG")" " 2048" "the retry divided the new ceiling (4096/2)"
+
+# (h) a state with no recorded ceiling is unknown, not matching: the policy in
+# force is applied once rather than assumed to be already in place
+engine
+printf 'LIMIT_KPS=4096\n' > "$POL"
+two_devices
+run_fair apply 4096 >/dev/null 2>&1
+grep -v '^ceiling=' "$ST" > "$ST.tmp" && mv "$ST.tmp" "$ST"
+: > "$LOG"
+run_fair tick >/dev/null 2>&1
+assert_contains "$(cat "$LOG")" " 2048" "the tick applied the policy in force when the state recorded no ceiling"
+assert_eq "$(state_value ceiling)" "4096" "the re-apply recorded the ceiling it used"
 
 # (b) a policy in force that disagrees with the recorded ceiling wins
 engine
@@ -124,6 +158,25 @@ case "$status_out" in
     *"share: 512 kbit/s"*) fail "the status printed a share that no device is carrying" ;;
     *) pass "the status does not print a slice nobody is on" ;;
 esac
+
+# (f) the policy changed and the devices did not: the next tick re-divides
+engine
+: > "$LOG"
+rm -f "$STATE/data/qos.devices"
+printf 'LIMIT_KPS=1024\n' > "$POL"
+two_devices
+run_fair apply 1024 >/dev/null 2>&1
+assert_eq "$(state_value ceiling)" "1024" "the share was applied under a 1024 ceiling"
+assert_eq "$(state_value share)" "512" "the slice is half the ceiling with two devices"
+# The share is fresh and the device set is untouched: only the policy moves.
+printf 'LIMIT_KPS=4096\n' > "$POL"
+status_out=$(run_fair status 2>&1)
+assert_contains "$status_out" "stale: the policy changed since this share was applied (1024 kbit/s applied, 4096 kbit/s now)" "the status says the policy changed before any tick re-divides"
+: > "$LOG"
+run_fair tick >/dev/null 2>&1
+assert_contains "$(cat "$LOG")" " 2048" "the tick re-divided the new ceiling (4096/2) on the same device set"
+assert_eq "$(state_value ceiling)" "4096" "the state records the ceiling that is now in force"
+assert_eq "$(state_value share)" "2048" "the recorded slice is the new one"
 
 # (c) the count can be right while the devices are different
 engine
