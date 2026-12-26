@@ -6,12 +6,28 @@
 
 - **An undo can no longer delete policy it never captured.** The undo point copied only the policy files that existed when it was taken, and the restore removed every policy file it had no copy of, so "this file did not exist then" and "this file was not captured" were the same thing. A change to the global limit could therefore delete a device's limit and report the undo as done. The point now carries a list of every policy file with whether it existed, the restore follows that list and nothing else, and a point from before the list is refused instead of guessed at. Three swallowed failures are now reported: a capture that fails leaves no point and says so, a point that cannot be promoted no longer turns a successful change into a reported failure but says the undo point is missing, and a reconcile that fails after a restore is a partial undo rather than a success. `tests/test_undo_files.sh` fails on the old code in 7 of its 11 assertions.
 
+- **A schedule pass no longer reports a policy change it did not make.** The tick applied the window's limits and then recorded the window as applied and wrote a start record, whatever the engine said, and the same in reverse when a window ended: a restore that failed still cleared the state and recorded an end. A window whose limit did not reach the kernel is now recorded as partly applied with the half that failed, the pass returns a failure, the audit trail says `schedule.partial`, and the next pass retries only that half. A window that ends without the policy coming back keeps its state so the next pass retries, and records `schedule.end-failed` instead of an end. The page shows the partly-applied line rather than "in force". Found in review, reproduced with an engine that always fails, and `tests/test_schedule_honesty.sh` fails on the old code (12 of its 18 assertions) and passes on this one.
+- **A report that cannot read the usage file says so.** The heaviest-devices report and the CSV export piped the read through sort and head, so the pipeline's status was the last command's and an unreadable file looked like a week with no usage. The read is now separated from the formatting, and a read that fails says the file could not be read rather than reporting an empty period.
+
 ### Added
 
 - **Undo is on the Bandwidth page.** A card shows the point the last change left behind: what it would take back, how old it is, and how long it stays usable. The button arms first and says "tap again to undo", because an undo is a state change; an expired point disables it instead of inviting a tap the engine would refuse. The card states the two limits a user needs before tapping: one change only, and it expires after 24 hours.
 
 - **Undo the last policy change.** `qos_engine.sh undo` puts back the rate policy that was in force immediately before the last successful change, then reconciles the kernel so the files and the kernel never disagree; `undo-info` says what the point would take back and how long it stays usable. One level only: a new change replaces the point, it expires after 24 hours (refused with the reason, never applied silently), and a successful undo consumes it. The copy is taken before the command runs and promoted only if the command succeeded, so a change that failed and rolled itself back never becomes an undo point. A partial restore keeps the point, names what did not come back and exits non-zero, so it can be retried. Undo is itself a state change and is recorded in the audit trail. Rate policy only: timers, quotas, groups and the portal keep their own records and are not covered by this first version.
 
+- **The heaviest devices are on the Traffic page.** A card lists them for the last 7 or 30 days with download, upload and dropped packets, read from the recorded per-device rows rather than from a live measurement, and saying so. Sizes are shown as the report already formatted them: reformatting a number the report rounded would be a second opinion nobody asked for.
+
+- **Reports over what was already recorded.** `reports.sh top [DAYS] [COUNT]` lists the heaviest devices over a window, `periods [DAYS]` compares the window with the one before it, and `csv [DAYS]` prints the same rows for a spreadsheet. Sizes are shown for a person (KiB, MiB, GiB) while the CSV keeps raw bytes, because a spreadsheet should not have to parse a unit. Days are UTC like every other boundary in the module, and the window is computed by calendar arithmetic rather than by asking `date` to subtract, since the date flags differ between toybox, busybox and GNU. Read-only: no sampling, no writes, and a fresh install gets a sentence saying there is nothing yet rather than an error.
+
+- **Schedules are on the Bandwidth page.** The card lists every window with its days, its hours and its limits, shows the local time beside the UTC window for reading only, says which window is in force and until when, and states the rule the group voted on: a manual change inside a window wins until the window ends, then the policy goes back to what it was before the window. Adding a window is one form; removing one arms first.
+
+- **The supervisor settles schedules every cycle.** The loop runs the schedule pass just before the QoS reconcile, for the same reason it expires timers there: a window that started or ended while the phone was off must be settled before the policy is reconciled against the kernel. The call is guarded by the script's presence, so a build without it skips it instead of failing the cycle, and the pass itself is silent when no window changes.
+
+- **A schedule now applies itself, and gives the policy back.** `schedule_tick.sh run` reads the window in force and moves the policy: it applies the window's limits when it starts, leaves a manual change inside the window alone (a person who just set a limit should not have it taken away a minute later), and when the window ends restores the policy that was in force before it started, not the schedule and not the manual value. The base is recorded when the window starts, the state file is 0600, and the start and end both write to the audit trail. A pass that changes nothing writes nothing, so running it every minute is quiet. `status` says what is applied and until when; `clear` drops the state without touching the policy.
+
+- **Schedules can say which window is in force.** `schedules.sh active [WHEN]` answers that question for a given moment (default: now), printing name, limits and end time for every enabled window that covers it. The weekday is computed from the date rather than from the device's `date` flags, because toybox, busybox and GNU disagree about them. Read-only: it writes nothing and applies nothing. Day numbers are 0=Sunday to 6=Saturday and are stated here, in the file header and in the tests.
+
+- **Schedules, as data first.** `schedules.sh` keeps named time windows with their own limits (`list`, `add`, `remove`, `enable`, `disable`, `show`, `validate`). One line per schedule with days, a start and end in UTC, a download and upload limit, and an enabled flag. Rates go through the same parser the rest of the module uses, the file is 0600 and written atomically, and every change is logged. What it refuses is the point: a duplicate name, a window that crosses midnight (splitting one rule into two needs a decision about which day owns the second half), a schedule with no limit at all, and a damaged line named by number. Nothing here touches a qdisc, class or filter: a schedule cannot change shaping until the engine reads it, which is a separate step.
 - **An audit trail, separate from the debug log.** Every command that changes state writes one line through `scgkeg_audit`: UTC time, who asked (`cli`, `webui`, `timer`, `schedule`, `groups`), a dotted action name and what it was applied to. The trail lives in its own file, is 0600, keeps one previous generation, and `audit.sh` reads it back (`show`, `history`, `count`, `since`, `source`). The debug log rotates away in a few thousand lines and answers "what did the engine do"; this answers "who changed this limit, and when" weeks later. Two properties are enforced by `tests/test_audit.sh`: every state-changing command in the module's dispatch tables carries a record, and a trail that cannot be written never fails the command it describes.
 
 - **The audit trail is readable from the WebUI.** A card on the Diagnostics page shows the last 50 records with time, who asked, what changed and the detail. It is read-only: it offers nothing that changes a limit, and the page says an empty trail means nothing has been recorded yet, not that nothing happened. `audit.sh` is in both allowlists (the bridge and the job runner) in the same commit, because the project's own test refuses an allowlisted script the page never calls.
@@ -32,8 +48,6 @@
 
 ## v1.6.1 (2026-12-25)
 
-### Fixed
-
 - **Portal trial status now reads back live state.** The Portal page and diagnostics distinguish armed, not armed and unknown from the live rules instead of trusting a stale trial file, show remaining trial time, and report unavailable counters as unavailable instead of zero.
 - **Portal trials have a fixed maximum end.** Reloading the registration page cannot extend a trial past its hard deadline, expired trials are cleaned up on any status read, and an invalid maximum-duration value falls back to the default.
 - **Trial counters say what they count.** The control counter is labelled as counting all devices on the interface, not only the trial device, and the doctor can warn when a trial's rule has disappeared.
@@ -44,8 +58,6 @@
 
 ## v1.6.0 (2026-12-24)
 
-### Added
-
 - **Five complete visual identities.** Legacy, Signal Console, Prism, Field Manual and Terminal Grid each provide their own visual language, selectable in Settings.
 
 - **Independent navigation choices.** Tabs, Rail, Lanes, Dock and Selector can be paired with any identity. Preferences are saved separately; new installs default to Legacy + Tabs.
@@ -54,21 +66,15 @@
 
 - **Desktop and overflow navigation.** Desktop Tabs, Rail and Selector retain their intended sidebar layout across identities. Lanes and Dock display logical-edge fade cues when tabs overflow without covering the active tab; RTL and 412px layouts remain in bounds.
 
-### Fixed
-
 - **Manual portal arming stays preview-only by default.** `portal.sh arm` follows the preview path unless `SCGKEG_PORTAL_TEST_FULL_GATE=1` is set.
 - **Portal rule-removal failures remain visible and retryable.** Failed deletes are reported and state is preserved for retry.
 - **Unreadable portal rule state is not treated as absence.** Teardown preserves state when iptables is missing or its rules cannot be read; preview teardown still works without iptables because it installs no gate.
 
 ## v1.5.2 (2026-12-24)
 
-### Improved
-
 - **A lighter WebUI when effects are reduced.** Reduced effects now disables backdrop sampling entirely (`backdrop-filter: none` on the header, glass and cards), not only blur; automatic light refresh skips a tick while a bridge call is in flight, so refreshes cannot overlap a running command; and a saved legacy "Full" choice is migrated once to Reduced, with any later explicit Full choice kept.
 
 - **Narrow screens at 412px.** The navigation becomes a three-column grid with wrapping labels and inner grids collapse to one column, so tabs and cards no longer overflow horizontally.
-
-### Fixed
 
 - **Diagnostic export redacts portal registration data.** Registration names and cookie IDs are scrubbed from the whole bundle as the last step, using literal replacement for the current registry plus in-place redaction of older log lines: deleted clients, renamed old names, one-character names, delimiter-shaped names (`) on `, `);`, `) cookie=`) and `cookie=` values are redacted in full; the portal log records registrations by MAC only. If the scrub fails, no bundle is written.
 
@@ -76,31 +82,21 @@
 
 ## v1.5.1 (2026-12-24)
 
-### Added
-
 - **Portal preview and guarded one-device trials.** The Portal page serves the registration page and shows registered and connected-but-unregistered clients. The default portal is non-blocking: it does not intercept client traffic. Seven trial methods can be tested on one selected device for two minutes, with rule read-back; full interception stays disabled until verified on a device.
 
 - **Per-device upload probe states.** Diagnostics distinguish `limiting`, `not-limiting`, `idle`, `reset` and `missing` for each capped device rather than presenting a per-device-only policy as a generic fault.
 
-### Improved
-
 - **A lighter, clearer WebUI.** The refreshed layout adds separate settings and page navigation, batches first paint from sixteen bridge reads to one root call, exposes the monthly quota cycle day (1–31), moves focus to the page heading on navigation, and clarifies Arabic and English upload/offload diagnostics.
-
-### Note
 
 - The WebUI and versionCode test suites and package build pass locally. No device test was run; the full portal interception path remains disabled.
 
 ## v1.5.0 (2026-12-09)
-
-### Added
 
 - **A new WebUI, rebuilt from scratch.** The page is a translation layer over the same scripts the shell commands call, so a value shown here is a value the module printed. It adds a display page with language, theme (dark, light, AMOLED) and a reduced-effects switch, all kept in the app's browser storage and touching no module setting; a tab bar that does not reflow when a label changes length; a per-device page built from one shared record, with the device's policy, kernel state, quota and traffic in one place, kept when the row is re-read; quota actions (apply, grant, clear) run through the allowlisted `webui_job.sh` path; a reads card that surfaces the state commands the scripts already had; maintenance entries that print the exact command with a copy button instead of running it; and the raw command output folded into Diagnostics.
 
 - **Words the scripts print are translated, identifiers are not.** Enum values that are words (`generic`, `permissive`, kernel verdicts) go through the dictionary; identifiers and tokens (`MAC`, `KernelSU`, `tc`, `htb`, device names, rates) stay verbatim, and an unknown word shows raw rather than being guessed. Text is never used as logic: state codes are compared and translated only at render, so a translated label cannot change a decision.
 
 - **Fail open now sits behind a dialog that has to be read.** The button no longer performs the action on one tap; the dialog says what stops being enforced until a policy is applied again.
-
-### Fixed
 
 - **A monthly quota total can no longer read low because its oldest day was pruned.** `quotas.sh` sums a device's per-device daily rows over the quota's window, and the longest window is a monthly one: cycle day 1 through the 31st is 31 days. `analytics.sh` pruned those rows at 30 days, so for a monthly quota with an early cycle day the first day of the window was already gone and the usage figure came out short with nothing to indicate it. Retention is now 62 days, which covers the current window and the previous month (the V2-C target in `docs/ARCHITECTURE.md`). `tests/test_analytics.sh` fails if retention ever drops below the longest monthly window again, and asserts by behaviour that a row 31 days old survives `prune`.
 
@@ -114,13 +110,9 @@
 
 - **Arabic copy reads as Arabic.** Tab labels and headings that were literal translations are replaced (حركة البيانات for traffic, المظهر for display, البيانات الخام for raw, السرعة for rate, النتيجة for a verdict), the raw output no longer claims a server that does not exist, and the whole interface speaks in one register instead of half formal and half colloquial.
 
-### Note
-
 - The interface is tested by the node harnesses, the shell suites and 412px renders in both languages. It has not been tested on a phone.
 
 ## v1.4.4 (2026-12-08)
-
-### Fixed
 
 - **A rollback restores a device's IPv6 download filters, and a restore that cannot put one back says so instead of reporting success (#42, PR #49).** `qos.devices.v6` was not in the rollback snapshot at all, and the download live-check compared only the IPv4 class, so a rollback had no record of a device's v6 download filters, could not verify them, could not restore them, and a restore that lost one still read `restore_ok=1`. The snapshot and the restore now carry `qos.devices.v6`; the live-check reads the v6 addresses recorded for each device slot (class + interface) and requires each filter in the kernel; a missing one makes the restore partial, and the partial list names the device and the direction, e.g. `192.168.43.5(download,v6)`. The want-list now also comes from the live MAC-to-IPv6 table, so an absent or empty record section is unknown coverage rather than full: a device with a v6 address but no recorded v6 state is partial, while a device with no v6 address at all stays full because there is nothing to cover. The doctor words a lost v6 download filter with its own line instead of the generic "could not restore everything". Tests: M23, M33 and M34 in `tests/test_rollback.sh` (M33 and M34 fail before the fix; 265 assertions). Simulation only, not verified on hardware.
 
@@ -131,8 +123,6 @@
 - **A rollback restores the device's IPv6 upload siblings, and a snapshot row that says ABSENT is never applied as an address (M22, PR #39).** The snapshot carried `qos.devices.up.v6` but the restore list did not, and the restore tested only the IPv4 node, so a device whose v6 node was missing read as "already restored": the live-check then failed, the rollback took the fail-open path and cleared the cap while `qos.devices.up` still recorded 128. The v6 record file is now restored with the rest of the policy, and the restore matches the recorded policy with `device_up_matches` (the IPv4 node plus one node per recorded v6 address), so a missing v6 sibling is reinstalled instead of being read as a match. Two silent failures are written down here rather than fixed: a device with no v6 filter has its limit applied to IPv4 only and nothing tells the user, and a failed per-device apply clears the v6 filters together with the v4 rules. Separately, the row loops read snapshot sections raw, so the literal `ABSENT` was applied as a device address (`per-device IPv4 address required: ABSENT`) and failed the live-check for a section that simply had no rows; `qos_snapshot_rows` drops it. Tests: M22 in `tests/test_rollback.sh` (152 assertions) - with the engine reverted it fails 5, including "fail open to no-limit".
 
 - **The diagnostic bundle no longer carries an always-missing "analytics log" section.** No code ever wrote `analytics.log`: the analytics data lives in `analytics.daily` / `analytics.devices` and is already exported via `analytics.sh status` and the data-file dump.
-
-### Note
 
 - The three rollback bullets above (PR #39) were listed under v1.4.3 in this
   file before this release, but v1.4.3 was tagged before PR #39 merged, so
@@ -152,8 +142,6 @@
   the day of the upgrade: a daily quota resets once at UTC midnight, which
   is 02:00 local on a UTC+2 phone, instead of at local midnight. Weekly and
   monthly periods start at 00:00 UTC. Not verified on hardware.
-
-### Fixed
 
 - **A per-device upload cap now gets a state report instead of a permanent "inconclusive" (audit 3.2).** With only per-device upload caps and no global limit, the probe measured the global pref, found no node there and wrote `inconclusive: no upload police at pref 999` — a fault-shaped sentence about a healthy setup, repeated forever, with nothing said about the cap the user actually set. A per-device cap cannot have a fraction: interface RX is every client's upload, and the device's own `Sent` compared to itself is 100% by construction. So the probe now reads each device's own police over the window and records a state in `data/offload.probe.devices` (`addr|prio|kbps|bytes|pkts|dropped|state|ts`): `limiting` when packets dropped, `not-limiting` when traffic moved with no drops, `idle` when nothing moved, `reset` when counters went backwards, `missing` when the recorded node is absent. Status and doctor show the state per device, and only `missing` is reported as a fault; `idle` says plainly that there is nothing to judge yet. The decision, with the reasoning and what is deliberately not claimed, is in `docs/DECISION-per-device-probe.md`. Tests: the three states, the missing-node case, `show` in device mode and the auto throttle (fresh state not re-probed, stale state re-probed) in `tests/test_probe.sh` (147 assertions), and the status and doctor wording, reachable with no `offload.probe` present, in `tests/test_honesty.sh` (50). The `limiting` state uses the same rule as the global verdict (10 dropped packets and 5 percent of the seen packets), so the two reports cannot disagree by construction. Simulation only.
 - **One implementation of the probe signature (audit 3.4).** `probe_signature` in `scripts/datapath_probe.sh` and `scgkeg_probe_signature` in `scripts/common.sh` were two copies of the same computation, with a comment asking them to stay identical. They had already diverged in shape: the common copy derived the police pref from `data/offload.pref` and ignored any pref its caller had measured, while the probe used the pref it actually probed. The doctor and the status line compare their own computation against the signature recorded in `data/offload.probe`, so a probe against an explicit pref could make a fresh verdict read as stale, or a changed policy read as current. The common helper is now the only implementation and takes the measured pref as an optional second argument; the probe's `probe_signature` delegates to it, so the recorded and the compared strings cannot drift. Tests: `tests/test_probe.sh` asserts the recorded signature equals what the shared helper computes, and that the helper honours the probed pref (123 assertions).
@@ -196,8 +184,6 @@ and a new section 9 in `tests/webui_bridge_test.mjs` (16 assertions).
 
 ## v1.4.2 (2026-12-06)
 
-### Added
-
 - **WebUI bridge normalisation (C-C9): the WebUI now works across root managers, not just KernelSU.** `normalizeExecResult()` in `webroot/js/api.js` maps every exec return shape to the KernelSU shape before any parsing: KernelSU `{errno, stdout, stderr}` passes through, APatch/MMRL `{out, err, code}` is mapped, and a bare stdout string (older ReSukiSU/APatch) becomes `{stdout, errno: 0}`. A runtime probe on first load (cached for the session) detects the return shape, verifies the callback form's argument order and errno convention with `(echo scgkeg; exit 3)` (a wrong-order bridge is untrusted, never silently used), and verifies the sync exit marker on the probe call too — a missing marker means "unknown bridge", never success (errno no longer defaults to 0 on a failed parse). An unverifiable bridge is refused loudly with the observed shape named; the shell/CLI keeps working. The dashboard now reports which manager/bridge was found (KernelSU / APatch / Magisk / inferred / unknown) instead of just "WebUI unavailable", the service-log tail reads the resolved state root (`/data/adb/ksu|ap|magisk/scgkeg`) instead of the hardcoded KernelSU path, per-command timeouts replace the fixed 60 s (doctor 120 s, diagnostics 180 s, proof = measurement + 30 s) with a "still running" state instead of an error that implies failure, refresh timestamps render in UTC, and `startDetached()` starts allowlisted scripts detached with `setsid` (the bridge's temporary root shell is destroyed on return, so a naive `cmd &` dies with it) with output persisted under the state root — the primitive PR #4's job runner will use at rebase time. Behaviour on the reference device (KernelSU) is unchanged: the probe selects the callback form there, as before. Tests: `tests/test_webui_bridge.sh` + `tests/webui_bridge_test.mjs` (node harness, 57 assertions) cover every return shape, the wrong-order and truncated-marker fixtures, the timeout path, the setsid start and the per-manager state roots.
 
 - **Upload capability probe (U1 — Phase 1, Universal Discovery Engine).**
@@ -224,7 +210,6 @@ and a new section 9 in `tests/webui_bridge_test.mjs` (16 assertions).
   whenever a download ran. Caveat: on devices with hardware offload the
   RX counter may not count offloaded bytes, so the probe can still be
   inconclusive there; an independent reference is a future improvement.
-### Tests
 
 - **Test mocks now model more than one device (mock diversification).**
   The suite used to model exactly one fictional device (Android 14 /
@@ -252,7 +237,6 @@ and a new section 9 in `tests/webui_bridge_test.mjs` (16 assertions).
   IPA line only with the reference dmesg, and the diag bundle records
   the reference model/kernel instead of "Pixel Test". No module
   behaviour changed: mocks, fixtures and tests only.
-### Added
 
 - **Runtime environment detection (`scripts/discovery.sh`).** A
   detection-only library that measures the device once — Android SDK and
@@ -267,7 +251,6 @@ and a new section 9 in `tests/webui_bridge_test.mjs` (16 assertions).
   `uname`/`getprop`; the diagnostic bundle includes `data/environment`
   through its existing data-directory dump. No Repeated Apply ×10: no QoS
   path is touched.
-### Changed
 
 - **Tool resolution is now complete (S-30).** `tr`, `head`, `ls`, `cp`,
   `uname`, `getprop`, `dmesg`, `logcat` and `settings` are resolved through
@@ -290,7 +273,6 @@ and a new section 9 in `tests/webui_bridge_test.mjs` (16 assertions).
   bundle also probes `/storage/emulated/0/Download` when `/sdcard` is
   absent. No behaviour change on the reference device: every resolved
   tool behaves identically where it already worked.
-### Added
 
 - **Connection protection & automatic rollback (V2-N4).** Every
   user- or timer-initiated apply now snapshots the policy in force
@@ -330,8 +312,6 @@ and a new section 9 in `tests/webui_bridge_test.mjs` (16 assertions).
   WebUI API exposes it (`api.emergencyCleanup()`); the dashboard button
   waits for PR #4's async job runner.
 
-### Changed
-
 - If restoring the previous policy itself fails verification, the
   fallback is fail open to no-limit, loudly (owned rules cleared and
   verified gone, ERROR log + `qos.error`, policy files keep describing
@@ -340,8 +320,6 @@ and a new section 9 in `tests/webui_bridge_test.mjs` (16 assertions).
   user's explicit call.
 - `hotspot.sh` gains a `gateway` subcommand (the upstream gateway, for
   the connectivity test).
-
-### Tests
 
 - New `tests/test_rollback.sh` (mock tests M0–M13): a successful apply
   does not roll back; kernel-verification failure restores the previous
@@ -370,7 +348,6 @@ and a new section 9 in `tests/webui_bridge_test.mjs` (16 assertions).
   the phone has, whether an upstream outage leaves a good policy in
   place, and whether emergency cleanup leaves the hotspot usable all
   still need the on-device checks (D-1–D-9 in the feasibility review).
-### Added
 
 - **Weekly per-device history (`analytics.sh history devices-weekly [mac]`, V2-C).**
   Aggregates the retained per-device daily rows (`data/analytics.devices`,
@@ -392,8 +369,6 @@ and a new section 9 in `tests/webui_bridge_test.mjs` (16 assertions).
   bytes, an impossible day such as Feb 30) are skipped, never counted.
   Merges after PR #5 (V2-A). On-device verification is pending (device
   testing is paused).
-
-### Changed
 
 - *All timestamps are UTC; all day boundaries are UTC (C-C12).** Log lines
     (`scgkeg_log`, the lifecycle scripts' `log()`, the timer expiry log) now
@@ -431,8 +406,6 @@ and a new section 9 in `tests/webui_bridge_test.mjs` (16 assertions).
   per-device-only). On-device verification is still pending.
 
 ## v1.4.1 (2026-12-05)
-
-### Added
 
 - **Daily quotas per device (V2-B, download-first).** A quota is MAC-keyed
   (`data/quotas.conf`, registered in `database.sh` — the `devices.conf`
@@ -496,8 +469,6 @@ and a new section 9 in `tests/webui_bridge_test.mjs` (16 assertions).
   `timers.sh tick()` also reads `timers.conf` with five variables and its
   `store()` writes five-field records — it needs the same sixth-field
   treatment when it rebases onto this change (or vice versa).
-
-### Fixed
 
 - **`reconcile()` now repairs per-device upload filters.** It used to
   repair per-device download policies only, so a driver reset or another
@@ -620,8 +591,6 @@ and a new section 9 in `tests/webui_bridge_test.mjs` (16 assertions).
   100 ms). On-device verification is pending (device testing is paused).
 ## v1.4.0
 
-### Added
-
 - **"Limit lost" events (V2-K).** When the supervisor's reconcile finds a
   saved limit missing from the kernel — a root qdisc gone or replaced, a
   device class/filter dropped, an upload police filter gone — and repairs
@@ -638,7 +607,6 @@ and a new section 9 in `tests/webui_bridge_test.mjs` (16 assertions).
   bundle includes the events file as its own section. A dismiss action in
   the WebUI is a follow-up for after the WebUI responsiveness work (PR #4)
   merges. On-device verification is pending (device testing is paused).
-### Fixed
 
 - **The diagnostic bundle now includes the supervisor log (`log/service.log`).**
   The bundle's "service log" section actually dumped the module log
@@ -654,7 +622,6 @@ and a new section 9 in `tests/webui_bridge_test.mjs` (16 assertions).
   where `SCGKEG_LOG_FILE` already is `service.log`, it is included once
   instead of twice. A missing `service.log` is reported as `(missing)`,
   like any other absent log.
-### Added
 
 - **Doctor checks file modes, and boot repairs them (V2-I).** The connector
   stripped the exec bit from `diag_export.sh` (found at 644 on device
@@ -678,7 +645,6 @@ and a new section 9 in `tests/webui_bridge_test.mjs` (16 assertions).
   `database.sh` now also chmods 0600 on the write paths that did not
   (`delete`, `repair`, the schema rewrite in `migrate`), so the 0600 the
   doctor enforces holds on every write, not just on `set`.
-### Fixed
 
 - **The offload guard now says why it failed.** Diagnostic `scgkeg-diag-20261204-114309` showed one bare warning — "could not disable tethering hardware offload" — with no way to tell whether the `settings` read, the write or the read-back had failed: both commands discarded their output. `offload.sh ensure` now captures the `settings get`/`put` exit status and output, and the warning carries the observed value, the put result and the read-back result; the success line records the observed value too, and `data/offload.changed` records the value that was set (the diag had no change record at all).
 - **The guard is re-asserted on every supervisor cycle.** The IPA offload path switches on when the hotspot starts, before any limit is applied — so a restart could leave the setting lost while limits still exist, and the guard only ran after an apply/remove. `qos_engine.sh reconcile` now re-asserts the guard; `ensure` is silent while the setting is already 1, so this adds no log lines to a healthy cycle.
@@ -731,8 +697,6 @@ and a new section 9 in `tests/webui_bridge_test.mjs` (16 assertions).
   when they were last seen, and the status count is one row per MAC (the
   IPv4 row wins; a global IPv6 row is kept only when the MAC has no IPv4
   row). The snapshot file itself is unchanged.
-
-### Added
 
 - **Per-device manufacturer and model line.** Each device row now shows
   the vendor from the MAC OUI (`scripts/oui.txt`, 974 prefixes from the
@@ -794,8 +758,6 @@ and a new section 9 in `tests/webui_bridge_test.mjs` (16 assertions).
     commands later.
     
 ## v1.3.5 — duplicate u32 nodes, timer previous, update.json automation
-
-### Fixed
 
 - **Re-applying a limit no longer stacks duplicate u32 filter nodes.**
   Diagnostic `scgkeg-diag-20261204-094003` showed THREE pref-999 ingress
@@ -873,8 +835,6 @@ and a new section 9 in `tests/webui_bridge_test.mjs` (16 assertions).
 
 ## v1.3.4 — ingress policing uses the `ingress` selector on a shared clsact hook
 
-### Fixed
-
 - **Upload limits install on Android's shared clsact hook.** Every ingress
   filter command used `parent ffff:`, the parent for a plain ingress qdisc,
   and the kernel rejected it with `RTNETLINK answers: Invalid argument` on
@@ -907,10 +867,6 @@ and a new section 9 in `tests/webui_bridge_test.mjs` (16 assertions).
   touches a filter that is already there. The diagnostic bundle's ingress
   section likewise reads `tc filter show dev IF ingress` instead of
   `parent ffff:`, which showed nothing on clsact.
-
-### Known limitations
-
-- Per-device upload matching (`match ip src /32`) and rate enforcement
   under real upload load are still unproven on the device: only the
   catch-all match and the install path were verified. The timer restore
   for upload limits is likewise only proven for download limits so far.
@@ -919,8 +875,6 @@ and a new section 9 in `tests/webui_bridge_test.mjs` (16 assertions).
   this release is the check for it.
 
 ## v1.3.3-mv1 — timers lock, soft-block burst, HTB quantum, honest offload, IPv6 warning, efficiency
-
-### Fixed
 
 - **Timers take the state lock.** `timers.sh` took no lock while
   `qos_engine.sh` did, so a timed limit and a manual change could
@@ -1024,8 +978,6 @@ and a new section 9 in `tests/webui_bridge_test.mjs` (16 assertions).
   `iface_from_state()` call. No timings are claimed: the saving is one
   `ip route` / one detect per process instead of one per lookup.
 
-### Tests
-
 - New coverage: the timers lock (released, refuses while held, `list`
   does not block, an inherited lock does not deadlock); the burst floor
   at 1/100/256 kbit/s; r2q/quantum arithmetic (quantum inside the
@@ -1043,8 +995,6 @@ and a new section 9 in `tests/webui_bridge_test.mjs` (16 assertions).
 - CI (ShellCheck + all `tests/test_*.sh` + module zip build) runs on the
   pull request.
 
-### Still open / needs a real device (Xiaomi 2209116AG)
-
 - **Offload restart:** that the kernel accepts the setting and that a
   hotspot restart makes the Measure verdict hold after an IPA line.
 - **IPv6:** full per-device IPv6 shaping needs a `tc` mock that models
@@ -1059,8 +1009,6 @@ and a new section 9 in `tests/webui_bridge_test.mjs` (16 assertions).
   service loop (timer tick vs. a WebUI change in the same second).
 
 ## v1.3.2 — doctor that validates, smaller fixes from the v1.3.0 review
-
-### Fixed
 
 - **Doctor** now warns when a recorded limit sits on an address no connected
   client uses, shows today's ERROR lines from the log (a later success clears
@@ -1086,8 +1034,6 @@ timers.sh need a real-device test before they are touched.
 
 ## v1.3.1 — limit follows the device across a new hotspot subnet
 
-### Fixed
-
 - **A limit set before v1.3.0 stayed on an address nobody used.** Android gave
   the hotspot a new subnet (10.69.228.x became 10.28.208.x), the limited device
   got a new address, and the old limit matched nothing, so the device ran at full
@@ -1100,8 +1046,6 @@ timers.sh need a real-device test before they are touched.
   separators are now quoted. Same fix in analytics.
 
 ## v1.3.0 — timers, soft-block, limits that follow the device
-
-### Added
 
 - **Timed limits** (`scripts/timers.sh`, WebUI "For" field). A global or
   per-device limit can carry a duration (`90s`, `15m`, `2h`, `1d`; a bare
@@ -1140,15 +1084,11 @@ timers.sh need a real-device test before they are touched.
   short proof.
 - The device list has a `TIMER` column (remaining time, computed when read).
 
-### Fixed
-
 - **Changing the limit of a device that already had one failed.** The stored
   class id (`1:100`) was prefixed a second time (`1:1:100`), which tc rejects.
   The same class is now reused. Found by the new timer tests.
 
 ## v1.2.6 — per-device limits on their own, honest status, no interface input
-
-### Added
 
 - **A device limit without a global limit.** The first per-device limit builds
   the htb tree itself, with a 1 Gbit/s ceiling, so every device without a limit
@@ -1157,8 +1097,6 @@ timers.sh need a real-device test before they are touched.
   global limit goes back to `devices-only` while device limits exist. Removing
   the last device limit, or "Clear all device limits", removes the tree and its
   ownership record. A foreign root qdisc is still refused.
-
-### Fixed
 
 - **Dashboard "Mode" and "Root qdisc" told different stories.** Mode was read
   from the saved policy, so it said `global-htb` while the root was `mq`. Mode
@@ -1188,8 +1126,6 @@ as upstream, 2 neighbours seen) but the limit never reached wlan2: the log said
 applied: iface=wlan0". wlan2 stayed on its `mq` root and wlan0 got the htb
 back.
 
-### Fixed
-
 - **Shell variable clobbering in `qos_engine.sh`.** The functions shared global
   names such as `iface`, `kbps` and `rate`. `is_owned_root "$previous"` set
   `iface` to the previous interface, so the apply that followed ran on the old
@@ -1210,8 +1146,6 @@ Not verified on a phone. 238 checks pass on a Linux host with mocks.
 Found in a v1.2.3 diagnostic bundle from the same Xiaomi 2209116AG. The module
 shaped `wlan0` (the phone's own Wi-Fi station, 192.168.1.x) and not `wlan2`
 (the access point, `iw` type AP), and the doctor still reported OK.
-
-### Fixed
 
 - **Upstream detection.** On this phone `ip route show default` ignores the
   selector and prints the whole main table, which has no default route. The
@@ -1246,8 +1180,6 @@ address order, trusted its own record over the live kernel state, and checked
 manual setting: the interface, the clients, the tool paths and the rates are
 all worked out by the scripts. `iface=` in `settings.conf` still exists as an
 optional override and is never required.
-
-### Fixed
 
 - **Interface chosen by evidence.** Each candidate is scored: kernel link type
   `AP` (`iw`), a hostapd control socket, and associated stations. The router is
@@ -1286,8 +1218,6 @@ optional override and is never required.
   no `innerHTML` is left.
 - **CI** ShellCheck no longer ends in `|| true` and also covers `tests/*.sh`.
 
-### Tests
-
 The `tc` mock now prints hex u32 matches, the `parent` field, `-p` pretty mode
 and optional `!!!Deficit` noise, and an `iw` mock was added. 220 checks pass.
 They run on a Linux host with mocks; nothing here is verified on a phone.
@@ -1298,8 +1228,6 @@ Everything here comes from one diagnostic bundle exported on a rooted Xiaomi
 2209116AG (Android 17, KernelSU). On that phone the module reported success
 while nothing was being shaped, so this release is about the gap between
 "the command ran" and "the limit is real".
-
-### Fixed
 
 - **`ip is missing or not executable: ip`.** Command lookup returned a bare
   BusyBox applet name (`ip`), and the availability check tested it with
@@ -1337,16 +1265,12 @@ while nothing was being shaped, so this release is about the gap between
   events. The summary is now written only when the interface or the client
   count changes, and the device database line only when the records change.
 
-### Tests
-
 184 assertions, up from 163. New coverage: a bare command name still counts as
 available, `mq` and `clsact` as they appear on Android, the station-vs-AP
 selection when the main table has no default route, a broken counter not
 poisoning analytics, and settings read from the config directory.
 
 ## v1.2.1 — diagnostic bundle export and WebUI refresh
-
-### Added
 
 - **One-tap diagnostic export.** `scripts/diag_export.sh` collects everything
   needed to diagnose a problem into a single plain-text file and prints its
@@ -1373,8 +1297,6 @@ poisoning analytics, and settings read from the config directory.
   change you just applied) stamps a "Updated HH:MM:SS" line next to it, so the
   page always says how old what you are looking at is.
 
-### Notes
-
 - The bundle contains the **IP and MAC addresses of hotspot clients**, interface
   names and kernel state. That is deliberate: it is meant to be sent for
   diagnosis. Review it before sharing it with anyone you do not trust.
@@ -1388,8 +1310,6 @@ poisoning analytics, and settings read from the config directory.
 
 There was no v1.1.1: v1.1.0 was the last published version and this release
 takes the next number.
-
-### Added
 
 - **Upload limits.** Download shaping is egress on the hotspot interface; a
   connected device's upload arrives on that interface's ingress, where the
@@ -1414,8 +1334,6 @@ takes the next number.
 - `doctor.sh` reports `tc-ingress` separately from `tc-htb`, so a device that
   can shape but not police says so.
 
-### Fixed
-
 - **Module root no longer depends on the working directory.** `common.sh` used
   `${PWD}` when a caller did not set `SCGKEG_ROOT`; a service started by the
   kernel can run with `PWD=/`, which would have resolved every path wrongly. It
@@ -1428,8 +1346,6 @@ takes the next number.
 - **WebUI builds DOM instead of interpolating HTML.** The last remaining
   `innerHTML` assignments that carried data (an error message and the service
   status dot) are now built with `createElement`/`textContent`.
-
-### Tests
 
 - 121 assertions, all passing: rate parsing, hotspot detection, the QoS
   hierarchy, ingress policing, analytics aggregation, storage, portability and
@@ -1479,8 +1395,6 @@ takes the next number.
 - Duplicate `module/` copies of the boot scripts, empty `docs/Vv`,
   `webroot/js/00` and a leftover "greet" workflow are gone.
 
-### Added
-
 - `scripts/doctor.sh` (+ `action.sh`): one-command on-device diagnostic for
   root, tc kind, htb support, interface, ownership and saved state.
 - `qos_engine.sh capabilities`: machine-readable capability report.
@@ -1492,8 +1406,6 @@ takes the next number.
 - `build.sh` producing a correctly-rooted flashable zip with a SHA-256.
 - CI: syntax check, ShellCheck, tests, artifact upload, release on tag.
 - Off-device test suite (86 assertions) with mocked `ip`/`tc`/`id`.
-
-### Known limitations
 
 - Per-device shaping needs iproute2 `tc`; BusyBox `tc` cannot do htb/u32.
 - Per-device limits match IPv4 destinations only.

@@ -45,8 +45,12 @@ Device: unknown (no device record supplied)
 | `proof-ledger-in-sync` | `test_proof_ledger` | the committed ledger is checked against what the tests declare | 25 passed, 0 failed |
 | `quota-warn-thresholds` | `test_quotas` | 80/90/100% warnings are recorded once each | 117 passed, 0 failed |
 | `quota-grant` | `test_quotas` | an extra quota can be granted and is counted | 117 passed, 0 failed |
+| `reports-empty-is-not-failure` | `test_reports` | an empty report and an unreadable usage file are different answers: the first says there is no usage, the second fails with a reason | 18 passed, 0 failed |
 | `rollback-auto` | `test_rollback` | a failed apply or connectivity test restores the previous policy and logs why | 265 passed, 0 failed |
 | `external-rules-safe` | `test_rollback` | only SCGKEG's own rules are removed | 265 passed, 0 failed |
+| `schedule-failed-apply-reported` | `test_schedule_honesty` | a window whose limit did not apply returns non-zero, names the half that failed, and is not recorded as applied | 18 passed, 0 failed |
+| `schedule-failed-half-retried` | `test_schedule_honesty` | the next pass retries after a failed window and clears the failure mark only after the engine accepts it | 18 passed, 0 failed |
+| `schedule-failed-restore-kept` | `test_schedule_honesty` | a window that ends without the policy coming back keeps its state for the next pass and is not recorded as ended | 18 passed, 0 failed |
 | `undo-carries-its-files` | `test_undo_files` | an undo point records the policy files it captured with whether each existed, and a restore touches only the files it names | 11 passed, 0 failed |
 | `undo-old-point-refused` | `test_undo_files` | a point taken before that list existed is refused with a reason and changes no file | 11 passed, 0 failed |
 
@@ -81,6 +85,8 @@ These are asserted by nothing here and need a real device:
 - `test_probe` declares no claim
 - `test_qos` declares no claim
 - `test_rate` declares no claim
+- `test_schedule_tick` declares no claim
+- `test_schedules` declares no claim
 - `test_supervisor` declares no claim
 - `test_timebase` declares no claim
 - `test_timers` declares no claim
@@ -93,6 +99,8 @@ These are asserted by nothing here and need a real device:
 - `test_webui_groups` declares no claim
 - `test_webui_i18n` declares no claim
 - `test_webui_job` declares no claim
+- `test_webui_reports` declares no claim
+- `test_webui_schedules` declares no claim
 - `test_webui_status` declares no claim
 - `test_webui_undo` declares no claim
 
@@ -108,6 +116,8 @@ result: test_ipv6|132 passed, 0 failed
 result: test_portal|399 passed, 0 failed
 result: test_proof_ledger|25 passed, 0 failed
 result: test_quotas|117 passed, 0 failed
+result: test_reports|18 passed, 0 failed
 result: test_rollback|265 passed, 0 failed
+result: test_schedule_honesty|18 passed, 0 failed
 result: test_undo_files|11 passed, 0 failed
 ```

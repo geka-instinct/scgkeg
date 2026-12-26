@@ -146,6 +146,26 @@
       </div>
       <p class="hint" data-i18n="undo.afterHint">Undo puts the previous rate policy back and reconciles the kernel to it. It is recorded in the audit trail.</p>
     </div>
+    <div class="card spaced">
+      <h2 data-i18n="sched.title">Schedules</h2>
+      <p class="hint" data-i18n="sched.hint">Named windows with their own limits. Days are 0 for Sunday to 6 for Saturday, and times are UTC; the local time is shown beside them for reading only.</p>
+      <div id="schedNow" class="age" data-i18n="sched.none">No window is in force right now.</div>
+      <div class="scroll">
+        <table>
+          <thead><tr><th data-i18n="sched.col.name">Name</th><th data-i18n="sched.col.days">Days</th><th data-i18n="sched.col.window">Window (UTC)</th><th data-i18n="sched.col.down">Down</th><th data-i18n="sched.col.up">Up</th><th data-i18n="sched.col.state">State</th><th data-i18n="sched.col.action">Action</th></tr></thead>
+          <tbody id="schedRows"><tr><td colspan="7" data-i18n="common.loading">Loading…</td></tr></tbody>
+        </table>
+      </div>
+      <div class="grid">
+        <div><label class="field-label" for="schedName" data-i18n="sched.nameLabel">Name</label><input id="schedName" placeholder="school"></div>
+        <div><label class="field-label" for="schedDays" data-i18n="sched.daysLabel">Days</label><input id="schedDays" placeholder="all or 1,2,3"></div>
+        <div><label class="field-label" for="schedStart" data-i18n="sched.startLabel">Start (UTC)</label><input id="schedStart" placeholder="08:00"></div>
+        <div><label class="field-label" for="schedEnd" data-i18n="sched.endLabel">End (UTC)</label><input id="schedEnd" placeholder="16:00"></div>
+        <div><label class="field-label" for="schedDown" data-i18n="sched.downLabel">Down limit</label><input id="schedDown" placeholder="512 or 1M"></div>
+        <div><label class="field-label" for="schedUp" data-i18n="sched.upLabel">Up limit</label><input id="schedUp" placeholder="0"></div>
+      </div>
+      <div class="row"><button id="schedAdd" class="primary" type="button" data-i18n="sched.add">Add a window</button></div>
+      <p class="hint" data-i18n="sched.manualHint">A change you make by hand while a window is running wins until that window ends. When it ends, the policy goes back to what it was before the window, not to the window and not to your manual value.</p>    </div>
   </section>
 
   <section id="devices" aria-labelledby="screenDevices">
@@ -322,6 +342,24 @@
         <div id="trafficDeviceReadAt" class="age" data-i18n="age.notReadYet">not read yet</div>
         <p class="hint" data-i18n="traffic.hint">Upload is an estimate of the bytes that reached the device.</p>
       </div>
+    </div>
+    <div class="card spaced">
+      <h2 data-i18n="reports.title">Heaviest devices</h2>
+      <div class="row">
+        <label class="field-label" for="reportDays" data-i18n="reports.period">Period</label>
+        <select id="reportDays">
+          <option value="7" data-i18n="reports.days7">Last 7 days</option>
+          <option value="30" data-i18n="reports.days30">Last 30 days</option>
+        </select>
+        <button id="refreshReport" class="primary" type="button" data-i18n="common.refresh">Refresh</button>
+      </div>
+      <div class="scroll">
+        <table>
+          <thead><tr><th data-i18n="reports.col.device">Device</th><th data-i18n="reports.col.down">Down</th><th data-i18n="reports.col.up">Up</th><th data-i18n="reports.col.drops">Dropped packets</th></tr></thead>
+          <tbody id="reportRows"><tr><td colspan="4" data-i18n="common.loading">Loading…</td></tr></tbody>
+        </table>
+      </div>
+      <p class="hint" data-i18n="reports.hint">Read from the recorded per-device rows, not from a live measurement. Days are UTC.</p>
     </div>
   </section>
 

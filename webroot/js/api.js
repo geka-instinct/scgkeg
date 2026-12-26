@@ -390,7 +390,7 @@ async function resolveModuleDir() {
 // not the same set: webui_job.sh does not carry discovery.sh, connectivity.sh
 // or quotas.sh, so the state reads that need those go through the bridge
 // directly (runStatus) and never through a job.
-const ALLOWED_SCRIPTS = new Set(["hotspot.sh", "qos_engine.sh", "device_manager.sh", "timers.sh", "proof.sh", "offload.sh", "analytics.sh", "database.sh", "doctor.sh", "diag_export.sh", "webui_job.sh", "quotas.sh", "discovery.sh", "connectivity.sh", "datapath_probe.sh", "portal.sh", "groups.sh", "audit.sh"]);
+const ALLOWED_SCRIPTS = new Set(["hotspot.sh", "qos_engine.sh", "device_manager.sh", "timers.sh", "proof.sh", "offload.sh", "analytics.sh", "database.sh", "doctor.sh", "diag_export.sh", "webui_job.sh", "quotas.sh", "discovery.sh", "connectivity.sh", "datapath_probe.sh", "portal.sh", "groups.sh", "audit.sh", "schedules.sh", "schedule_tick.sh", "reports.sh"]);
 
 export async function run(scriptName, args = [], timeoutMs = TIMEOUT_STATUS_MS) {
   const dir = await resolveModuleDir();
@@ -901,6 +901,34 @@ export const api = {
   },
   async sampleNow() {
     return run("analytics.sh", ["sample"]);
+  },
+  // Schedules: the records and which one is in force right now. Adding and
+  // removing are state changes; reading is not.
+  async schedules() {
+    return runStatus("schedules.sh", ["list"]);
+  },
+  async scheduleActive() {
+    return runStatus("schedules.sh", ["active"]);
+  },
+  async scheduleAdd(name, days, start, end, down, up) {
+    return run("schedules.sh", ["add", String(name), String(days), String(start), String(end), String(down), String(up || "0")]);
+  },
+  async scheduleRemove(name) {
+    return run("schedules.sh", ["remove", String(name)]);
+  },
+  async scheduleEnable(name) {
+    return run("schedules.sh", ["enable", String(name)]);
+  },
+  async scheduleDisable(name) {
+    return run("schedules.sh", ["disable", String(name)]);
+  },
+  async scheduleStatus() {
+    return runStatus("schedule_tick.sh", ["status"]);
+  },
+  // The heaviest devices over a window. Read-only, straight from the
+  // recorded per-device rows.
+  async reportTop(days = 7, count = 10) {
+    return runStatus("reports.sh", ["top", String(days), String(count)]);
   },
   async logs(lines = 200) {
     const count = Number(lines);
