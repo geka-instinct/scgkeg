@@ -33,9 +33,9 @@ Device: unknown (no device record supplied)
 | Claim | Test | What it proves | Result |
 |---|---|---|---|
 | `ipv6-gate` | `test_ipv6` | the IPv6 gate mirrors the IPv4 shape and reports partial coverage | 132 passed, 0 failed |
-| `portal-trial-expiry-removal` | `test_portal` | an expired trial removes every chain it installed, not just the nat jump | 399 passed, 0 failed |
-| `portal-rules-partial` | `test_portal` | the half-installed gate reads rules=partial in both directions | 399 passed, 0 failed |
-| `portal-read-clears-trial` | `test_portal` | a status read ends an expired trial and the cleared snapshot keeps what was there | 399 passed, 0 failed |
+| `portal-trial-expiry-removal` | `test_portal` | an expired trial removes every chain it installed, not just the nat jump | 409 passed, 0 failed |
+| `portal-rules-partial` | `test_portal` | the half-installed gate reads rules=partial in both directions | 409 passed, 0 failed |
+| `portal-read-clears-trial` | `test_portal` | a status read ends an expired trial and the cleared snapshot keeps what was there | 409 passed, 0 failed |
 | `proof-ledger-generated` | `test_proof_ledger` | every declared claim reaches the ledger | 25 passed, 0 failed |
 | `proof-ledger-honest` | `test_proof_ledger` | the ledger names what it cannot prove and does not claim device proof | 25 passed, 0 failed |
 | `proof-ledger-in-sync` | `test_proof_ledger` | the committed ledger is checked against what the tests declare | 25 passed, 0 failed |
@@ -93,7 +93,7 @@ What `check` regenerates this file from. Editing it is editing the file.
 ```
 device: unknown (no device record supplied)
 result: test_ipv6|132 passed, 0 failed
-result: test_portal|399 passed, 0 failed
+result: test_portal|409 passed, 0 failed
 result: test_proof_ledger|25 passed, 0 failed
 result: test_quotas|117 passed, 0 failed
 result: test_rollback|265 passed, 0 failed
