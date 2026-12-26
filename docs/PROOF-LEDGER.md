@@ -89,6 +89,7 @@ These are asserted by nothing here and need a real device:
 ## Undeclared tests
 
 - `test_analytics` declares no claim
+- `test_backup` declares no claim
 - `test_bundled_tc` declares no claim
 - `test_counters` declares no claim
 - `test_database` declares no claim
@@ -117,8 +118,10 @@ These are asserted by nothing here and need a real device:
 - `test_transfer` declares no claim
 - `test_undo` declares no claim
 - `test_update_json` declares no claim
+- `test_upgrade_guard` declares no claim
 - `test_versioncode` declares no claim
 - `test_webui_audit` declares no claim
+- `test_webui_backup` declares no claim
 - `test_webui_bridge` declares no claim
 - `test_webui_coverage` declares no claim
 - `test_webui_fairshare` declares no claim
