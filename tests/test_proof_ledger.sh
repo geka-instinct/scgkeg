@@ -66,12 +66,18 @@ assert_eq "$?" "1" 'a hand edit to the header fails the check'
 assert_contains "$(cat "$TMP/edited-header.err")" 'is not what the generator produces' 'and says the file is not what the generator produces'
 
 # The claim this change rests on: a result number edited on one side only has
-# to fail. Change it in the table alone, then in the provenance alone.
-sed '0,/399 passed, 0 failed/s//999 passed, 0 failed/' "$committed" > "$TMP/edited-table.md"
+# to fail. Change it in the table alone, then in the provenance alone. The
+# number is read from the committed file rather than written here: a branch
+# that legitimately regenerates the ledger moves that number, and a hard-coded
+# one would then match nothing and leave the check passing while proving
+# nothing.
+RES=$(sed -n 's/^result: test_portal|\(.*\)$/\1/p' "$committed" | head -n 1)
+[ -n "$RES" ] || fail 'the committed ledger records no result for test_portal'
+sed "0,/$RES/s//999 passed, 0 failed/" "$committed" > "$TMP/edited-table.md"
 sh "$LEDGER" check --out "$TMP/edited-table.md" >/dev/null 2>"$TMP/edited-table.err"
 assert_eq "$?" "1" 'a result number edited in the table alone fails the check'
 
-sed 's/^result: test_portal|399 passed, 0 failed$/result: test_portal|999 passed, 0 failed/' "$committed" > "$TMP/edited-prov.md"
+sed "s/^result: test_portal|$RES\$/result: test_portal|999 passed, 0 failed/" "$committed" > "$TMP/edited-prov.md"
 sh "$LEDGER" check --out "$TMP/edited-prov.md" >/dev/null 2>"$TMP/edited-prov.err"
 assert_eq "$?" "1" 'a result number edited in the provenance block alone fails the check'
 
