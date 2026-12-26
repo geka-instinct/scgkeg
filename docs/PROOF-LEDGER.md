@@ -56,6 +56,9 @@ Device: unknown (no device record supplied)
 | `portal-trial-expiry-removal` | `test_portal` | an expired trial removes every chain it installed, not just the nat jump | 412 passed, 0 failed |
 | `portal-rules-partial` | `test_portal` | the half-installed gate reads rules=partial in both directions | 412 passed, 0 failed |
 | `portal-read-clears-trial` | `test_portal` | a status read ends an expired trial and the cleared snapshot keeps what was there | 412 passed, 0 failed |
+| `probe-decision-ages-a-conclusive-verdict` | `test_probe_decision` | a conclusive verdict whose signature still matches is measured again once it is older than PROBE_MAX_AGE, and is left alone while it is fresh | 7 passed, 0 failed |
+| `probe-decision-follows-the-policy` | `test_probe_decision` | a verdict recorded for another policy signature is due again, whatever its age | 7 passed, 0 failed |
+| `probe-decision-retries-an-inconclusive` | `test_probe_decision` | an inconclusive verdict is retried after AUTO_RETRY_SECONDS and not before | 7 passed, 0 failed |
 | `proof-ledger-generated` | `test_proof_ledger` | every declared claim reaches the ledger | 25 passed, 0 failed |
 | `proof-ledger-honest` | `test_proof_ledger` | the ledger names what it cannot prove and does not claim device proof | 25 passed, 0 failed |
 | `proof-ledger-in-sync` | `test_proof_ledger` | the committed ledger is checked against what the tests declare | 25 passed, 0 failed |
@@ -139,6 +142,7 @@ result: test_fairshare_tick|38 passed, 0 failed
 result: test_groups|34 passed, 0 failed
 result: test_ipv6|132 passed, 0 failed
 result: test_portal|412 passed, 0 failed
+result: test_probe_decision|7 passed, 0 failed
 result: test_proof_ledger|25 passed, 0 failed
 result: test_quotas|117 passed, 0 failed
 result: test_reports|18 passed, 0 failed

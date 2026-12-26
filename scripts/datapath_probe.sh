@@ -12,6 +12,9 @@
 #                         due (an upload limit exists, a client is
 #                         connected, no conclusive verdict for the current
 #                         policy yet). Quiet when not due; never fails.
+#   datapath_probe.sh due [IFACE] [PREF]
+#                         print why a measurement is due, or nothing when it
+#                         is not (read-only; the decision auto_cmd acts on)
 #   datapath_probe.sh show
 #                         print the last recorded probe result
 #
@@ -107,6 +110,14 @@ DEVICE_PROBE_SECONDS=600
 DEVICE_PROBE_WINDOW=10
 # An inconclusive result is retried at most this often by the supervisor.
 AUTO_RETRY_SECONDS=300
+# How long a conclusive verdict stays trusted. The signature only changes when
+# the policy does; the offload path can come back without the policy moving at
+# all - the IPA driver can put hotspot traffic back on the hardware path when
+# the hotspot restarts - so a verdict with no age would keep reporting
+# "enforced" long after it stopped being true. Six hours is a supervisor cycle
+# count nobody notices and shorter than any plausible "it has been fine all
+# week" belief.
+PROBE_MAX_AGE=21600
 
 probe_cleanup_marker() {
     "$SCGKEG_RM" -f "$RUNNING_FILE" 2>/dev/null || true
@@ -636,6 +647,51 @@ probe_cmd() {
     return 2
 }
 
+# Why a probe is due for the current policy, or nothing when it is not.
+#
+# This is separate from auto_cmd so the decision can be tested without tc: the
+# decision is what ages a verdict, and an untested age check is exactly how a
+# conclusive verdict ends up standing for ever.
+probe_due_reason() {
+    _pd_iface=${1:-}
+    _pd_pref=${2:-}
+    [ -f "$PROBE_FILE" ] || { printf 'no measurement is recorded\n'; return 0; }
+    _pd_sig=$(scgkeg_get_config "$PROBE_FILE" signature 2>/dev/null || true)
+    _pd_verdict=$(scgkeg_get_config "$PROBE_FILE" verdict 2>/dev/null || true)
+    _pd_ts=$(scgkeg_get_config "$PROBE_FILE" ts 2>/dev/null || true)
+    _pd_now=$(scgkeg_now)
+    _pd_want=$(probe_signature "$_pd_iface" "$_pd_pref")
+    if [ "$_pd_sig" != "$_pd_want" ]; then
+        printf 'the policy changed since the last measurement\n'
+        return 0
+    fi
+    case "$_pd_verdict" in
+        enforced|bypassed|partial)
+            if ! scgkeg_valid_uint "$_pd_ts" || ! scgkeg_valid_uint "$_pd_now"; then
+                printf 'the last measurement has no readable time\n'
+                return 0
+            fi
+            _pd_age=$((_pd_now - _pd_ts))
+            if [ "$_pd_age" -ge "$PROBE_MAX_AGE" ] 2>/dev/null; then
+                printf 'the last measurement is %s s old\n' "$_pd_age"
+                return 0
+            fi
+            ;;
+        inconclusive)
+            if ! scgkeg_valid_uint "$_pd_ts" || ! scgkeg_valid_uint "$_pd_now" || \
+                [ $((_pd_now - _pd_ts)) -ge "$AUTO_RETRY_SECONDS" ] 2>/dev/null; then
+                printf 'the last measurement was inconclusive\n'
+                return 0
+            fi
+            ;;
+        *)
+            printf 'no verdict is recorded\n'
+            return 0
+            ;;
+    esac
+    return 0
+}
+
 auto_cmd() {
     # Quiet when not due: the supervisor runs every cycle, so a line per
     # cycle would spam service.log. A probe that does run logs its own
@@ -663,24 +719,8 @@ auto_cmd() {
         return 0
     fi
     _au_pref=$(probe_pref "")
-    _au_signature=$(probe_signature "$_au_iface" "$_au_pref")
-    if [ -f "$PROBE_FILE" ]; then
-        _au_verdict=$(scgkeg_get_config "$PROBE_FILE" verdict 2>/dev/null || true)
-        _au_old_sig=$(scgkeg_get_config "$PROBE_FILE" signature 2>/dev/null || true)
-        _au_old_ts=$(scgkeg_get_config "$PROBE_FILE" ts 2>/dev/null || true)
-        if [ "$_au_old_sig" = "$_au_signature" ]; then
-            case "$_au_verdict" in
-                enforced|bypassed|partial) return 0 ;;
-                inconclusive)
-                    _au_now=$(scgkeg_now)
-                    if scgkeg_valid_uint "$_au_old_ts" && scgkeg_valid_uint "$_au_now" && \
-                        [ $((_au_now - _au_old_ts)) -lt "$AUTO_RETRY_SECONDS" ] 2>/dev/null; then
-                        return 0
-                    fi
-                    ;;
-            esac
-        fi
-    fi
+    _au_reason=$(probe_due_reason "$_au_iface" "$_au_pref")
+    [ -n "$_au_reason" ] || return 0
     probe_cmd "" ""
     return 0
 }
@@ -712,6 +752,10 @@ show_cmd() {
 case "${1:-probe}" in
     probe) shift; probe_cmd "$@"; exit $? ;;
     auto) auto_cmd; exit 0 ;;
+    # Why a measurement is due, or nothing when it is not. Read-only, and the
+    # same decision auto_cmd acts on, so what an operator sees here is what the
+    # supervisor will do on its next cycle.
+    due) shift; probe_due_reason "${1:-}" "${2:-}"; exit 0 ;;
     show) show_cmd; exit $? ;;
-    *) printf 'Usage: %s {probe [PREF] [WINDOW]|auto|show}\n' "$0" >&2; exit 2 ;;
+    *) printf 'Usage: %s {probe [PREF] [WINDOW]|auto|due [IFACE] [PREF]|show}\n' "$0" >&2; exit 2 ;;
 esac
