@@ -10,12 +10,11 @@
 # Registrations expire after the configured grace period and can be deleted
 # from the WebUI to retest from zero.
 #
-# This CGI is also the httpd E404 handler, so a redirected captive-portal
-# probe (/generate_204 and friends) lands here too. An unregistered probe
-# is answered in the saved reply style: 200 serves this page in place of
-# the probe reply, 302 redirects to the portal page on the gateway. A
-# registered device's generate_204 probe gets a clean 204, which is how
-# the client learns the network is open again.
+# A redirected captive-portal probe (/generate_204 and friends) lands on
+# the static probe.html first (BusyBox httpd never executes its E404
+# target as CGI), which meta-refreshes here with ?from=probe. An
+# unregistered probe then gets this page; a registered device gets a
+# clean 204, which is how the client learns the network is open again.
 #
 # Nothing the browser sends is echoed back unescaped.
 
@@ -77,6 +76,9 @@ URI=${REQUEST_URI:-/cgi-bin/register}
 URI_PATH=${URI%%\?*}
 
 IS_PROBE=0
+case "$URI" in
+    *'from=probe'*) IS_PROBE=1 ;;
+esac
 case "$URI_PATH" in
     */generate_204 | */gen_204 | /204 | */hotspot-detect.html | */ncsi.txt | */connecttest.txt | */success.txt | */canonical.html | */check_network_status.txt | */wifiredirect.html)
         IS_PROBE=1
@@ -188,9 +190,14 @@ REG_NAME=${REST%%|*}
 
 if [ "$STATE" = "registered" ]; then
     if [ "$IS_PROBE" = 1 ]; then
+        # Android's NetworkManager probe gets its own 200 with a body; every
+        # other probe path, and the ?from=probe refresh that the static E404
+        # page sends a client to, gets a clean 204 for a registered device.
         case "$URI_PATH" in
             */check_network_status.txt) printf 'Status: 200 OK\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\n\r\nNetworkManager is online\n'; exit 0 ;;
-            */generate_204 | */gen_204 | /204 | */check_network_status.txt | */wifiredirect.html)
+        esac
+        case "$URI" in
+            *'from=probe'* | */generate_204* | */gen_204* | /204* | */wifiredirect.html*)
                 printf 'Status: 204 No Content\r\n'
                 printf 'Cache-Control: no-store\r\n'
                 printf '\r\n'

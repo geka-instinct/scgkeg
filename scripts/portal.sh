@@ -470,11 +470,14 @@ portal_write_conf() {
     {
         printf 'H:%s\n' "$WEBROOT"
         printf 'I:index.html\n'
-        # Unknown paths are the probe: /generate_204 and friends must reach
-        # the register CGI, which answers in the saved reply style (200 page
-        # in place, or 302 to the portal page) instead of a static 404 the
-        # client may read as "no internet" rather than "sign in".
-        printf 'E404:/cgi-bin/register\n'
+        # Unknown paths are the probe: /generate_204 and friends must not
+        # get a bare 404 the client may read as "no internet". BusyBox
+        # httpd serves the E404 target as a static file and never executes
+        # it as CGI (CGI only runs under /cgi-bin/), so the target is the
+        # static probe page, which meta-refreshes to the register CGI.
+        # The name carries no leading slash: with one, httpd does not
+        # find the file and falls back to its built-in 404 body.
+        printf 'E404:probe.html\n'
     } > "$HTTPD_CONF" 2>/dev/null || return 1
     "$SCGKEG_CHMOD" 0600 "$HTTPD_CONF" 2>/dev/null || true
     return 0
