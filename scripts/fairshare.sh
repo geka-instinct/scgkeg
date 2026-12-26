@@ -313,10 +313,16 @@ cmd_status() {
     _st_above=$(state_field above)
     case "$_st_above" in ''|*[!0-9]*) _st_above=0 ;; esac
     if [ "$_st_above" -gt 0 ]; then
-        printf 'above: %s device(s) keep a limit above the share, so the total can exceed the ceiling\n' "$_st_above"
+        # The sentence about the total has to follow the same branch as the
+        # note under it. "so the total can exceed the ceiling" is true of a
+        # ceiling that is only divided, and false the moment a policy in force
+        # enforces it: printing it under "ceiling enforced: yes" is the status
+        # contradicting itself two lines apart.
         if [ "$_st_from_policy" = 1 ]; then
+            printf 'above: %s device(s) keep a limit above the share; the ceiling is enforced globally by the policy in force\n' "$_st_above"
             printf 'note: the ceiling is enforced globally by the policy in force\n'
         else
+            printf 'above: %s device(s) keep a limit above the share, so the total can exceed the ceiling\n' "$_st_above"
             printf 'note: the ceiling is a division target, not a cap: fair sharing divides it and does not enforce it globally\n'
         fi
     fi

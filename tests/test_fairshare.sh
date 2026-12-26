@@ -156,6 +156,8 @@ status=$(run_script fairshare.sh status 2>&1)
 assert_contains "$status" "carrying: 0 of 2" "the status says how many devices actually carry the share, not how many were addressed"
 assert_contains "$status" "above: 1 device(s)" "the status names the device held above the share"
 assert_contains "$status" "ceiling enforced: yes" "the status says a policy ceiling is enforced"
+assert_contains "$status" "the ceiling is enforced globally by the policy in force" "the above-share line says a policy ceiling is enforced"
+assert_not_contains "$status" "so the total can exceed the ceiling" "the above-share line does not claim the total can exceed a policy ceiling"
 assert_contains "$status" "note: the ceiling is enforced globally by the policy in force" "with LIMIT_KPS in force the status does not call the ceiling a division target"
 assert_not_contains "$status" "division target" "the status does not claim a policy ceiling is only divided"
 

@@ -62,7 +62,7 @@ const policyStatus = [
     'ceiling enforced: yes',
     'devices: 2',
     'carrying: 1 of 2',
-    'above: 1 device(s) keep a limit above the share, so the total can exceed the ceiling',
+    'above: 1 device(s) keep a limit above the share; the ceiling is enforced globally by the policy in force',
     'note: the ceiling is enforced globally by the policy in force',
     'share: 512 kbit/s',
 ].join('\n');
