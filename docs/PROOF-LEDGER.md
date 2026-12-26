@@ -91,6 +91,7 @@ These are asserted by nothing here and need a real device:
 - `test_timebase` declares no claim
 - `test_timers` declares no claim
 - `test_tool_resolution` declares no claim
+- `test_transfer` declares no claim
 - `test_undo` declares no claim
 - `test_update_json` declares no claim
 - `test_versioncode` declares no claim
@@ -102,6 +103,7 @@ These are asserted by nothing here and need a real device:
 - `test_webui_reports` declares no claim
 - `test_webui_schedules` declares no claim
 - `test_webui_status` declares no claim
+- `test_webui_transfer` declares no claim
 - `test_webui_undo` declares no claim
 
 ## Provenance
