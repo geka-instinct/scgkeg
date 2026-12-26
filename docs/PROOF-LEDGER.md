@@ -32,6 +32,10 @@ Device: unknown (no device record supplied)
 
 | Claim | Test | What it proves | Result |
 |---|---|---|---|
+| `audit-every-state-change` | `test_audit` | every state-changing command the audit test enumerates in the dispatch tables of qos_engine, timers, quotas, groups and portal calls the audit writer, and the read-only commands it enumerates stay out of the trail | 51 passed, 0 failed |
+| `audit-record-shape` | `test_audit` | a record carries a UTC time, a source, a dotted action and a detail, and the trail can be filtered by source | 51 passed, 0 failed |
+| `audit-never-blocks` | `test_audit` | a trail that cannot be written does not fail the command it describes | 51 passed, 0 failed |
+| `groups-records-validated` | `test_groups` | a group name and its members are validated at the store: a duplicate name, an invalid name, a name carrying the record separator, and an invalid device address are each refused | 34 passed, 0 failed |
 | `ipv6-gate` | `test_ipv6` | the IPv6 gate mirrors the IPv4 shape and reports partial coverage | 132 passed, 0 failed |
 | `portal-trial-expiry-removal` | `test_portal` | an expired trial removes every chain it installed, not just the nat jump | 399 passed, 0 failed |
 | `portal-rules-partial` | `test_portal` | the half-installed gate reads rules=partial in both directions | 399 passed, 0 failed |
@@ -81,7 +85,9 @@ These are asserted by nothing here and need a real device:
 - `test_tool_resolution` declares no claim
 - `test_update_json` declares no claim
 - `test_versioncode` declares no claim
+- `test_webui_audit` declares no claim
 - `test_webui_bridge` declares no claim
+- `test_webui_groups` declares no claim
 - `test_webui_i18n` declares no claim
 - `test_webui_job` declares no claim
 - `test_webui_status` declares no claim
@@ -92,6 +98,8 @@ What `check` regenerates this file from. Editing it is editing the file.
 
 ```
 device: unknown (no device record supplied)
+result: test_audit|51 passed, 0 failed
+result: test_groups|34 passed, 0 failed
 result: test_ipv6|132 passed, 0 failed
 result: test_portal|399 passed, 0 failed
 result: test_proof_ledger|25 passed, 0 failed

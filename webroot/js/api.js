@@ -390,7 +390,7 @@ async function resolveModuleDir() {
 // not the same set: webui_job.sh does not carry discovery.sh, connectivity.sh
 // or quotas.sh, so the state reads that need those go through the bridge
 // directly (runStatus) and never through a job.
-const ALLOWED_SCRIPTS = new Set(["hotspot.sh", "qos_engine.sh", "device_manager.sh", "timers.sh", "proof.sh", "offload.sh", "analytics.sh", "database.sh", "doctor.sh", "diag_export.sh", "webui_job.sh", "quotas.sh", "discovery.sh", "connectivity.sh", "datapath_probe.sh", "portal.sh"]);
+const ALLOWED_SCRIPTS = new Set(["hotspot.sh", "qos_engine.sh", "device_manager.sh", "timers.sh", "proof.sh", "offload.sh", "analytics.sh", "database.sh", "doctor.sh", "diag_export.sh", "webui_job.sh", "quotas.sh", "discovery.sh", "connectivity.sh", "datapath_probe.sh", "portal.sh", "groups.sh", "audit.sh"]);
 
 export async function run(scriptName, args = [], timeoutMs = TIMEOUT_STATUS_MS) {
   const dir = await resolveModuleDir();
@@ -505,6 +505,12 @@ export function assertInterface(iface) {
 export function assertMAC(mac) {
   const value = String(mac ?? "").trim().toLowerCase();
   if (!/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/.test(value)) throw new Error(say("api.mac", "A MAC address like aa:bb:cc:dd:ee:01 is required."));
+  return value;
+}
+
+export function assertGroupName(name) {
+  const value = String(name ?? "").trim();
+  if (!/^[A-Za-z0-9_-]{1,24}$/.test(value)) throw new Error(say("api.groupName", "A group name is 1-24 letters, digits, dash or underscore."));
   return value;
 }
 
@@ -828,6 +834,40 @@ export const api = {
   },
   async quota(mac) {
     return parseRecords(await run("quotas.sh", ["get", assertMAC(mac)]));
+  },
+  // The audit trail, newest first. Read-only: it prints what the module
+  // already recorded and never changes a limit.
+  async auditTrail(lines = 50) {
+    const count = Number(lines);
+    if (!Number.isInteger(count) || count < 1 || count > 500) throw new Error(say("api.auditCount", "Invalid audit line count."));
+    return runStatus("audit.sh", ["show", String(count)]);
+  },
+  async groups() {
+    return runStatus("groups.sh", ["list"]);
+  },
+  async groupRate(name) {
+    return runStatus("groups.sh", ["rate", assertGroupName(name)]);
+  },
+  async groupMembers(name) {
+    return runStatus("groups.sh", ["members", assertGroupName(name)]);
+  },
+  async createGroup(name) {
+    return run("groups.sh", ["create", assertGroupName(name)]);
+  },
+  async deleteGroup(name) {
+    return run("groups.sh", ["delete", assertGroupName(name)]);
+  },
+  async setGroupRate(name, rate) {
+    return run("groups.sh", ["set-rate", assertGroupName(name), assertRate(rate)]);
+  },
+  async applyGroup(name) {
+    return run("groups.sh", ["apply", assertGroupName(name)]);
+  },
+  async addGroupMember(name, mac) {
+    return run("groups.sh", ["add", assertGroupName(name), assertMAC(mac)]);
+  },
+  async removeGroupMember(name, mac) {
+    return run("groups.sh", ["remove", assertGroupName(name), assertMAC(mac)]);
   },
   async quotaUsage(mac) {
     return parseRecords(await run("quotas.sh", ["usage", assertMAC(mac)]));
