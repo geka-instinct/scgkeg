@@ -1,4 +1,7 @@
 #!/bin/sh
+# PROOF: schedule-failed-apply-reported - a window whose limit did not apply returns non-zero, names the half that failed, and is not recorded as applied
+# PROOF: schedule-failed-half-retried - the next pass retries after a failed window and clears the failure mark only after the engine accepts it
+# PROOF: schedule-failed-restore-kept - a window that ends without the policy coming back keeps its state for the next pass and is not recorded as ended
 # What a schedule pass reports when the policy cannot move. A window whose
 # limit did not apply must not be recorded as applied, and a window that ended
 # without the policy coming back must not be recorded as ended.

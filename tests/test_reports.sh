@@ -1,4 +1,5 @@
 #!/bin/sh
+# PROOF: reports-empty-is-not-failure - an empty report and an unreadable usage file are different answers: the first says there is no usage, the second fails with a reason
 # Reports over what the module already recorded: top consumers, period against
 # period, and a CSV for a spreadsheet.
 #
