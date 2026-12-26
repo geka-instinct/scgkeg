@@ -1,0 +1,94 @@
+#!/bin/sh
+# The tick: what it re-applies, and when. Three cases the reviewer reproduced
+# on b8a2676, each of which left a device unlimited or divided the wrong number.
+#
+# PROOF: fairshare-tick-retries-partial — a share some devices refused is retried on the next tick instead of being left as recorded
+# PROOF: fairshare-tick-uses-current-ceiling — the tick divides the ceiling in force now, not the one recorded when the share was applied
+# PROOF: fairshare-tick-follows-the-device-set — a swap that keeps the count the same still re-applies, because the devices are not the ones the share was written for
+set -u
+. "$(dirname "$0")/lib.sh"
+write_fixtures
+
+copy="$TMP/repo"
+mkdir -p "$copy"
+(cd "$PROJECT_ROOT" && tar cf - --exclude=dist --exclude=build --exclude=.git .) | (cd "$copy" && tar xf -) \
+    || fail "could not copy the project"
+
+ST="$STATE/data/fairshare.state"
+DEV="$STATE/data/devices.conf"
+POL="$STATE/data/global.conf"
+LOG="$TMP/engine.log"
+mkdir -p "$STATE/data" "$STATE/run"
+: > "$LOG"
+
+# The engine is stubbed: it records every apply it is asked for, and can be
+# told to refuse one address so a partial pass is reproducible.
+engine() {
+    cat > "$copy/scripts/qos_engine.sh" <<EOF
+#!/bin/sh
+[ "\$1" = "apply-device" ] || exit 0
+printf '%s %s\n' "\$2" "\$3" >> "$LOG"
+[ -f "$TMP/refuse" ] && [ "\$2" = "\$(cat "$TMP/refuse")" ] && exit 1
+exit 0
+EOF
+    chmod 0755 "$copy/scripts/qos_engine.sh"
+}
+run_fair() { "$TEST_SH" "$copy/scripts/fairshare.sh" "$@"; }
+two_devices() {
+    printf '1|192.168.43.5|aa:bb:cc:dd:ee:01|online|wlan1|-|-|1\n2|192.168.43.6|aa:bb:cc:dd:ee:02|online|wlan1|-|-|1\n' > "$DEV"
+}
+applied_count() { grep -c . "$LOG" 2>/dev/null || printf 0; }
+state_value() { sed -n "s/^$1=//p" "$ST" 2>/dev/null; }
+
+# (a) a partial failure is unfinished work: the next tick must try again
+engine
+printf '192.168.43.6' > "$TMP/refuse"
+printf 'LIMIT_KPS=1024\n' > "$POL"
+two_devices
+run_fair apply 1024 >/dev/null 2>&1
+assert_eq "$(state_value failed)" "1" "the partial apply records the device that refused"
+assert_eq "$(state_value count)" "2" "the partial apply still records the count it saw"
+before=$(applied_count)
+rm -f "$TMP/refuse"
+run_fair tick >/dev/null 2>&1
+after=$(applied_count)
+[ "$after" -gt "$before" ] && pass "the tick re-applied after a partial failure" \
+    || fail "the tick skipped a partial failure: the refused device is still unlimited"
+assert_eq "$(state_value failed)" "0" "the retry cleared the failure once the engine accepted the share"
+
+# (b) the ceiling is the policy in force, not the one recorded at apply time
+engine
+: > "$LOG"
+printf 'LIMIT_KPS=8192\n' > "$POL"
+two_devices
+run_fair apply 1024 >/dev/null 2>&1
+assert_eq "$(state_value ceiling)" "1024" "the state records the ceiling that was applied"
+printf '1|192.168.43.5|aa:bb:cc:dd:ee:01|online|wlan1|-|-|1\n2|192.168.43.6|aa:bb:cc:dd:ee:02|online|wlan1|-|-|1\n3|192.168.43.7|aa:bb:cc:dd:ee:03|online|wlan1|-|-|1\n' > "$DEV"
+: > "$LOG"
+run_fair tick >/dev/null 2>&1
+assert_contains "$(cat "$LOG")" " 2730" "the tick divided the ceiling in force (8192/3), not the recorded 1024"
+case "$(cat "$LOG")" in
+    *" 341"*) fail "the tick applied the stale ceiling from the state (1024/3 = 341)" ;;
+    *) pass "the tick did not apply the stale ceiling" ;;
+esac
+assert_eq "$(state_value ceiling)" "8192" "the state now records the ceiling that is actually in force"
+
+# (c) the count can be right while the devices are different
+engine
+: > "$LOG"
+printf 'LIMIT_KPS=1024\n' > "$POL"
+two_devices
+run_fair apply 1024 >/dev/null 2>&1
+before=$(applied_count)
+printf '3|192.168.43.8|aa:bb:cc:dd:ee:08|online|wlan1|-|-|1\n4|192.168.43.9|aa:bb:cc:dd:ee:09|online|wlan1|-|-|1\n' > "$DEV"
+run_fair tick >/dev/null 2>&1
+after=$(applied_count)
+[ "$after" -gt "$before" ] && pass "a swap at the same count re-applied the share" \
+    || fail "the tick trusted the count and left the two new devices unlimited"
+assert_contains "$(state_value devices)" "aa:bb:cc:dd:ee:08" "the state records the devices the share was written for"
+case "$(state_value devices)" in
+    *"aa:bb:cc:dd:ee:01"*) fail "the state still lists a device that left" ;;
+    *) pass "the state lists the devices that are here now" ;;
+esac
+
+finish

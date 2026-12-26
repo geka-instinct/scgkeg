@@ -94,6 +94,7 @@ state_write() {
         printf 'failed=%s\n' "${5:-0}"
         printf 'held=%s\n' "${6:-0}"
         printf 'owned=%s\n' "${7:-}"
+        printf 'devices=%s\n' "${8:-}"
         printf 'applied_epoch=%s\n' "$("$SCGKEG_DATE" -u '+%s' 2>/dev/null)"
     } > "$FAIRSHARE_STATE.new" 2>/dev/null || return 1
     "$SCGKEG_CHMOD" 0600 "$FAIRSHARE_STATE.new" 2>/dev/null || true
@@ -213,7 +214,8 @@ cmd_apply() {
         printf 'refused: none of the %s devices accepted the share, so nothing is recorded as applied\n' "$count" >&2
         return 1
     fi
-    state_write "$total" "$count" "$share" "$("$SCGKEG_DATE" -u '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" "$failed" "$held" "$owned_list" || return 1
+    seen_list=$(active_devices | "$SCGKEG_AWK" '{ print $1 }' | "$SCGKEG_SORT" | "$SCGKEG_TR" '\n' ' ')
+    state_write "$total" "$count" "$share" "$("$SCGKEG_DATE" -u '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" "$failed" "$held" "$owned_list" "$seen_list" || return 1
     if [ "$failed" -gt 0 ]; then
         scgkeg_warn "fairshare: $failed of $count devices did not accept the share"
         scgkeg_audit fairshare.partial "ceiling=$total devices=$count share=$share failed=$failed"
@@ -259,12 +261,43 @@ cmd_status() {
 # nothing moved, so it costs one count per cycle.
 cmd_tick() {
     [ -f "$FAIRSHARE_STATE" ] || return 0
-    ceiling=$(state_field ceiling)
+    # The ceiling is the policy in force now, not the one that was recorded
+    # when the share was applied: a person who changed the limit expects the
+    # next pass to divide the limit they set, not the one it replaced. The
+    # recorded ceiling is only a fallback for a state whose policy file is gone.
+    ceiling=$(recorded_rate)
+    [ -n "$ceiling" ] || ceiling=$(state_field ceiling)
     [ -n "$ceiling" ] || return 0
     want=$(state_field count)
     now=$(active_devices | "$SCGKEG_GREP" -c . 2>/dev/null || printf 0)
     case "$now" in ''|*[!0-9]*) now=0 ;; esac
+    # A pass that left a device refused is unfinished work, whatever the count
+    # and the age say: the device it failed on is carrying no share at all.
+    failed=$(state_field failed)
+    case "$failed" in ''|*[!0-9]*) failed=0 ;; esac
+    if [ "$failed" -gt 0 ]; then
+        scgkeg_log "fairshare: retrying the share after $failed device(s) refused it"
+        cmd_apply "$ceiling" >/dev/null 2>&1 || {
+            scgkeg_log "WARNING: fairshare retry after a partial apply failed"
+            return 0
+        }
+        return 0
+    fi
     if [ "$now" = "$want" ]; then
+        # The count can be right while the devices behind it changed: one phone
+        # leaves and another joins in the same pass, and the new one carries no
+        # share. The set recorded with the share is what says whether the share
+        # still describes the devices that are here.
+        want_set=$(state_field devices)
+        now_set=$(active_devices | "$SCGKEG_AWK" '{ print $1 }' | "$SCGKEG_SORT" | "$SCGKEG_TR" '\n' ' ')
+        if [ "$now_set" != "$want_set" ]; then
+            scgkeg_log "fairshare: the active devices changed since the share was applied, re-applying"
+            cmd_apply "$ceiling" >/dev/null 2>&1 || {
+                scgkeg_log "WARNING: fairshare re-apply after a device change failed"
+                return 0
+            }
+            return 0
+        fi
         # Same devices, but a share that has stood longer than it may is not
         # evidence that the kernel still holds it.
         age=$(state_age_seconds)

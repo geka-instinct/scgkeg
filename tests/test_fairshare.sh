@@ -106,7 +106,11 @@ assert_eq "$(sed -n 's/^share=//p' "$STATE/data/fairshare.state")" "512" "a tick
 
 printf 'id1|192.168.43.5|aa:bb:cc:dd:ee:01|online|wlan1|-|-|1\n' > "$DEV"
 run_script fairshare.sh tick >/dev/null 2>&1 && pass "the tick ran after a device left" || fail "the tick failed"
-assert_eq "$(sed -n 's/^share=//p' "$STATE/data/fairshare.state")" "1024" "one device now gets the whole ceiling"
+# The ceiling is the policy in force, not the 1024 this test applied by hand:
+# a tick that re-applied the recorded ceiling would divide a limit nobody is
+# running any more (the reviewer reproduced exactly that).
+policy_now=$(sed -n 's/^LIMIT_KPS=//p' "$POL" 2>/dev/null)
+assert_eq "$(sed -n 's/^share=//p' "$STATE/data/fairshare.state")" "$policy_now" "one device now gets the whole ceiling in force"
 assert_eq "$(sed -n 's/^count=//p' "$STATE/data/fairshare.state")" "1" "the state records the new count"
 
 # (m) the supervisor runs the tick, and tolerates a build without it
