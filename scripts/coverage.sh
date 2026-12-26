@@ -10,14 +10,24 @@
 #   feature|state|detail
 #
 # state is one of:
-#   available    the feature works here
-#   limited      it works with a caveat the detail names
-#   unavailable  it cannot work here, and the detail says what is missing
+#   supported    the tools and facts this feature needs are present
+#   limited      it is present with a caveat the detail names
+#   unsupported  it cannot work here, and the detail says what is missing
 #   unknown      the check could not decide, and the detail says why
 #
+# None of these words says that a limit is in force. Having the tools is not
+# the same as a limit holding on real traffic, and this report does not claim
+# the second: the only measurement the module has is the upload probe
+# (datapath_probe.sh), which compares the installed police's byte counter with
+# the hotspot interface's RX over a window while a client uploads. Its
+# recorded verdict is the only thing that moves the upload side off `unknown`.
+# With no recorded measurement the upload side is `unknown`, never `supported`
+# and never `limited`, because the tools being there is exactly the inference
+# this report refuses to make.
+#
 # Nothing here changes anything, and nothing here guesses: every state comes
-# from a fact the engine already reports, and an unreadable fact is `unknown`
-# rather than `available`. Usage:
+# from a fact the engine reports or a measurement already recorded, and an
+# unreadable fact is `unknown` rather than `supported`. Usage:
 #
 #   coverage.sh            one line per feature
 #   coverage.sh summary    counts per state
@@ -52,50 +62,98 @@ v6=$(cap tc_ipv6)
 v6_err=$(cap tc_ipv6_error)
 fq=$(cap tc_fq_codel)
 
+# The upload probe's recorded result. Read as data, never re-derived here: a
+# verdict is a measurement, and this report has no way to take one.
+PROBE_FILE="$SCGKEG_DATA_DIR/offload.probe"
+probe_field() {
+    [ -s "$PROBE_FILE" ] || return 0
+    "$SCGKEG_SED" -n "s/^$1=//p" "$PROBE_FILE" 2>/dev/null | "$SCGKEG_HEAD" -n 1
+}
+probe_verdict=$(probe_field verdict)
+probe_fraction=$(probe_field fraction_percent)
+probe_reason=$(probe_field reason)
+probe_window=$(probe_field window)
+probe_measured=""
+if [ -n "$probe_fraction" ]; then
+    probe_measured="${probe_fraction}%"
+fi
+if [ -n "$probe_window" ]; then
+    probe_measured="${probe_measured:+$probe_measured }over ${probe_window}s"
+fi
+
 # The download side needs tc, the htb qdisc and ip (for addresses and filters).
+# That makes the feature supported; whether a limit holds on real traffic is a
+# measurement this report does not make, and the detail says so rather than
+# leaving the word "supported" to imply more than it means.
 if [ "$tc_ok" = "1" ] && [ "$htb" = "1" ] && [ "$ip_ok" = "1" ]; then
-    printf 'global-down|available|tc with htb and ip are present\n'
-    printf 'device-down|available|tc with htb and ip are present\n'
+    printf 'global-down|supported|tc with htb and ip are present; whether a limit holds on real traffic is not measured here\n'
+    printf 'device-down|supported|tc with htb and ip are present; whether a limit holds on real traffic is not measured here\n'
 else
     why="tc is missing"
     [ "$tc_ok" = "1" ] || why="tc is missing"
     [ "$tc_ok" = "1" ] && [ "$htb" != "1" ] && why="this tc has no htb qdisc"
     [ "$tc_ok" = "1" ] && [ "$htb" = "1" ] && [ "$ip_ok" != "1" ] && why="ip is missing"
-    printf 'global-down|unavailable|%s\n' "$why"
-    printf 'device-down|unavailable|%s\n' "$why"
+    printf 'global-down|unsupported|%s\n' "$why"
+    printf 'device-down|unsupported|%s\n' "$why"
 fi
 
-# The upload side polices on ingress of the hotspot interface.
-if [ "$tc_ok" = "1" ] && [ "$ingress" = "1" ]; then
-    printf 'global-up|available|ingress policing on the hotspot interface\n'
-    printf 'device-up|available|ingress policing on the hotspot interface\n'
+# The upload side polices on ingress of the hotspot interface, and whether the
+# police actually sees the client's upload can only be answered by the probe.
+if [ "$tc_ok" != "1" ] || [ "$htb" != "1" ]; then
+    printf 'global-up|unsupported|no ingress police can be installed here: %s\n' \
+        "$([ "$tc_ok" = "1" ] && printf 'this tc has no htb qdisc' || printf 'tc is missing')"
+    printf 'device-up|unsupported|no ingress police can be installed here: %s\n' \
+        "$([ "$tc_ok" = "1" ] && printf 'this tc has no htb qdisc' || printf 'tc is missing')"
 else
-    printf 'global-up|unavailable|ingress policing is not available on this tc\n'
-    printf 'device-up|unavailable|ingress policing is not available on this tc\n'
+    case "$probe_verdict" in
+        enforced)
+            printf 'global-up|supported|the upload probe measured the police seeing the client upload%s\n' "${probe_measured:+ ($probe_measured)}"
+            printf 'device-up|supported|the upload probe measured the police seeing the client upload%s\n' "${probe_measured:+ ($probe_measured)}"
+            ;;
+        partial)
+            printf 'global-up|limited|the upload probe measured only part of the client upload reaching the police%s\n' "${probe_measured:+ ($probe_measured)}"
+            printf 'device-up|limited|the upload probe measured only part of the client upload reaching the police%s\n' "${probe_measured:+ ($probe_measured)}"
+            ;;
+        bypassed)
+            printf 'global-up|unsupported|the upload probe measured the client upload bypassing the police%s\n' "${probe_measured:+ ($probe_measured)}"
+            printf 'device-up|unsupported|the upload probe measured the client upload bypassing the police%s\n' "${probe_measured:+ ($probe_measured)}"
+            ;;
+        inconclusive)
+            printf 'global-up|unknown|the upload probe ran and could not decide%s\n' "${probe_reason:+: $probe_reason}"
+            printf 'device-up|unknown|the upload probe ran and could not decide%s\n' "${probe_reason:+: $probe_reason}"
+            ;;
+        *)
+            printf 'global-up|unknown|no traffic measurement recorded yet: run the upload probe while a client uploads\n'
+            printf 'device-up|unknown|no traffic measurement recorded yet: run the upload probe while a client uploads\n'
+            ;;
+    esac
 fi
 
 case "$v6" in
-    1) printf 'ipv6-limits|available|this tc accepts ip6 filters\n' ;;
-    0) printf 'ipv6-limits|unavailable|%s\n' "${v6_err:-this tc rejects ip6 filters}" ;;
+    1) printf 'ipv6-limits|supported|this tc accepts ip6 filters\n' ;;
+    0) printf 'ipv6-limits|unsupported|%s\n' "${v6_err:-this tc rejects ip6 filters}" ;;
     *) printf 'ipv6-limits|unknown|the probe could not run (no htb root and no ingress hook yet)\n' ;;
 esac
 
 case "$fq" in
-    available|yes|1) printf 'aqm-fq-codel|available|fq_codel is available\n' ;;
+    available|yes|1) printf 'aqm-fq-codel|supported|fq_codel is available\n' ;;
     unknown|'') printf 'aqm-fq-codel|unknown|this tc does not report fq_codel\n' ;;
     *) printf 'aqm-fq-codel|limited|%s\n' "$fq" ;;
 esac
 
-# The portal needs iptables; without it the interception cannot be armed at all.
+# The portal can redirect a client when iptables is there. Whether the login
+# page actually appears to that client is a device fact the module cannot
+# measure from inside, and the proof ledger lists it as unproven, so the line
+# carries that caveat instead of reading as a working portal.
 if "$SCGKEG_IPTABLES" -t nat -L >/dev/null 2>&1; then
-    printf 'portal|available|iptables is present\n'
+    printf 'portal|limited|iptables is present, so a client can be redirected; whether the login page appears to a client is unproven and needs a device\n'
 else
-    printf 'portal|unavailable|iptables is missing, so nothing can be redirected\n'
+    printf 'portal|unsupported|iptables is missing, so nothing can be redirected\n'
 fi
 
 if [ "${1:-list}" = "summary" ]; then
     printf '\n'
-    for _state in available limited unavailable unknown; do
+    for _state in supported limited unsupported unknown; do
         _n=$("$SCGKEG_SH" "$0" 2>/dev/null | "$SCGKEG_AWK" -F'|' -v s="$_state" '$2 == s { n++ } END { print n + 0 }')
         printf '%s: %s\n' "$_state" "$_n"
     done

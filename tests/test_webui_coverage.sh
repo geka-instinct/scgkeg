@@ -32,8 +32,8 @@ grep -q 'coverage.state\.' "$UI" \
 
 for lang in en ar; do
     for key in coverage.title coverage.hint coverage.col.feature coverage.col.state \
-               coverage.col.why coverage.empty coverage.state.available coverage.state.limited \
-               coverage.state.unavailable coverage.state.unknown; do
+               coverage.col.why coverage.empty coverage.state.supported coverage.state.limited \
+               coverage.state.unsupported coverage.state.unknown; do
         grep -q "\"$key\"" "$PROJECT_ROOT/webroot/js/lang/$lang.js" \
             && pass "$lang carries $key" || fail "$lang has no $key"
     done
