@@ -152,5 +152,9 @@ assert_contains "$(cat "$STATE/data/qos.devices" 2>/dev/null)" "192.168.43.6|100
 assert_not_contains "$(cat "$STATE/data/qos.devices" 2>/dev/null)" "192.168.43.5|512" "the device above the share was not overwritten with the share"
 assert_contains "$(cat "$STATE/data/fairshare.state" 2>/dev/null)" "owned=" "the state records no device as fair sharing's own"
 assert_not_contains "$(sed -n 's/^owned=//p' "$STATE/data/fairshare.state" 2>/dev/null)" "aa:bb:cc:dd:ee:01" "the overwritten device is not recorded as ours"
+status=$(run_script fairshare.sh status 2>&1)
+assert_contains "$status" "carrying: 0 of 2" "the status says how many devices actually carry the share, not how many were addressed"
+assert_contains "$status" "above: 1 device(s)" "the status names the device held above the share"
+assert_contains "$status" "division target" "the status says the ceiling is a division target, not a cap"
 
 finish

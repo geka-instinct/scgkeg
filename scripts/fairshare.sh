@@ -97,6 +97,7 @@ state_write() {
         printf 'devices=%s\n' "${8:-}"
         printf 'mode=%s\n' "${9:-applied}"
         printf 'failing=%s\n' "${10:-}"
+        printf 'above=%s\n' "${11:-}"
         printf 'applied_epoch=%s\n' "$("$SCGKEG_DATE" -u '+%s' 2>/dev/null)"
     } > "$FAIRSHARE_STATE.new" 2>/dev/null || return 1
     "$SCGKEG_CHMOD" 0600 "$FAIRSHARE_STATE.new" 2>/dev/null || true
@@ -166,6 +167,7 @@ cmd_apply() {
     applied=0
     failed=0
     held=0
+    above=0
     failed_list=""
     held_list=""
     owned_list=""
@@ -197,6 +199,7 @@ cmd_apply() {
                 held=$((held + 1))
                 held_list="$held_list $mac"
                 if [ "$rate" -ge "$share" ]; then
+                    above=$((above + 1))
                     printf 'kept: %s at its own %s kbit/s, above the %s share\n' "$mac" "$rate" "$share"
                 else
                     printf 'kept: %s at its own %s kbit/s, under the %s share\n' "$mac" "$rate" "$share"
@@ -222,7 +225,7 @@ cmd_apply() {
         # cannot tell that this pass has already been settled, and it re-fires
         # the same held pass every cycle, writing an audit record each time.
         scgkeg_audit fairshare.held "ceiling=$total devices=$count share=$share"
-        state_write "$total" "$count" "$share" "$("$SCGKEG_DATE" -u '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" 0 "$held" "" "$seen_list" held "" || return 1
+        state_write "$total" "$count" "$share" "$("$SCGKEG_DATE" -u '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" 0 "$held" "" "$seen_list" held "" "$above" || return 1
         printf 'nothing to apply: all %s devices carry their own limit below the %s share\n' "$count" "$share"
         return 0
     fi
@@ -242,7 +245,7 @@ cmd_apply() {
     if [ "$failed" -gt 0 ] && [ -n "$prev_ceiling" ]; then
         recorded_total=$prev_ceiling
     fi
-    state_write "$recorded_total" "$count" "$share" "$("$SCGKEG_DATE" -u '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" "$failed" "$held" "$owned_list" "$seen_list" applied "$failed_list" || return 1
+    state_write "$recorded_total" "$count" "$share" "$("$SCGKEG_DATE" -u '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" "$failed" "$held" "$owned_list" "$seen_list" applied "$failed_list" "$above" || return 1
     if [ "$failed" -gt 0 ]; then
         scgkeg_warn "fairshare: $failed of $count devices did not accept the share"
         # The retry is every cycle, and stays that way: a device that refused is
@@ -277,6 +280,30 @@ cmd_status() {
         printf 'ceiling source: policy in force\n'
     fi
     printf 'devices: %s\n' "$(state_field count)"
+    # How many devices actually carry the share, which is not the number the
+    # pass addressed: a device that refused, or one held at its own lower
+    # limit, is not carrying anything. The card said "each to 2 devices" after
+    # a pass that only reached one.
+    _st_count=$(state_field count)
+    _st_failed=$(state_field failed)
+    _st_held=$(state_field held)
+    case "$_st_count" in ''|*[!0-9]*) _st_count=0 ;; esac
+    case "$_st_failed" in ''|*[!0-9]*) _st_failed=0 ;; esac
+    case "$_st_held" in ''|*[!0-9]*) _st_held=0 ;; esac
+    _st_carrying=$((_st_count - _st_failed - _st_held))
+    [ "$_st_carrying" -lt 0 ] && _st_carrying=0
+    printf 'carrying: %s of %s\n' "$_st_carrying" "$_st_count"
+    # A device whose own limit is above the share is kept, so the total can
+    # exceed the ceiling: fair sharing divides a number and sends one
+    # apply-device per device, it does not put a global cap in the kernel.
+    # Saying so is the difference between a card that reports and a card that
+    # implies an enforcement that is not there.
+    _st_above=$(state_field above)
+    case "$_st_above" in ''|*[!0-9]*) _st_above=0 ;; esac
+    if [ "$_st_above" -gt 0 ]; then
+        printf 'above: %s device(s) keep a limit above the share, so the total can exceed the ceiling\n' "$_st_above"
+        printf 'note: the ceiling is a division target, not a cap: fair sharing divides it and does not enforce it globally\n'
+    fi
     if [ "$(state_field mode)" = "held" ]; then
         # Nothing is carrying the share: every device keeps a lower limit of its
         # own. Printing the share here would be the screen claiming a limit that

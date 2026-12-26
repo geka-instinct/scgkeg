@@ -704,8 +704,18 @@ async function refreshFairshare() {
       const match = new RegExp(`^${name}:\\s*(.+)$`, "m").exec(text);
       return match ? match[1].trim() : "";
     };
-    const line = t("fair.inForce", { share: field("share"), count: field("devices"), ceiling: field("ceiling") });
-    now.textContent = field("active now") && /^stale:/m.test(text) ? `${line} ${t("fair.stale")}` : line;
+    const carrying = field("carrying");
+    const carryingCount = carrying ? carrying.split(" of ")[0] : field("devices");
+    const line = t("fair.inForce", { share: field("share"), carrying: carryingCount, count: field("devices"), ceiling: field("ceiling") });
+    // Two different staleness reasons, and the card says which one it has: a
+    // device set that moved is not the same as a policy that moved, and the
+    // old line blamed the devices for both.
+    let reason = "";
+    if (/^stale: the policy changed/m.test(text)) reason = t("fair.stalePolicy");
+    else if (/^stale:/m.test(text)) reason = t("fair.stale");
+    const above = field("above");
+    const note = above ? ` ${t("fair.aboveShare", { count: above })} ${t("fair.divisionTarget")}` : "";
+    now.textContent = reason ? `${line} ${reason}${note}` : `${line}${note}`;
   } catch (error) {
     now.textContent = error.message;
   }
