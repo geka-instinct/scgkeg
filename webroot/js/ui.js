@@ -691,8 +691,9 @@ async function refreshCoverage() {
 // pass that reached one, and called a policy change a device change, and both
 // were lines nobody could fail a test on.
 export function fairshareStatusLine(text, t) {
+  const body = String(text || "");
   const field = name => {
-    const match = new RegExp(`^${name}:\\s*(.+)$`, "m").exec(String(text || ""));
+    const match = new RegExp(`^${name}:\\s*(.+)$`, "m").exec(body);
     return match ? match[1].trim() : "";
   };
   const carrying = field("carrying");
@@ -704,16 +705,22 @@ export function fairshareStatusLine(text, t) {
     ceiling: field("ceiling"),
   });
   let reason = "";
-  if (/^stale: the policy changed/m.test(text)) reason = t("fair.stalePolicy");
-  else if (/^stale:/m.test(text)) reason = t("fair.stale");
+  if (/^stale: the policy changed/m.test(body)) reason = t("fair.stalePolicy");
+  else if (/^stale:/m.test(body)) reason = t("fair.stale");
   const above = field("above");
   if (!above) return reason ? `${line} ${reason}` : line;
-  // Whether the ceiling is a cap depends on where it came from, and the card
-  // says which: a policy ceiling is enforced globally by the engine, a ceiling
-  // typed into the card is only divided.
-  const fromPolicy = /^ceiling source: policy in force/m.test(text);
-  const capSentence = fromPolicy ? t("fair.ceilingEnforced") : t("fair.divisionTarget");
-  const note = ` ${t("fair.aboveShare", { count: above })} ${capSentence}`;
+  // The status prints "above: 1 device(s) keep a limit above the share, so the
+  // total can exceed the ceiling": a whole sentence, not a count. Taking the
+  // number out of it is what keeps the card from pasting the sentence into the
+  // slot where the number goes.
+  const aboveMatch = /^(\d+)/.exec(above);
+  const aboveCount = aboveMatch ? aboveMatch[1] : above;
+  // Whether the ceiling is a cap is decided once, by the status, which says so
+  // on its own "ceiling enforced" line. The card repeats that answer rather
+  // than working it out again from a different field.
+  const enforced = /^ceiling enforced: yes/m.test(body);
+  const capSentence = enforced ? t("fair.ceilingEnforced") : t("fair.divisionTarget");
+  const note = ` ${t("fair.aboveShare", { count: aboveCount })} ${capSentence}`;
   return reason ? `${line} ${reason}${note}` : `${line}${note}`;
 }
 

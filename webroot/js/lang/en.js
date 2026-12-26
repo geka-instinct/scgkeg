@@ -487,7 +487,7 @@ export default {
   "fair.inForce": "{share} each to {carrying} of {count} devices, ceiling {ceiling}.",
   "fair.stale": "The number of online devices has changed since, so the slices no longer match.",
   "fair.stalePolicy": "The policy changed since this share was applied, so the slices are from the ceiling that no longer applies.",
-  "fair.aboveShare": "{count} device(s) keep a limit above the share, so the total can exceed the ceiling.",
+  "fair.aboveShare": "{count} device(s) keep a limit above the share.",
   "fair.divisionTarget": "The ceiling is a division target, not a cap: fair sharing divides it and does not enforce it globally.",
   "fair.ceilingEnforced": "The ceiling is enforced globally by the policy in force, so a device limit above the share is still capped by it.",
   "fair.rateLabel": "Ceiling",

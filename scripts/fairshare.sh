@@ -275,9 +275,21 @@ cmd_status() {
         # The share keeps the last ceiling it was applied with, and saying so is
         # the difference between a limit that is still there and one that looks
         # like it came from a policy that no longer exists.
+        _st_from_policy=0
         printf 'ceiling source: last recorded, because no policy is in force\n'
     else
+        _st_from_policy=1
         printf 'ceiling source: policy in force\n'
+    fi
+    # Whether the ceiling is enforced is a fact about where it came from, and
+    # the status is the surface a CLI user reads. It prints the answer once so
+    # the card and the note below cannot drift apart: with a policy in force
+    # the engine enforces the ceiling through reconcile and apply_global, and
+    # without one fair sharing only divides the number it was given.
+    if [ "$_st_from_policy" = 1 ]; then
+        printf 'ceiling enforced: yes\n'
+    else
+        printf 'ceiling enforced: no\n'
     fi
     printf 'devices: %s\n' "$(state_field count)"
     # How many devices actually carry the share, which is not the number the
@@ -302,7 +314,11 @@ cmd_status() {
     case "$_st_above" in ''|*[!0-9]*) _st_above=0 ;; esac
     if [ "$_st_above" -gt 0 ]; then
         printf 'above: %s device(s) keep a limit above the share, so the total can exceed the ceiling\n' "$_st_above"
-        printf 'note: the ceiling is a division target, not a cap: fair sharing divides it and does not enforce it globally\n'
+        if [ "$_st_from_policy" = 1 ]; then
+            printf 'note: the ceiling is enforced globally by the policy in force\n'
+        else
+            printf 'note: the ceiling is a division target, not a cap: fair sharing divides it and does not enforce it globally\n'
+        fi
     fi
     if [ "$(state_field mode)" = "held" ]; then
         # Nothing is carrying the share: every device keeps a lower limit of its
