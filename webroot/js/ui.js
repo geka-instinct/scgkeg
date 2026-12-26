@@ -686,6 +686,37 @@ async function refreshCoverage() {
 // so the button arms first. The preview exists so a user can see the slice
 // before it is real: the number that matters is what each phone gets, not the
 // ceiling they typed.
+// The sentence the card shows for a status read. Kept pure and exported so it
+// can be tested without a browser: the card claimed "each to 2 devices" after a
+// pass that reached one, and called a policy change a device change, and both
+// were lines nobody could fail a test on.
+export function fairshareStatusLine(text, t) {
+  const field = name => {
+    const match = new RegExp(`^${name}:\\s*(.+)$`, "m").exec(String(text || ""));
+    return match ? match[1].trim() : "";
+  };
+  const carrying = field("carrying");
+  const carryingCount = carrying ? carrying.split(" of ")[0] : field("devices");
+  const line = t("fair.inForce", {
+    share: field("share"),
+    carrying: carryingCount,
+    count: field("devices"),
+    ceiling: field("ceiling"),
+  });
+  let reason = "";
+  if (/^stale: the policy changed/m.test(text)) reason = t("fair.stalePolicy");
+  else if (/^stale:/m.test(text)) reason = t("fair.stale");
+  const above = field("above");
+  if (!above) return reason ? `${line} ${reason}` : line;
+  // Whether the ceiling is a cap depends on where it came from, and the card
+  // says which: a policy ceiling is enforced globally by the engine, a ceiling
+  // typed into the card is only divided.
+  const fromPolicy = /^ceiling source: policy in force/m.test(text);
+  const capSentence = fromPolicy ? t("fair.ceilingEnforced") : t("fair.divisionTarget");
+  const note = ` ${t("fair.aboveShare", { count: above })} ${capSentence}`;
+  return reason ? `${line} ${reason}${note}` : `${line}${note}`;
+}
+
 async function refreshFairshare() {
   const now = $("fairNow");
   if (!now) return;
@@ -713,9 +744,7 @@ async function refreshFairshare() {
     let reason = "";
     if (/^stale: the policy changed/m.test(text)) reason = t("fair.stalePolicy");
     else if (/^stale:/m.test(text)) reason = t("fair.stale");
-    const above = field("above");
-    const note = above ? ` ${t("fair.aboveShare", { count: above })} ${t("fair.divisionTarget")}` : "";
-    now.textContent = reason ? `${line} ${reason}${note}` : `${line}${note}`;
+    now.textContent = fairshareStatusLine(text, t);
   } catch (error) {
     now.textContent = error.message;
   }

@@ -52,6 +52,19 @@ for lang in en ar; do
     done
 done
 
+# The card's sentences, tested against the function the page ships: the
+# carrying count, the two stale reasons, and the ceiling sentence that depends
+# on where the ceiling came from.
+if command -v node >/dev/null 2>&1; then
+    if node "$PROJECT_ROOT/tests/fairshare_card_test.mjs" >/tmp/fair_card.out 2>&1; then
+        pass "the card's sentences say what the status says ($(grep -c '^PASS' /tmp/fair_card.out) cases)"
+    else
+        fail "the card's sentences do not match the status: $(grep '^FAIL' /tmp/fair_card.out | head -1)"
+    fi
+else
+    fail "node is missing, so the card's sentences are untested"
+fi
+
 # The hint states the rule a user needs before tapping: a device that leaves
 # hands its share back.
 grep -q 'hands its share back' "$PROJECT_ROOT/webroot/js/lang/en.js" \

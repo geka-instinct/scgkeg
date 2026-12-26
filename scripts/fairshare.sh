@@ -420,7 +420,20 @@ cmd_tick() {
         # Same devices, but a share that has stood longer than it may is not
         # evidence that the kernel still holds it.
         age=$(state_age_seconds)
-        case "$age" in ''|*[!0-9]*) return 0 ;; esac
+        case "$age" in
+            ''|*[!0-9]*)
+                # A share whose age cannot be read is unknown, not fresh. The
+                # earlier form returned here, so a state without applied_epoch
+                # kept its slices for ever and nothing ever measured them:
+                # fail-open by omission.
+                scgkeg_log "fairshare: the recorded share has no readable age, so it is re-applied rather than assumed fresh"
+                cmd_apply "$ceiling" >/dev/null 2>&1 || {
+                    scgkeg_log "WARNING: fairshare re-apply for a share with no readable age failed"
+                    return 0
+                }
+                return 0
+                ;;
+        esac
         [ "$age" -gt "$FAIRSHARE_MAX_AGE" ] || return 0
         scgkeg_log "fairshare: the recorded share is $age s old, re-applying"
         cmd_apply "$ceiling" >/dev/null 2>&1 || {
