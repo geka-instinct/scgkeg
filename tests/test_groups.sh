@@ -1,5 +1,5 @@
 #!/bin/sh
-# PROOF: groups-records-validated - a group name and its members are validated at the store: a duplicate name, an invalid name, and a name carrying the record separator are each refused
+# PROOF: groups-records-validated - a group name and its members are validated at the store: a duplicate name, an invalid name, a name carrying the record separator, and an invalid device address are each refused
 # Device groups: creation, membership, the single-membership rule, MAC
 # normalisation, deletion, and the integrity check. Groups are data only —
 # nothing here touches a qdisc, so a group can never change shaping.
