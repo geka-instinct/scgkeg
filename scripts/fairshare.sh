@@ -96,6 +96,7 @@ state_write() {
         printf 'owned=%s\n' "${7:-}"
         printf 'devices=%s\n' "${8:-}"
         printf 'mode=%s\n' "${9:-applied}"
+        printf 'failing=%s\n' "${10:-}"
         printf 'applied_epoch=%s\n' "$("$SCGKEG_DATE" -u '+%s' 2>/dev/null)"
     } > "$FAIRSHARE_STATE.new" 2>/dev/null || return 1
     "$SCGKEG_CHMOD" 0600 "$FAIRSHARE_STATE.new" 2>/dev/null || true
@@ -171,6 +172,7 @@ cmd_apply() {
     prev_share=$(state_field share)
     prev_owned=$(state_field owned)
     prev_ceiling=$(state_field ceiling)
+    prev_failing=$(state_field failing)
     while IFS='|' read -r mac ip iface; do
         [ -n "$ip" ] || continue
         target=$share
@@ -208,7 +210,7 @@ cmd_apply() {
         # cannot tell that this pass has already been settled, and it re-fires
         # the same held pass every cycle, writing an audit record each time.
         scgkeg_audit fairshare.held "ceiling=$total devices=$count share=$share"
-        state_write "$total" "$count" "$share" "$("$SCGKEG_DATE" -u '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" 0 "$held" "" "$seen_list" held || return 1
+        state_write "$total" "$count" "$share" "$("$SCGKEG_DATE" -u '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" 0 "$held" "" "$seen_list" held "" || return 1
         printf 'nothing to apply: all %s devices carry their own limit below the %s share\n' "$count" "$share"
         return 0
     fi
@@ -228,10 +230,17 @@ cmd_apply() {
     if [ "$failed" -gt 0 ] && [ -n "$prev_ceiling" ]; then
         recorded_total=$prev_ceiling
     fi
-    state_write "$recorded_total" "$count" "$share" "$("$SCGKEG_DATE" -u '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" "$failed" "$held" "$owned_list" "$seen_list" applied || return 1
+    state_write "$recorded_total" "$count" "$share" "$("$SCGKEG_DATE" -u '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" "$failed" "$held" "$owned_list" "$seen_list" applied "$failed_list" || return 1
     if [ "$failed" -gt 0 ]; then
         scgkeg_warn "fairshare: $failed of $count devices did not accept the share"
-        scgkeg_audit fairshare.partial "ceiling=$total devices=$count share=$share failed=$failed"
+        # The retry is every cycle, and stays that way: a device that refused is
+        # carrying no share. The record is not: the same devices refusing the
+        # same share is one situation, and writing it every 30 s would rotate
+        # away the history the trail exists to keep. A different set of
+        # devices is a new situation and gets its own line.
+        if [ "$failed_list" != "$prev_failing" ]; then
+            scgkeg_audit fairshare.partial "ceiling=$total devices=$count share=$share failed=$failed"
+        fi
         printf 'fair share: %s kbit/s each, applied to %s of %s devices;%s did not accept it and will be retried on the next pass\n' \
             "$share" "$applied" "$count" "$failed_list"
         if [ "$held" -gt 0 ]; then

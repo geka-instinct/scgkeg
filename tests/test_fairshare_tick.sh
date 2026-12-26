@@ -10,6 +10,7 @@
 # PROOF: fairshare-status-policy-change-is-stale — the status says the policy changed since the share was applied, before any tick has re-divided
 # PROOF: fairshare-tick-keeps-the-old-ceiling-after-a-partial-pass — a pass that left a device refused does not record the new policy as applied, so the change is still there to retry
 # PROOF: fairshare-tick-applies-once-with-no-recorded-ceiling — a state that records no applied ceiling is unknown, not matching, so the policy in force is applied once
+# PROOF: fairshare-tick-records-a-partial-once — a device that keeps refusing does not write a partial record every cycle: the same failing set is one record, and the retry still happens on each tick
 # PROOF: fairshare-tick-follows-the-policy — a policy change with the device set unchanged re-applies on the next tick instead of leaving the devices on a slice from the old ceiling until the share ages out
 # PROOF: fairshare-tick-follows-the-device-set — a swap that keeps the count the same still re-applies, because the devices are not the ones the share was written for
 set -u
@@ -92,6 +93,33 @@ grep -v '^ceiling=' "$ST" > "$ST.tmp" && mv "$ST.tmp" "$ST"
 run_fair tick >/dev/null 2>&1
 assert_contains "$(cat "$LOG")" " 2048" "the tick applied the policy in force when the state recorded no ceiling"
 assert_eq "$(state_value ceiling)" "4096" "the re-apply recorded the ceiling it used"
+
+# (i) a device that keeps refusing is retried every cycle but recorded once:
+# the retry is the guard, the record is the history, and a record per cycle
+# would rotate the history away.
+AUDIT="$STATE/data/audit.log"
+engine
+printf '192.168.43.6' > "$TMP/refuse"
+printf 'LIMIT_KPS=1024\n' > "$POL"
+two_devices
+: > "$AUDIT"
+run_fair apply 1024 >/dev/null 2>&1
+tick1=$(applied_count)
+run_fair tick >/dev/null 2>&1
+tick2=$(applied_count)
+run_fair tick >/dev/null 2>&1
+tick3=$(applied_count)
+assert_eq "$(grep -c 'fairshare.partial' "$AUDIT" 2>/dev/null)" "1" "three passes over the same refusing device wrote one partial record"
+[ "$tick2" -gt "$tick1" ] && [ "$tick3" -gt "$tick2" ] && pass "the tick still retried on every pass" \
+    || fail "the tick stopped retrying the refused device"
+assert_eq "$(state_value failed)" "1" "the state still shows the failure waiting to be retried"
+assert_eq "$(state_value failing)" " aa:bb:cc:dd:ee:02" "the state records which device refused"
+
+# (j) a different failing set is a new situation and gets its own record
+printf '192.168.43.5' > "$TMP/refuse"
+run_fair tick >/dev/null 2>&1
+assert_eq "$(grep -c 'fairshare.partial' "$AUDIT" 2>/dev/null)" "2" "a different device refusing wrote a new partial record"
+rm -f "$TMP/refuse"
 
 # (b) a policy in force that disagrees with the recorded ceiling wins
 engine
