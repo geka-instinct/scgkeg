@@ -490,6 +490,7 @@ export default {
   "fair.preview": "Preview",
   "fair.apply": "Apply fair share",
   "fair.confirm": "Tap again to apply",
+  "job.fairApply": "Applying the fair share…",
   "fair.idle": "Preview first: it shows what each device would get before anything changes.",
   "diag.envTitle": "Environment",
   "diag.col.fact": "Fact",

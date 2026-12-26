@@ -492,6 +492,7 @@ export default {
   "fair.preview": "معاينة",
   "fair.apply": "طبق التوزيع العادل",
   "fair.confirm": "دوس تاني عشان تطبق",
+  "job.fairApply": "بيطبق التوزيع العادل…",
   "fair.idle": "اعمل معاينة الأول: بتقول كل جهاز هياخد كام قبل أي تغيير.",
   "diag.envTitle": "البيئة",
   "diag.col.fact": "البند",
