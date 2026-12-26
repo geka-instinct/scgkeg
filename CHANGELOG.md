@@ -2,7 +2,13 @@
 
 ## Unreleased
 
+### Fixed
+
+- **The captive portal probe page is served by BusyBox httpd's E404 target.** BusyBox never executes an E404 target as CGI, so a probe got a generic 404 and the page could not appear. The E404 target is now the static `probe.html`, which refreshes to `/cgi-bin/register?from=probe`; the known probe paths (`generate_204`, `gen_204`, `hotspot-detect.html`, `ncsi.txt`, `connecttest.txt`, `success.txt`, `canonical.html`) are static files too, and the build fails if any of them is missing.
+
 ### Tests
+
+- **Both probe reply styles are asserted on the path a client actually takes.** With the default 200 style an unregistered `?from=probe` refresh serves the name form in place; with the 302 style it redirects to the gateway portal page. Neither reply-set arm is left without a test.
 
 - **Trial expiry is asserted on the expiry path.** A trial armed with the probe method is proven to remove its control, probe, raw and forwarding chains and its 443 rejection when it expires, not only the nat jump, so a teardown that leaks on the path a user actually hits now fails the suite.
 

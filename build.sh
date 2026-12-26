@@ -30,7 +30,11 @@ MODULE_ID=$(sed -n 's/^id=//p' module.prop | head -1)
 # The captive portal tree ships with the module: without the page the server
 # has nothing to serve and the arming self-test refuses, and without the CGI
 # the register button cannot work. Fail the build rather than ship either.
-for portal_file in webroot-portal/index.html webroot-portal/cgi-bin/register \
+for portal_file in webroot-portal/index.html webroot-portal/probe.html \
+    webroot-portal/generate_204 webroot-portal/gen_204 \
+    webroot-portal/hotspot-detect.html webroot-portal/ncsi.txt \
+    webroot-portal/connecttest.txt webroot-portal/canonical.html \
+    webroot-portal/success.txt webroot-portal/cgi-bin/register \
     webroot-portal/cgi-bin/ping; do
     [ -f "$portal_file" ] || { printf '%s is missing\n' "$portal_file" >&2; exit 1; }
 done

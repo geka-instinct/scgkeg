@@ -941,18 +941,29 @@ assert_contains "$page" 'Set-Cookie: scgkeg_id=' 'registration sets the per-devi
 bound=$(printf '%s' "$page" | sed -n 's/.*scgkeg_id=\([A-Za-z0-9_-]*\).*/\1/p' | head -n 1)
 page=$(cgi GET /cgi-bin/register "scgkeg_id=$bound")
 assert_contains "$page" 'جهازك مسجل يا Ahmed Phone' 'reopening the page shows the registered state and name'
+# In production the probe paths are static files and the E404 page, so a
+# probe never reaches this CGI with a probe URI; these assertions still hold
+# the CGI's own arms directly. The refresh a client actually follows from the
+# static page is the ?from=probe one, asserted last.
 page=$(cgi GET /generate_204 "scgkeg_id=$bound")
 assert_contains "$page" '204 No Content' 'a registered device probe gets a clean 204'
 page=$(cgi GET /check_network_status.txt "scgkeg_id=$bound")
 case "$page" in *'Status: 200 OK'*'NetworkManager is online'*) pass 'the Android network-status probe returns HTTP 200 with the online message' ;; *) fail 'the Android network-status probe returns HTTP 200 with the online message' ;; esac
 page=$(cgi GET /wifiredirect.html "scgkeg_id=$bound")
 assert_contains "$page" '204 No Content' 'the Wi-Fi redirect probe gets a clean 204'
+page=$(cgi GET '/cgi-bin/register?from=probe' "scgkeg_id=$bound")
+assert_contains "$page" '204 No Content' 'a registered probe refresh still gets a clean 204'
 run_script portal.sh delete aa:bb:cc:dd:ee:01 >/dev/null 2>&1
-page=$(cgi GET /generate_204)
-assert_contains "$page" 'name="name"' 'an unregistered probe is answered 200 with the page in place by default'
+
+# The unregistered arms of the same CGI, on the path a client actually takes:
+# the static probe page refreshes to ?from=probe, and the saved reply style
+# decides whether the device gets the form in place or a redirect to the
+# portal page. Without these the two reply-set arms had no test at all.
+page=$(cgi GET '/cgi-bin/register?from=probe')
+assert_contains "$page" 'name="name"' 'an unregistered probe refresh is answered with the page in place by default'
 run_script portal.sh reply-set 302 >/dev/null 2>&1
-page=$(cgi GET /generate_204)
-assert_contains "$page" '302 Found' 'with the 302 style an unregistered probe is redirected'
+page=$(cgi GET '/cgi-bin/register?from=probe')
+assert_contains "$page" '302 Found' 'with the 302 style an unregistered probe refresh is redirected'
 assert_contains "$page" "Location: http://$GW/cgi-bin/register" 'the redirect names the gateway portal page'
 run_script portal.sh reply-set 200 >/dev/null 2>&1
 
@@ -1033,7 +1044,9 @@ assert_not_contains "$report" 'trial_seconds_left=-' 'and never prints a negativ
 
 # --- the webroot ------------------------------------------------------------
 
-for f in index.html cgi-bin/register cgi-bin/ping; do
+for f in index.html probe.html generate_204 gen_204 hotspot-detect.html \
+    ncsi.txt connecttest.txt canonical.html success.txt \
+    cgi-bin/register cgi-bin/ping; do
     if [ -f "$PROJECT_ROOT/webroot-portal/$f" ]; then
         pass "webroot-portal/$f exists"
     else
@@ -1053,5 +1066,14 @@ else
     fail "packaged build failed, cannot verify CGI exec bit"
 fi
 assert_not_contains "$(cat "$PROJECT_ROOT/webroot-portal/cgi-bin/register" 2>/dev/null)" 'REMOTE_ADDR}' "the CGI never trusts the address as the identity"
+
+# BusyBox httpd serves its E404 target as a static file and never runs it
+# as CGI, so the target must be the static probe page (no leading slash,
+# or httpd cannot find it), meta-refreshing to the register CGI.
+assert_contains "$(cat "$PROJECT_ROOT/scripts/portal.sh")" "E404:probe.html" 'the E404 target is the static probe page'
+assert_not_contains "$(cat "$PROJECT_ROOT/scripts/portal.sh")" "E404:/cgi-bin/register" 'the E404 target is never the CGI itself'
+assert_contains "$(cat "$PROJECT_ROOT/webroot-portal/probe.html" 2>/dev/null)" 'url=/cgi-bin/register?from=probe' 'the probe page refreshes to the register CGI'
+page=$(cgi GET '/cgi-bin/register?from=probe')
+assert_contains "$page" 'name="name"' 'an unregistered probe refresh lands on the name form'
 
 finish
