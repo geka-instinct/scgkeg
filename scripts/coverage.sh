@@ -84,6 +84,12 @@ if [ -n "$probe_iface" ]; then
     now_signature=$(scgkeg_probe_signature "$probe_iface" 2>/dev/null || true)
 fi
 probe_stale=0
+probe_nosig=0
+if [ -n "$probe_verdict" ] && [ -z "$probe_signature" ]; then
+    # A record without a signature cannot be tied to any policy, so it is not
+    # a measurement this report can stand behind.
+    probe_nosig=1
+fi
 if [ -n "$probe_signature" ] && [ -n "$now_signature" ] && [ "$probe_signature" != "$now_signature" ]; then
     probe_stale=1
 fi
@@ -119,7 +125,10 @@ if [ "$tc_ok" != "1" ] || [ "$htb" != "1" ]; then
     printf 'device-up|unsupported|no ingress police can be installed here: %s\n' \
         "$([ "$tc_ok" = "1" ] && printf 'this tc has no htb qdisc' || printf 'tc is missing')"
 else
-    if [ "$probe_stale" = "1" ]; then
+    if [ "$probe_nosig" = "1" ]; then
+        printf 'global-up|unknown|the recorded result carries no policy signature, so it cannot be known whether that measurement still applies; re-run the upload probe while a client uploads\n'
+        printf 'device-up|unknown|the recorded result carries no policy signature, so it cannot be known whether that measurement still applies; re-run the upload probe while a client uploads\n'
+    elif [ "$probe_stale" = "1" ]; then
         printf 'global-up|unknown|the recorded measurement is stale: the policy changed since the probe ran, so re-run the upload probe while a client uploads\n'
         printf 'device-up|unknown|the recorded measurement is stale: the policy changed since the probe ran, so re-run the upload probe while a client uploads\n'
     else

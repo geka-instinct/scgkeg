@@ -6,7 +6,7 @@
 # with a device fixture: a real tc on the test machine would otherwise answer
 # for the phone (the no-tc fixture still finds /usr/sbin/tc here).
 #
-# PROOF: coverage-upload-is-measured — the upload side takes its state from the upload probe's recorded verdict and from nothing else
+# PROOF: coverage-upload-is-measured — the upload side takes its state from the upload probe's recorded verdict and the policy signature that says whether that verdict still applies, and from nothing else
 # PROOF: coverage-no-measurement-is-unknown — with the police installed and no recorded measurement the upload side is unknown, never supported and never limited
 # PROOF: coverage-state-names-no-enforcement — the four states are supported, limited, unsupported and unknown, and no line says a limit is in force
 # PROOF: coverage-portal-unproven — the portal line says that the login page appearing to a client is unproven rather than reporting a working portal
@@ -35,7 +35,7 @@ now_signature() {
 }
 record_probe() {
     # $1 verdict, $2 fraction percent, $3 reason, $4 signature (default: current)
-    _rp_sig="${4:-$(now_signature)}"
+    if [ "$#" -ge 4 ]; then _rp_sig="$4"; else _rp_sig=$(now_signature); fi
     mkdir -p "$SCGKEG_DATA_DIR"
     {
         printf 'verdict=%s\n' "$1"
@@ -171,6 +171,13 @@ assert_not_contains "$out" "global-up|limited" "a stale measurement never reads 
 record_probe enforced 100 "police saw the whole upload" "$(now_signature)"
 out=$(run_fake 2>&1)
 assert_contains "$out" "global-up|supported|the upload probe measured the police seeing the client upload" "a measurement under the current policy still reads as measured"
+
+# A record with no signature at all cannot be tied to a policy, so it is not a
+# measurement either.
+record_probe enforced 95 "police saw the upload" ""
+out=$(run_fake 2>&1)
+assert_contains "$out" "global-up|unknown|the recorded result carries no policy signature" "a record without a signature is unknown and says why"
+assert_not_contains "$out" "global-up|supported" "a record without a signature never reads as measured"
 
 # (i) the engine must not publish an unmeasured value under a measured name.
 grep -q 'tc_ingress=' "$PROJECT_ROOT/scripts/qos_engine.sh" \
