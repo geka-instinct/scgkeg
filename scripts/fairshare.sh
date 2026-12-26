@@ -185,10 +185,22 @@ cmd_apply() {
             if [ -n "$prev_share" ] && [ "$rate" = "$prev_share" ]; then
                 case " $prev_owned " in *" $mac "*) ours=1 ;; esac
             fi
-            if [ "$ours" -eq 0 ] && [ "$rate" -lt "$share" ]; then
+            # Any explicit limit a person set is kept, above the share as well
+            # as below it. The earlier form only kept limits under the share,
+            # so a device set to 4096 was quietly overwritten with the 512 share
+            # and then recorded as fair sharing's own - the person's number was
+            # gone and could not come back. A limit that is above the share is
+            # still somebody's decision, and fair sharing is not entitled to
+            # destroy it: the share goes to the devices that have no limit of
+            # their own.
+            if [ "$ours" -eq 0 ]; then
                 held=$((held + 1))
                 held_list="$held_list $mac"
-                printf 'kept: %s at its own %s kbit/s, under the %s share\n' "$mac" "$rate" "$share"
+                if [ "$rate" -ge "$share" ]; then
+                    printf 'kept: %s at its own %s kbit/s, above the %s share\n' "$mac" "$rate" "$share"
+                else
+                    printf 'kept: %s at its own %s kbit/s, under the %s share\n' "$mac" "$rate" "$share"
+                fi
                 continue
             fi
         fi

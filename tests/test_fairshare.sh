@@ -1,6 +1,8 @@
 #!/bin/sh
 # Fair sharing, as a plan: the slice each active device would get.
 #
+# PROOF: fairshare-keeps-an-explicit-limit-above-the-share — a device whose own limit is above the share keeps it, is not overwritten with the share, and is not recorded as fair sharing's own
+#
 # Nothing here applies anything, and the tests are written to keep it that way:
 # the arithmetic is checked against numbers a person can verify, the remainder
 # is reported rather than handed out, an offline device is not counted, and the
@@ -126,5 +128,29 @@ grep -q 'FAIRSHARE" tick' "$PROJECT_ROOT/service.sh" \
     && pass "the loop ticks fair sharing" || fail "the loop does not tick fair sharing"
 grep -q 'if \[ -f "$FAIRSHARE" \]' "$PROJECT_ROOT/service.sh" \
     && pass "a build without the script skips it" || fail "the loop does not guard the tick"
+
+# (i) an explicit limit ABOVE the share is kept, not overwritten. The earlier
+# form only preserved limits under the share, so a device set to 4096 was
+# silently given the 512 share and then recorded as fair sharing's own; the
+# person's number was gone and the tick never brought it back.
+write_fixtures
+{
+    printf 'id1|192.168.43.5|aa:bb:cc:dd:ee:01|online|wlan1|-|-|1\n'
+    printf 'id2|192.168.43.6|aa:bb:cc:dd:ee:02|online|wlan1|-|-|1\n'
+} > "$DEV"
+printf 'LIMIT_KPS=1024\n' > "$POL"
+mkdir -p "$STATE/data"
+{
+    printf '192.168.43.5|4096\n'
+    printf '192.168.43.6|100\n'
+} > "$STATE/data/qos.devices"
+out=$(run_script fairshare.sh apply 1024 2>&1)
+assert_contains "$out" "kept: aa:bb:cc:dd:ee:01 at its own 4096 kbit/s, above the 512 share" "a limit above the share is kept and named as above it"
+assert_contains "$out" "kept: aa:bb:cc:dd:ee:02 at its own 100 kbit/s, under the 512 share" "a limit under the share is kept as before"
+assert_contains "$(cat "$STATE/data/qos.devices" 2>/dev/null)" "192.168.43.5|4096" "the device above the share still carries its own limit"
+assert_contains "$(cat "$STATE/data/qos.devices" 2>/dev/null)" "192.168.43.6|100" "the device under the share still carries its own limit"
+assert_not_contains "$(cat "$STATE/data/qos.devices" 2>/dev/null)" "192.168.43.5|512" "the device above the share was not overwritten with the share"
+assert_contains "$(cat "$STATE/data/fairshare.state" 2>/dev/null)" "owned=" "the state records no device as fair sharing's own"
+assert_not_contains "$(sed -n 's/^owned=//p' "$STATE/data/fairshare.state" 2>/dev/null)" "aa:bb:cc:dd:ee:01" "the overwritten device is not recorded as ours"
 
 finish
