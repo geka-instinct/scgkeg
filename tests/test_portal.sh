@@ -955,6 +955,18 @@ page=$(cgi GET '/cgi-bin/register?from=probe' "scgkeg_id=$bound")
 assert_contains "$page" '204 No Content' 'a registered probe refresh still gets a clean 204'
 run_script portal.sh delete aa:bb:cc:dd:ee:01 >/dev/null 2>&1
 
+# The unregistered arms of the same CGI, on the path a client actually takes:
+# the static probe page refreshes to ?from=probe, and the saved reply style
+# decides whether the device gets the form in place or a redirect to the
+# portal page. Without these the two reply-set arms had no test at all.
+page=$(cgi GET '/cgi-bin/register?from=probe')
+assert_contains "$page" 'name="name"' 'an unregistered probe refresh is answered with the page in place by default'
+run_script portal.sh reply-set 302 >/dev/null 2>&1
+page=$(cgi GET '/cgi-bin/register?from=probe')
+assert_contains "$page" '302 Found' 'with the 302 style an unregistered probe refresh is redirected'
+assert_contains "$page" "Location: http://$GW/cgi-bin/register" 'the redirect names the gateway portal page'
+run_script portal.sh reply-set 200 >/dev/null 2>&1
+
 
 # --- an expired trial takes every chain it installed with it ---------------
 # The expiry path is the one a user actually hits: the window closes while the
