@@ -57,7 +57,6 @@ CAPS=$("$SCGKEG_SH" "$SCRIPT_DIR/qos_engine.sh" capabilities 2>/dev/null) || tru
 tc_ok=$(cap tc_available)
 htb=$(cap tc_htb)
 ip_ok=$(cap ip_available)
-ingress=$(cap tc_ingress)
 v6=$(cap tc_ipv6)
 v6_err=$(cap tc_ipv6_error)
 fq=$(cap tc_fq_codel)
@@ -73,6 +72,21 @@ probe_verdict=$(probe_field verdict)
 probe_fraction=$(probe_field fraction_percent)
 probe_reason=$(probe_field reason)
 probe_window=$(probe_field window)
+probe_signature=$(probe_field signature)
+probe_iface=$(probe_field iface)
+
+# A measurement belongs to the policy that was in force when it ran. The probe
+# records a signature of that policy, and common.sh carries the same guard for
+# the upload status line, so the report asks the same question rather than
+# trusting a number that a later change made meaningless.
+now_signature=""
+if [ -n "$probe_iface" ]; then
+    now_signature=$(scgkeg_probe_signature "$probe_iface" 2>/dev/null || true)
+fi
+probe_stale=0
+if [ -n "$probe_signature" ] && [ -n "$now_signature" ] && [ "$probe_signature" != "$now_signature" ]; then
+    probe_stale=1
+fi
 probe_measured=""
 if [ -n "$probe_fraction" ]; then
     probe_measured="${probe_fraction}%"
@@ -105,6 +119,10 @@ if [ "$tc_ok" != "1" ] || [ "$htb" != "1" ]; then
     printf 'device-up|unsupported|no ingress police can be installed here: %s\n' \
         "$([ "$tc_ok" = "1" ] && printf 'this tc has no htb qdisc' || printf 'tc is missing')"
 else
+    if [ "$probe_stale" = "1" ]; then
+        printf 'global-up|unknown|the recorded measurement is stale: the policy changed since the probe ran, so re-run the upload probe while a client uploads\n'
+        printf 'device-up|unknown|the recorded measurement is stale: the policy changed since the probe ran, so re-run the upload probe while a client uploads\n'
+    else
     case "$probe_verdict" in
         enforced)
             printf 'global-up|supported|the upload probe measured the police seeing the client upload%s\n' "${probe_measured:+ ($probe_measured)}"
@@ -127,6 +145,7 @@ else
             printf 'device-up|unknown|no traffic measurement recorded yet: run the upload probe while a client uploads\n'
             ;;
     esac
+    fi
 fi
 
 case "$v6" in

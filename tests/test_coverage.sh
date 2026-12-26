@@ -10,6 +10,7 @@
 # PROOF: coverage-no-measurement-is-unknown — with the police installed and no recorded measurement the upload side is unknown, never supported and never limited
 # PROOF: coverage-state-names-no-enforcement — the four states are supported, limited, unsupported and unknown, and no line says a limit is in force
 # PROOF: coverage-portal-unproven — the portal line says that the login page appearing to a client is unproven rather than reporting a working portal
+# PROOF: coverage-stale-measurement-is-unknown — a recorded measurement whose policy signature no longer matches is reported unknown with the command to re-measure, never as a measurement
 set -u
 . "$(dirname "$0")/lib.sh"
 write_fixtures
@@ -27,8 +28,14 @@ run_fake() {
     "$TEST_SH" "$TMP/fake/scripts/coverage.sh" "$@"
 }
 # The probe's recorded result, in the format datapath_probe.sh writes.
+# The signature coverage.sh compares against, computed the way the module
+# computes it rather than by copying the formula into the test.
+now_signature() {
+    ( . "$PROJECT_ROOT/scripts/common.sh" >/dev/null 2>&1; scgkeg_probe_signature wlan1 )
+}
 record_probe() {
-    # $1 verdict, $2 fraction percent, $3 reason
+    # $1 verdict, $2 fraction percent, $3 reason, $4 signature (default: current)
+    _rp_sig="${4:-$(now_signature)}"
     mkdir -p "$SCGKEG_DATA_DIR"
     {
         printf 'verdict=%s\n' "$1"
@@ -43,15 +50,16 @@ record_probe() {
         printf 'police_dropped=3\n'
         printf 'police_nodes=1\n'
         printf 'fraction_percent=%s\n' "${2:-}"
+        printf 'signature=%s\n' "$_rp_sig"
     } > "$PROBE"
 }
 no_probe() { rm -f "$PROBE"; }
 
 HEALTHY='#!/bin/sh
-printf '"'"'tc_available=1\ntc_htb=1\nip_available=1\ntc_ingress=1\ntc_ipv6=1\ntc_fq_codel=available\n'"'"'
+printf '"'"'tc_available=1\ntc_htb=1\nip_available=1\ntc_ipv6=1\ntc_fq_codel=available\n'"'"'
 '
 NOTC='#!/bin/sh
-printf '"'"'tc_available=0\ntc_htb=0\nip_available=1\ntc_ingress=0\ntc_ipv6=unknown\n'"'"'
+printf '"'"'tc_available=0\ntc_htb=0\nip_available=1\ntc_ipv6=unknown\n'"'"'
 '
 
 # (a) a device where everything works, with a measurement behind the upload line
@@ -119,7 +127,7 @@ assert_contains "$out" "global-up|unknown|the upload probe ran and could not dec
 # (e) an undecided check is unknown, never supported
 stub_engine <<'CAPS'
 #!/bin/sh
-printf 'tc_available=1\ntc_htb=1\nip_available=1\ntc_ingress=1\ntc_ipv6=unknown\ntc_fq_codel=unknown\n'
+printf 'tc_available=1\ntc_htb=1\nip_available=1\ntc_ipv6=unknown\ntc_fq_codel=unknown\n'
 CAPS
 record_probe enforced 90 "measured"
 out=$(run_fake 2>&1)
@@ -130,7 +138,7 @@ assert_not_contains "$out" "ipv6-limits|supported" "an unprobed check is never r
 # (f) a rejected probe is unsupported and carries the engine's reason
 stub_engine <<'CAPS'
 #!/bin/sh
-printf 'tc_available=1\ntc_htb=1\nip_available=1\ntc_ingress=1\ntc_ipv6=0\ntc_ipv6_error=this tc rejects match ip6\n'
+printf 'tc_available=1\ntc_htb=1\nip_available=1\ntc_ipv6=0\ntc_ipv6_error=this tc rejects match ip6\n'
 CAPS
 assert_contains "$(run_fake 2>&1)" "ipv6-limits|unsupported|this tc rejects match ip6" "a rejected probe carries the engine's reason"
 
@@ -147,6 +155,27 @@ out=$(run_fake 2>&1)
 SCGKEG_IPTABLES="$BIN/iptables"
 export SCGKEG_IPTABLES
 assert_contains "$out" "portal|unsupported|iptables is missing" "without iptables the portal cannot redirect at all"
+
+# (h) a measurement taken under a policy that has since changed is stale. The
+# reviewer reproduced this: a record carrying verdict=enforced and a signature
+# from another policy printed "the upload probe measured..." while the policy
+# was no longer the one that was measured.
+stub_engine <<CAPS
+$HEALTHY
+CAPS
+record_probe enforced 100 "police saw the whole upload" "wlan1|99|none|0"
+out=$(run_fake 2>&1)
+assert_contains "$out" "global-up|unknown|the recorded measurement is stale: the policy changed since the probe ran" "a measurement from another policy is unknown, not a measurement"
+assert_not_contains "$out" "global-up|supported" "a stale measurement never reads as a measurement"
+assert_not_contains "$out" "global-up|limited" "a stale measurement never reads as a partial result"
+record_probe enforced 100 "police saw the whole upload" "$(now_signature)"
+out=$(run_fake 2>&1)
+assert_contains "$out" "global-up|supported|the upload probe measured the police seeing the client upload" "a measurement under the current policy still reads as measured"
+
+# (i) the engine must not publish an unmeasured value under a measured name.
+grep -q 'tc_ingress=' "$PROJECT_ROOT/scripts/qos_engine.sh" \
+    && fail "the engine still publishes tc_ingress, which is htb under a measured name" \
+    || pass "the engine publishes no tc_ingress line"
 
 # (h) no engine at all is an error, not an empty list: an empty list would read
 # like a device where nothing works.

@@ -1555,7 +1555,6 @@ capabilities() (
     printf 'tc_clsact=%s\n' "$(scgkeg_tc qdisc show 2>/dev/null | "$SCGKEG_GREP" -q 'clsact' && printf 1 || printf 0)"
     printf 'root_handle=%s\n' "$SCGKEG_ROOT_HANDLE"
     printf 'global_class=1:%s\n' "$SCGKEG_GLOBAL_CLASS"
-    printf 'tc_ingress=%s\n' "$SCGKEG_TC_HTB"
     printf 'tc_fq_codel=%s\n' "$(fq_codel_capability_text)"
     printf 'upload_mode=ingress-police\n'
     # tc_ipv6 is the live capability probe (common.sh): 1 when this tc and

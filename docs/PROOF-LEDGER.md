@@ -35,10 +35,11 @@ Device: unknown (no device record supplied)
 | `audit-every-state-change` | `test_audit` | every state-changing command the audit test enumerates in the dispatch tables of qos_engine, timers, quotas, groups and portal calls the audit writer, and the read-only commands it enumerates stay out of the trail | 51 passed, 0 failed |
 | `audit-record-shape` | `test_audit` | a record carries a UTC time, a source, a dotted action and a detail, and the trail can be filtered by source | 51 passed, 0 failed |
 | `audit-never-blocks` | `test_audit` | a trail that cannot be written does not fail the command it describes | 51 passed, 0 failed |
-| `coverage-upload-is-measured` | `test_coverage` | the upload side takes its state from the upload probe's recorded verdict and from nothing else | 30 passed, 0 failed |
-| `coverage-no-measurement-is-unknown` | `test_coverage` | with the police installed and no recorded measurement the upload side is unknown, never supported and never limited | 30 passed, 0 failed |
-| `coverage-state-names-no-enforcement` | `test_coverage` | the four states are supported, limited, unsupported and unknown, and no line says a limit is in force | 30 passed, 0 failed |
-| `coverage-portal-unproven` | `test_coverage` | the portal line says that the login page appearing to a client is unproven rather than reporting a working portal | 30 passed, 0 failed |
+| `coverage-upload-is-measured` | `test_coverage` | the upload side takes its state from the upload probe's recorded verdict and from nothing else | 35 passed, 0 failed |
+| `coverage-no-measurement-is-unknown` | `test_coverage` | with the police installed and no recorded measurement the upload side is unknown, never supported and never limited | 35 passed, 0 failed |
+| `coverage-state-names-no-enforcement` | `test_coverage` | the four states are supported, limited, unsupported and unknown, and no line says a limit is in force | 35 passed, 0 failed |
+| `coverage-portal-unproven` | `test_coverage` | the portal line says that the login page appearing to a client is unproven rather than reporting a working portal | 35 passed, 0 failed |
+| `coverage-stale-measurement-is-unknown` | `test_coverage` | a recorded measurement whose policy signature no longer matches is reported unknown with the command to re-measure, never as a measurement | 35 passed, 0 failed |
 | `groups-records-validated` | `test_groups` | a group name and its members are validated at the store: a duplicate name, an invalid name, a name carrying the record separator, and an invalid device address are each refused | 34 passed, 0 failed |
 | `ipv6-gate` | `test_ipv6` | the IPv6 gate mirrors the IPv4 shape and reports partial coverage | 132 passed, 0 failed |
 | `portal-trial-expiry-removal` | `test_portal` | an expired trial removes every chain it installed, not just the nat jump | 412 passed, 0 failed |
@@ -118,7 +119,7 @@ What `check` regenerates this file from. Editing it is editing the file.
 ```
 device: unknown (no device record supplied)
 result: test_audit|51 passed, 0 failed
-result: test_coverage|30 passed, 0 failed
+result: test_coverage|35 passed, 0 failed
 result: test_groups|34 passed, 0 failed
 result: test_ipv6|132 passed, 0 failed
 result: test_portal|412 passed, 0 failed
