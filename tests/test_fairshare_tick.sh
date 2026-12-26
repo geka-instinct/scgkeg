@@ -3,7 +3,8 @@
 # on b8a2676, each of which left a device unlimited or divided the wrong number.
 #
 # PROOF: fairshare-tick-retries-partial — a share some devices refused is retried on the next tick instead of being left as recorded
-# PROOF: fairshare-tick-uses-current-ceiling — the tick divides the ceiling in force now, not the one recorded when the share was applied
+# PROOF: fairshare-tick-uses-current-ceiling — with a policy in force that disagrees with the recorded ceiling, the tick divides the policy, not the recorded number
+# PROOF: fairshare-tick-keeps-the-last-ceiling-without-a-policy — with no policy in force the tick keeps the last recorded ceiling and says so, rather than dropping to no limit
 # PROOF: fairshare-tick-follows-the-device-set — a swap that keeps the count the same still re-applies, because the devices are not the ones the share was written for
 set -u
 . "$(dirname "$0")/lib.sh"
@@ -56,7 +57,7 @@ after=$(applied_count)
     || fail "the tick skipped a partial failure: the refused device is still unlimited"
 assert_eq "$(state_value failed)" "0" "the retry cleared the failure once the engine accepted the share"
 
-# (b) the ceiling is the policy in force, not the one recorded at apply time
+# (b) a policy in force that disagrees with the recorded ceiling wins
 engine
 : > "$LOG"
 printf 'LIMIT_KPS=8192\n' > "$POL"
@@ -72,6 +73,27 @@ case "$(cat "$LOG")" in
     *) pass "the tick did not apply the stale ceiling" ;;
 esac
 assert_eq "$(state_value ceiling)" "8192" "the state now records the ceiling that is actually in force"
+
+# (b2) no policy in force: the last recorded ceiling is kept, and said out loud
+engine
+: > "$LOG"
+printf 'LIMIT_KPS=1024\n' > "$POL"
+two_devices
+run_fair apply 1024 >/dev/null 2>&1
+rm -f "$POL"
+printf '1|192.168.43.5|aa:bb:cc:dd:ee:01|online|wlan1|-|-|1\n2|192.168.43.6|aa:bb:cc:dd:ee:02|online|wlan1|-|-|1\n3|192.168.43.7|aa:bb:cc:dd:ee:03|online|wlan1|-|-|1\n' > "$DEV"
+: > "$LOG"
+run_fair tick >/dev/null 2>&1
+assert_contains "$(cat "$LOG")" " 341" "with no policy the tick kept the last recorded ceiling (1024/3)"
+status_out=$(run_fair status 2>&1)
+assert_contains "$status_out" "ceiling source: last recorded, because no policy is in force" "the status says the ceiling did not come from a policy in force"
+case "$status_out" in
+    *"ceiling source: policy in force"*) fail "the status claimed a policy in force when there is none" ;;
+    *) pass "the status does not claim a policy that is not there" ;;
+esac
+printf 'LIMIT_KPS=1024\n' > "$POL"
+status_out=$(run_fair status 2>&1)
+assert_contains "$status_out" "ceiling source: policy in force" "with a policy in force the status says so"
 
 # (c) the count can be right while the devices are different
 engine

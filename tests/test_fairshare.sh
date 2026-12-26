@@ -105,12 +105,13 @@ run_script fairshare.sh tick >/dev/null 2>&1
 assert_eq "$(sed -n 's/^share=//p' "$STATE/data/fairshare.state")" "512" "a tick with no change keeps the share"
 
 printf 'id1|192.168.43.5|aa:bb:cc:dd:ee:01|online|wlan1|-|-|1\n' > "$DEV"
+# The ceiling is the policy in force, not the 1024 this test applied by hand.
+# The policy has to be there and has to disagree with the recorded ceiling, or
+# this assertion cannot tell the two apart: with no global.conf the tick falls
+# back to the recorded number either way and the check passes on the defect.
+printf 'LIMIT_KPS=8192\n' > "$POL"
 run_script fairshare.sh tick >/dev/null 2>&1 && pass "the tick ran after a device left" || fail "the tick failed"
-# The ceiling is the policy in force, not the 1024 this test applied by hand:
-# a tick that re-applied the recorded ceiling would divide a limit nobody is
-# running any more (the reviewer reproduced exactly that).
-policy_now=$(sed -n 's/^LIMIT_KPS=//p' "$POL" 2>/dev/null)
-assert_eq "$(sed -n 's/^share=//p' "$STATE/data/fairshare.state")" "$policy_now" "one device now gets the whole ceiling in force"
+assert_eq "$(sed -n 's/^share=//p' "$STATE/data/fairshare.state")" "8192" "one device gets the ceiling in force (8192), not the recorded 1024"
 assert_eq "$(sed -n 's/^count=//p' "$STATE/data/fairshare.state")" "1" "the state records the new count"
 
 # (m) the supervisor runs the tick, and tolerates a build without it

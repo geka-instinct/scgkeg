@@ -234,6 +234,14 @@ cmd_apply() {
 cmd_status() {
     [ -f "$FAIRSHARE_STATE" ] || { printf 'no fair share applied\n'; return 0; }
     printf 'ceiling: %s kbit/s\n' "$(state_field ceiling)"
+    if [ -z "$(recorded_rate)" ]; then
+        # The share keeps the last ceiling it was applied with, and saying so is
+        # the difference between a limit that is still there and one that looks
+        # like it came from a policy that no longer exists.
+        printf 'ceiling source: last recorded, because no policy is in force\n'
+    else
+        printf 'ceiling source: policy in force\n'
+    fi
     printf 'devices: %s\n' "$(state_field count)"
     printf 'share: %s kbit/s\n' "$(state_field share)"
     printf 'applied_at: %s\n' "$(state_field applied_at)"
@@ -266,8 +274,13 @@ cmd_tick() {
     # next pass to divide the limit they set, not the one it replaced. The
     # recorded ceiling is only a fallback for a state whose policy file is gone.
     ceiling=$(recorded_rate)
-    [ -n "$ceiling" ] || ceiling=$(state_field ceiling)
-    [ -n "$ceiling" ] || return 0
+    if [ -z "$ceiling" ]; then
+        # No policy in force: keep the last recorded ceiling rather than drop to
+        # no limit, and say out loud that this is where the number came from.
+        ceiling=$(state_field ceiling)
+        [ -n "$ceiling" ] || return 0
+        scgkeg_log "fairshare: no policy is recorded, so the last recorded ceiling ($ceiling kbit/s) is used"
+    fi
     want=$(state_field count)
     now=$(active_devices | "$SCGKEG_GREP" -c . 2>/dev/null || printf 0)
     case "$now" in ''|*[!0-9]*) now=0 ;; esac
