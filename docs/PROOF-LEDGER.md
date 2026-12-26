@@ -58,6 +58,7 @@ These are asserted by nothing here and need a real device:
 ## Undeclared tests
 
 - `test_analytics` declares no claim
+- `test_audit` declares no claim
 - `test_bundled_tc` declares no claim
 - `test_counters` declares no claim
 - `test_database` declares no claim
@@ -67,6 +68,7 @@ These are asserted by nothing here and need a real device:
 - `test_file_modes` declares no claim
 - `test_fixtures` declares no claim
 - `test_fq_codel` declares no claim
+- `test_groups` declares no claim
 - `test_honesty` declares no claim
 - `test_hotspot` declares no claim
 - `test_lint` declares no claim
@@ -81,7 +83,9 @@ These are asserted by nothing here and need a real device:
 - `test_tool_resolution` declares no claim
 - `test_update_json` declares no claim
 - `test_versioncode` declares no claim
+- `test_webui_audit` declares no claim
 - `test_webui_bridge` declares no claim
+- `test_webui_groups` declares no claim
 - `test_webui_i18n` declares no claim
 - `test_webui_job` declares no claim
 - `test_webui_status` declares no claim
