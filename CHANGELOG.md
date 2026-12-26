@@ -2,7 +2,15 @@
 
 ## Unreleased
 
+### Fixed
+
+- **An undo can no longer delete policy it never captured.** The undo point copied only the policy files that existed when it was taken, and the restore removed every policy file it had no copy of, so "this file did not exist then" and "this file was not captured" were the same thing. A change to the global limit could therefore delete a device's limit and report the undo as done. The point now carries a list of every policy file with whether it existed, the restore follows that list and nothing else, and a point from before the list is refused instead of guessed at. Three swallowed failures are now reported: a capture that fails leaves no point and says so, a point that cannot be promoted no longer turns a successful change into a reported failure but says the undo point is missing, and a reconcile that fails after a restore is a partial undo rather than a success. `tests/test_undo_files.sh` fails on the old code in 7 of its 11 assertions.
+
 ### Added
+
+- **Undo is on the Bandwidth page.** A card shows the point the last change left behind: what it would take back, how old it is, and how long it stays usable. The button arms first and says "tap again to undo", because an undo is a state change; an expired point disables it instead of inviting a tap the engine would refuse. The card states the two limits a user needs before tapping: one change only, and it expires after 24 hours.
+
+- **Undo the last policy change.** `qos_engine.sh undo` puts back the rate policy that was in force immediately before the last successful change, then reconciles the kernel so the files and the kernel never disagree; `undo-info` says what the point would take back and how long it stays usable. One level only: a new change replaces the point, it expires after 24 hours (refused with the reason, never applied silently), and a successful undo consumes it. The copy is taken before the command runs and promoted only if the command succeeded, so a change that failed and rolled itself back never becomes an undo point. A partial restore keeps the point, names what did not come back and exits non-zero, so it can be retried. Undo is itself a state change and is recorded in the audit trail. Rate policy only: timers, quotas, groups and the portal keep their own records and are not covered by this first version.
 
 - **An audit trail, separate from the debug log.** Every command that changes state writes one line through `scgkeg_audit`: UTC time, who asked (`cli`, `webui`, `timer`, `schedule`, `groups`), a dotted action name and what it was applied to. The trail lives in its own file, is 0600, keeps one previous generation, and `audit.sh` reads it back (`show`, `history`, `count`, `since`, `source`). The debug log rotates away in a few thousand lines and answers "what did the engine do"; this answers "who changed this limit, and when" weeks later. Two properties are enforced by `tests/test_audit.sh`: every state-changing command in the module's dispatch tables carries a record, and a trail that cannot be written never fails the command it describes.
 

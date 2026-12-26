@@ -553,6 +553,8 @@ function refreshPage(name, { automatic = false, freshDevices = false } = {}) {
     if (name === "dashboard") {
       await refreshDashboard();
       await Promise.all([refreshKernel(), refreshOffloadState()]);
+    } else if (name === "bandwidth") {
+      await refreshUndo();
     } else if (name === "devices") {
       await refreshDevices({ fresh: freshDevices });
       await refreshClients();
@@ -1053,6 +1055,47 @@ async function fillTrialReport() {
       reply: report.trial_reply,
       registered: report.trial_device_registered || "-",
     }) : "");
+}
+
+/* ---------- undo: the point the last change left behind ---------- */
+// qos_engine.sh undo-info prints four lines: change, age, state, files. The
+// card shows them as one sentence, and the button arms before it runs: an
+// undo is a state change, so it never happens on a single tap.
+function undoPointFrom(text) {
+  const out = { change: "", age: "", state: "", files: "" };
+  for (const line of String(text || "").split(/\r?\n/)) {
+    const match = /^(change|age|state|files):\s?(.*)$/.exec(line);
+    if (match) out[match[1]] = match[2];
+  }
+  return out;
+}
+
+async function refreshUndo() {
+  const state = $("undoState");
+  const button = $("undoLast");
+  if (!state) return;
+  try {
+    const read = await api.undoInfo();
+    if (!read.ok) {
+      state.textContent = t("common.notAvailable", { detail: orUnknown(read.stderr || read.code) });
+      if (button) button.disabled = true;
+      return;
+    }
+    const point = undoPointFrom(read.stdout);
+    if (!point.change) {
+      state.textContent = t("undo.none");
+      if (button) button.disabled = true;
+      return;
+    }
+    state.textContent = t("undo.point", { change: point.change, age: point.age, state: point.state });
+    if (button) {
+      button.disabled = point.state.indexOf("expired") === 0;
+      button.dataset.armed = "";
+      button.textContent = t("undo.button");
+    }
+  } catch (error) {
+    state.textContent = error.message;
+  }
 }
 
 /* ---------- audit trail: what changed, and who asked ---------- */
@@ -2284,6 +2327,34 @@ function bind() {
     }
   });
   $("refreshDevices")?.addEventListener("click", () => refreshPage("devices", { freshDevices: true }));
+  // Undo arms first: it is a state change, and the label says what it will
+  // take back before the second tap runs it.
+  $("undoLast")?.addEventListener("click", async event => {
+    const button = event.currentTarget;
+    if (!button.dataset.armed) {
+      button.dataset.armed = "1";
+      button.dataset.label = button.textContent;
+      button.textContent = t("undo.confirm");
+      clearTimeout(button._disarmTimer);
+      button._disarmTimer = setTimeout(() => {
+        delete button.dataset.armed;
+        if (button.dataset.label) button.textContent = button.dataset.label;
+      }, 6000);
+      return;
+    }
+    clearTimeout(button._disarmTimer);
+    delete button.dataset.armed;
+    if (button.dataset.label) button.textContent = button.dataset.label;
+    try {
+      busy(button, true);
+      notice(await runJob(t("job.undoing"), "qos_engine.sh", ["undo"]), "ok");
+      await Promise.all([refreshUndo(), refreshDashboard()]);
+    } catch (error) {
+      noticeError(error);
+    } finally {
+      busy(button, false);
+    }
+  });
   $("clearDevices")?.addEventListener("click", async event => {
     const button = event.currentTarget;
     try {

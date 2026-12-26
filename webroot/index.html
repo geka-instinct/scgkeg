@@ -137,6 +137,15 @@
       <p class="hint" data-i18n="dash.uploadHint">Upload is policed on the ingress of the hotspot interface.</p>
       <p class="hint" data-i18n="dash.verifyHint">A limit is only reported as applied after the backend reads the kernel state back.</p>
     </div>
+    <div class="card spaced">
+      <h2 data-i18n="undo.title">Undo the last change</h2>
+      <p class="hint" data-i18n="undo.hint">One change only: a new change replaces the point, and it expires after 24 hours.</p>
+      <div id="undoState" class="age" data-i18n="undo.none">Nothing to undo.</div>
+      <div class="row">
+        <button id="undoLast" class="danger" type="button" data-i18n="undo.button">Undo the last change</button>
+      </div>
+      <p class="hint" data-i18n="undo.afterHint">Undo puts the previous rate policy back and reconciles the kernel to it. It is recorded in the audit trail.</p>
+    </div>
   </section>
 
   <section id="devices" aria-labelledby="screenDevices">

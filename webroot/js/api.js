@@ -842,6 +842,15 @@ export const api = {
     if (!Number.isInteger(count) || count < 1 || count > 500) throw new Error(say("api.auditCount", "Invalid audit line count."));
     return runStatus("audit.sh", ["show", String(count)]);
   },
+  // What the undo point holds, and taking it back. Both go through the
+  // engine, so the restore and the reconcile are the same code the command
+  // line uses.
+  async undoInfo() {
+    return runStatus("qos_engine.sh", ["undo-info"]);
+  },
+  async undoLast() {
+    return run("qos_engine.sh", ["undo"]);
+  },
   async groups() {
     return runStatus("groups.sh", ["list"]);
   },
