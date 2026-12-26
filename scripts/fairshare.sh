@@ -38,10 +38,38 @@ POLICY_FILE="${SCGKEG_POLICY_FILE:-$SCGKEG_DATA_DIR/global.conf}"
 DEVICES_FILE="${SCGKEG_DEVICES_FILE:-$SCGKEG_DATA_DIR/devices.conf}"
 FAIRSHARE_STATE="${SCGKEG_FAIRSHARE_STATE:-$SCGKEG_DATA_DIR/fairshare.state}"
 LIST_FILE="${SCGKEG_FAIRSHARE_LIST:-$SCGKEG_RUN_DIR/fairshare.list}"
+QOS_DEVICES_FILE="${SCGKEG_QOS_DEVICES_FILE:-$SCGKEG_DATA_DIR/qos.devices}"
+# How long a recorded share may stand before it is called stale even when the
+# number of devices has not moved. Count alone was the old test, and a share
+# applied last week looked as fresh as one applied a minute ago.
+FAIRSHARE_MAX_AGE="${SCGKEG_FAIRSHARE_MAX_AGE:-1800}"
 
 recorded_rate() {
     [ -f "$POLICY_FILE" ] || return 0
     "$SCGKEG_SED" -n 's/^LIMIT_KPS=//p' "$POLICY_FILE" 2>/dev/null | "$SCGKEG_HEAD" -n 1
+}
+
+is_uint() {
+    case "${1:-}" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac
+}
+
+# The rate a device carries in the engine's own records, which is where an
+# explicit per-device limit lives: ip|kbps|class|iface|stamp.
+device_recorded_rate() {
+    [ -f "$QOS_DEVICES_FILE" ] || return 0
+    "$SCGKEG_AWK" -F'|' -v ip="$1" '$1 == ip { print $2; exit }' "$QOS_DEVICES_FILE" 2>/dev/null
+}
+
+# Seconds since the recorded share was applied, from the epoch kept next to the
+# human stamp. Empty when the state predates the epoch: the caller says the age
+# is unknown rather than calling an old share fresh.
+state_age_seconds() {
+    applied=$(state_field applied_epoch)
+    is_uint "$applied" || return 1
+    now=$("$SCGKEG_DATE" -u '+%s' 2>/dev/null) || return 1
+    is_uint "$now" || return 1
+    [ "$now" -ge "$applied" ] || return 1
+    printf '%s\n' "$((now - applied))"
 }
 
 # mac|address for every device the manager marked online, one per line.
@@ -64,6 +92,9 @@ state_write() {
         printf 'share=%s\n' "$3"
         printf 'applied_at=%s\n' "$4"
         printf 'failed=%s\n' "${5:-0}"
+        printf 'held=%s\n' "${6:-0}"
+        printf 'owned=%s\n' "${7:-}"
+        printf 'applied_epoch=%s\n' "$("$SCGKEG_DATE" -u '+%s' 2>/dev/null)"
     } > "$FAIRSHARE_STATE.new" 2>/dev/null || return 1
     "$SCGKEG_CHMOD" 0600 "$FAIRSHARE_STATE.new" 2>/dev/null || true
     "$SCGKEG_MV" -f "$FAIRSHARE_STATE.new" "$FAIRSHARE_STATE" 2>/dev/null || return 1
@@ -131,12 +162,35 @@ cmd_apply() {
     printf '%s\n' "$rows" > "$LIST_FILE" || return 1
     applied=0
     failed=0
+    held=0
     failed_list=""
+    held_list=""
+    owned_list=""
+    prev_share=$(state_field share)
+    prev_owned=$(state_field owned)
     while IFS='|' read -r mac ip iface; do
         [ -n "$ip" ] || continue
-        if "$SCGKEG_SH" "$SCRIPT_DIR/qos_engine.sh" apply-device "$ip" "$share" "${iface:-}" >/dev/null 2>&1; then
+        target=$share
+        rate=$(device_recorded_rate "$ip")
+        if is_uint "$rate" && [ "$rate" -gt 0 ]; then
+            # A rate fair sharing itself wrote last time is not somebody's
+            # explicit limit: it moves with the share. Anything else is a limit
+            # a person set, and fair sharing never raises one.
+            ours=0
+            if [ -n "$prev_share" ] && [ "$rate" = "$prev_share" ]; then
+                case " $prev_owned " in *" $mac "*) ours=1 ;; esac
+            fi
+            if [ "$ours" -eq 0 ] && [ "$rate" -lt "$share" ]; then
+                held=$((held + 1))
+                held_list="$held_list $mac"
+                printf 'kept: %s at its own %s kbit/s, under the %s share\n' "$mac" "$rate" "$share"
+                continue
+            fi
+        fi
+        if "$SCGKEG_SH" "$SCRIPT_DIR/qos_engine.sh" apply-device "$ip" "$target" "${iface:-}" >/dev/null 2>&1; then
             applied=$((applied + 1))
-            printf 'applied: %s %s kbit/s\n' "$mac" "$share"
+            owned_list="$owned_list $mac"
+            printf 'applied: %s %s kbit/s\n' "$mac" "$target"
         else
             failed=$((failed + 1))
             failed_list="$failed_list $mac"
@@ -144,6 +198,13 @@ cmd_apply() {
         fi
     done < "$LIST_FILE"
     "$SCGKEG_RM" -f "$LIST_FILE" 2>/dev/null || true
+    if [ "$applied" -eq 0 ] && [ "$held" -eq "$count" ]; then
+        # Every device carries a lower limit of its own. Nothing was changed,
+        # and recording a share here would claim a slice no device is on.
+        scgkeg_audit fairshare.held "ceiling=$total devices=$count share=$share"
+        printf 'nothing to apply: all %s devices carry their own limit below the %s share\n' "$count" "$share"
+        return 0
+    fi
     if [ "$applied" -eq 0 ]; then
         # Nothing reached the kernel. Recording a share here would put a number
         # on the page that no device is shaped by.
@@ -152,12 +213,15 @@ cmd_apply() {
         printf 'refused: none of the %s devices accepted the share, so nothing is recorded as applied\n' "$count" >&2
         return 1
     fi
-    state_write "$total" "$count" "$share" "$("$SCGKEG_DATE" -u '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" "$failed" || return 1
+    state_write "$total" "$count" "$share" "$("$SCGKEG_DATE" -u '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" "$failed" "$held" "$owned_list" || return 1
     if [ "$failed" -gt 0 ]; then
         scgkeg_warn "fairshare: $failed of $count devices did not accept the share"
         scgkeg_audit fairshare.partial "ceiling=$total devices=$count share=$share failed=$failed"
         printf 'fair share: %s kbit/s each, applied to %s of %s devices;%s did not accept it and will be retried on the next pass\n' \
             "$share" "$applied" "$count" "$failed_list"
+        if [ "$held" -gt 0 ]; then
+            printf 'kept under their own limit:%s\n' "$held_list"
+        fi
         return 1
     fi
     scgkeg_audit fairshare.apply "ceiling=$total devices=$count share=$share"
@@ -173,10 +237,20 @@ cmd_status() {
     printf 'applied_at: %s\n' "$(state_field applied_at)"
     failed=$(state_field failed)
     case "$failed" in ''|0) ;; *) printf 'partly applied: %s device(s) did not accept the share\n' "$failed" ;; esac
+    held=$(state_field held)
+    case "$held" in ''|0) ;; *) printf 'held: %s device(s) keep their own lower limit\n' "$held" ;; esac
     now=$(active_devices | "$SCGKEG_GREP" -c . 2>/dev/null || printf 0)
     printf 'active now: %s\n' "$now"
     if [ "$now" != "$(state_field count)" ]; then
         printf 'stale: the number of active devices changed, so the slices no longer match\n'
+    fi
+    # The count is not the only way a share goes out of date: the same devices
+    # an hour later are not the same situation, and the page has to say so.
+    age=$(state_age_seconds)
+    if [ -z "$age" ]; then
+        printf 'stale: applied at %s, and how long ago that was is not recorded\n' "$(state_field applied_at)"
+    elif [ "$age" -gt "$FAIRSHARE_MAX_AGE" ]; then
+        printf 'stale: applied %s s ago, older than %s s\n' "$age" "$FAIRSHARE_MAX_AGE"
     fi
 }
 
@@ -190,7 +264,19 @@ cmd_tick() {
     want=$(state_field count)
     now=$(active_devices | "$SCGKEG_GREP" -c . 2>/dev/null || printf 0)
     case "$now" in ''|*[!0-9]*) now=0 ;; esac
-    [ "$now" = "$want" ] && return 0
+    if [ "$now" = "$want" ]; then
+        # Same devices, but a share that has stood longer than it may is not
+        # evidence that the kernel still holds it.
+        age=$(state_age_seconds)
+        case "$age" in ''|*[!0-9]*) return 0 ;; esac
+        [ "$age" -gt "$FAIRSHARE_MAX_AGE" ] || return 0
+        scgkeg_log "fairshare: the recorded share is $age s old, re-applying"
+        cmd_apply "$ceiling" >/dev/null 2>&1 || {
+            scgkeg_log "WARNING: fairshare aged re-apply failed"
+            return 0
+        }
+        return 0
+    fi
     # The count moved: the slices the kernel holds are no longer what the
     # ceiling divided by the active devices says they should be.
     scgkeg_log "fairshare: active devices $want -> $now, re-applying"
