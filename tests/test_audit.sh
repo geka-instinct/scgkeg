@@ -1,4 +1,7 @@
 #!/bin/sh
+# PROOF: audit-every-state-change - every state-changing command in the module's dispatch tables writes one audit record
+# PROOF: audit-record-shape - a record carries a UTC time, a source, a dotted action and a detail, and the trail can be filtered by source
+# PROOF: audit-never-blocks - a trail that cannot be written does not fail the command it describes
 # The audit trail: one line per state-changing command, readable long after the
 # diagnostic log has rotated away.
 #
