@@ -40,10 +40,12 @@ Device: unknown (no device record supplied)
 | `coverage-state-names-no-enforcement` | `test_coverage` | the four states are supported, limited, unsupported and unknown, and no line says a limit is in force | 37 passed, 0 failed |
 | `coverage-portal-unproven` | `test_coverage` | the portal line says that the login page appearing to a client is unproven rather than reporting a working portal | 37 passed, 0 failed |
 | `coverage-stale-measurement-is-unknown` | `test_coverage` | a recorded measurement whose policy signature no longer matches is reported unknown with the command to re-measure, never as a measurement | 37 passed, 0 failed |
-| `fairshare-tick-retries-partial` | `test_fairshare_tick` | a share some devices refused is retried on the next tick instead of being left as recorded | 15 passed, 0 failed |
-| `fairshare-tick-uses-current-ceiling` | `test_fairshare_tick` | with a policy in force that disagrees with the recorded ceiling, the tick divides the policy, not the recorded number | 15 passed, 0 failed |
-| `fairshare-tick-keeps-the-last-ceiling-without-a-policy` | `test_fairshare_tick` | with no policy in force the tick keeps the last recorded ceiling and says so, rather than dropping to no limit | 15 passed, 0 failed |
-| `fairshare-tick-follows-the-device-set` | `test_fairshare_tick` | a swap that keeps the count the same still re-applies, because the devices are not the ones the share was written for | 15 passed, 0 failed |
+| `fairshare-tick-retries-partial` | `test_fairshare_tick` | a share some devices refused is retried on the next tick instead of being left as recorded | 20 passed, 0 failed |
+| `fairshare-tick-uses-current-ceiling` | `test_fairshare_tick` | with a policy in force that disagrees with the recorded ceiling, the tick divides the policy, not the recorded number | 20 passed, 0 failed |
+| `fairshare-tick-keeps-the-last-ceiling-without-a-policy` | `test_fairshare_tick` | with no policy in force the tick keeps the last recorded ceiling and says so, rather than dropping to no limit | 20 passed, 0 failed |
+| `fairshare-tick-settles-a-held-pass` | `test_fairshare_tick` | a pass where every device keeps its own lower limit is recorded, so the tick settles instead of re-firing the same held pass every cycle | 20 passed, 0 failed |
+| `fairshare-status-held-is-not-a-share` | `test_fairshare_tick` | a held pass reports that no share is in place instead of printing a slice no device is carrying | 20 passed, 0 failed |
+| `fairshare-tick-follows-the-device-set` | `test_fairshare_tick` | a swap that keeps the count the same still re-applies, because the devices are not the ones the share was written for | 20 passed, 0 failed |
 | `groups-records-validated` | `test_groups` | a group name and its members are validated at the store: a duplicate name, an invalid name, a name carrying the record separator, and an invalid device address are each refused | 34 passed, 0 failed |
 | `ipv6-gate` | `test_ipv6` | the IPv6 gate mirrors the IPv4 shape and reports partial coverage | 132 passed, 0 failed |
 | `portal-trial-expiry-removal` | `test_portal` | an expired trial removes every chain it installed, not just the nat jump | 412 passed, 0 failed |
@@ -128,7 +130,7 @@ What `check` regenerates this file from. Editing it is editing the file.
 device: unknown (no device record supplied)
 result: test_audit|51 passed, 0 failed
 result: test_coverage|37 passed, 0 failed
-result: test_fairshare_tick|15 passed, 0 failed
+result: test_fairshare_tick|20 passed, 0 failed
 result: test_groups|34 passed, 0 failed
 result: test_ipv6|132 passed, 0 failed
 result: test_portal|412 passed, 0 failed

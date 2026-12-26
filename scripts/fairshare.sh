@@ -95,6 +95,7 @@ state_write() {
         printf 'held=%s\n' "${6:-0}"
         printf 'owned=%s\n' "${7:-}"
         printf 'devices=%s\n' "${8:-}"
+        printf 'mode=%s\n' "${9:-applied}"
         printf 'applied_epoch=%s\n' "$("$SCGKEG_DATE" -u '+%s' 2>/dev/null)"
     } > "$FAIRSHARE_STATE.new" 2>/dev/null || return 1
     "$SCGKEG_CHMOD" 0600 "$FAIRSHARE_STATE.new" 2>/dev/null || true
@@ -199,10 +200,14 @@ cmd_apply() {
         fi
     done < "$LIST_FILE"
     "$SCGKEG_RM" -f "$LIST_FILE" 2>/dev/null || true
+    seen_list=$(active_devices | "$SCGKEG_AWK" '{ print $1 }' | "$SCGKEG_SORT" | "$SCGKEG_TR" '\n' ' ')
     if [ "$applied" -eq 0 ] && [ "$held" -eq "$count" ]; then
-        # Every device carries a lower limit of its own. Nothing was changed,
-        # and recording a share here would claim a slice no device is on.
+        # Every device carries a lower limit of its own, so no share is in
+        # place. The state is still written, marked held: without it the tick
+        # cannot tell that this pass has already been settled, and it re-fires
+        # the same held pass every cycle, writing an audit record each time.
         scgkeg_audit fairshare.held "ceiling=$total devices=$count share=$share"
+        state_write "$total" "$count" "$share" "$("$SCGKEG_DATE" -u '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" 0 "$held" "" "$seen_list" held || return 1
         printf 'nothing to apply: all %s devices carry their own limit below the %s share\n' "$count" "$share"
         return 0
     fi
@@ -214,8 +219,7 @@ cmd_apply() {
         printf 'refused: none of the %s devices accepted the share, so nothing is recorded as applied\n' "$count" >&2
         return 1
     fi
-    seen_list=$(active_devices | "$SCGKEG_AWK" '{ print $1 }' | "$SCGKEG_SORT" | "$SCGKEG_TR" '\n' ' ')
-    state_write "$total" "$count" "$share" "$("$SCGKEG_DATE" -u '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" "$failed" "$held" "$owned_list" "$seen_list" || return 1
+    state_write "$total" "$count" "$share" "$("$SCGKEG_DATE" -u '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" "$failed" "$held" "$owned_list" "$seen_list" applied || return 1
     if [ "$failed" -gt 0 ]; then
         scgkeg_warn "fairshare: $failed of $count devices did not accept the share"
         scgkeg_audit fairshare.partial "ceiling=$total devices=$count share=$share failed=$failed"
@@ -243,7 +247,14 @@ cmd_status() {
         printf 'ceiling source: policy in force\n'
     fi
     printf 'devices: %s\n' "$(state_field count)"
-    printf 'share: %s kbit/s\n' "$(state_field share)"
+    if [ "$(state_field mode)" = "held" ]; then
+        # Nothing is carrying the share: every device keeps a lower limit of its
+        # own. Printing the share here would be the screen claiming a limit that
+        # is not in place.
+        printf 'share: none in place: every device keeps its own lower limit below the %s kbit/s share\n' "$(state_field share)"
+    else
+        printf 'share: %s kbit/s\n' "$(state_field share)"
+    fi
     printf 'applied_at: %s\n' "$(state_field applied_at)"
     failed=$(state_field failed)
     case "$failed" in ''|0) ;; *) printf 'partly applied: %s device(s) did not accept the share\n' "$failed" ;; esac
@@ -251,6 +262,10 @@ cmd_status() {
     case "$held" in ''|0) ;; *) printf 'held: %s device(s) keep their own lower limit\n' "$held" ;; esac
     now=$(active_devices | "$SCGKEG_GREP" -c . 2>/dev/null || printf 0)
     printf 'active now: %s\n' "$now"
+    if [ "$(state_field mode)" = "held" ]; then
+        printf 'held: no fair share is in place, so there are no slices to be stale\n'
+        return 0
+    fi
     if [ "$now" != "$(state_field count)" ]; then
         printf 'stale: the number of active devices changed, so the slices no longer match\n'
     fi

@@ -60,7 +60,14 @@ rm -f "$ST"
 : > "$ENGINE_LOG"
 out=$(run_fair apply 6000 2>&1) || fail "apply failed when every device keeps its own limit"
 assert_contains "$out" "nothing to apply" "the result says nothing was applied"
-[ -f "$ST" ] && fail "a share no device took was recorded as applied" || pass "nothing is recorded when every device keeps its own limit"
+# A held pass writes state now, so the tick can settle instead of re-firing the
+# same pass every cycle - but it must not be recorded as a share in place.
+if [ -f "$ST" ]; then
+    assert_eq "$(sed -n 's/^mode=//p' "$ST")" "held" "a held pass is recorded as held, not as an applied share"
+    assert_eq "$(sed -n 's/^share=//p' "$ST")" "3000" "the held record keeps the share it refused to apply"
+else
+    fail "a held pass recorded nothing at all, so the tick cannot settle it"
+fi
 assert_contains "$(cat "$AUDIT" 2>/dev/null)" "fairshare.held" "the audit trail records that the devices held their own limits"
 
 # (e) a share older than the allowed age is stale even when the count matches
