@@ -47,6 +47,8 @@ Device: unknown (no device record supplied)
 | `quota-grant` | `test_quotas` | an extra quota can be granted and is counted | 117 passed, 0 failed |
 | `rollback-auto` | `test_rollback` | a failed apply or connectivity test restores the previous policy and logs why | 265 passed, 0 failed |
 | `external-rules-safe` | `test_rollback` | only SCGKEG's own rules are removed | 265 passed, 0 failed |
+| `undo-carries-its-files` | `test_undo_files` | an undo point records the policy files it captured with whether each existed, and a restore touches only the files it names | 11 passed, 0 failed |
+| `undo-old-point-refused` | `test_undo_files` | a point taken before that list existed is refused with a reason and changes no file | 11 passed, 0 failed |
 
 ## What this ledger cannot prove
 
@@ -83,6 +85,7 @@ These are asserted by nothing here and need a real device:
 - `test_timebase` declares no claim
 - `test_timers` declares no claim
 - `test_tool_resolution` declares no claim
+- `test_undo` declares no claim
 - `test_update_json` declares no claim
 - `test_versioncode` declares no claim
 - `test_webui_audit` declares no claim
@@ -91,6 +94,7 @@ These are asserted by nothing here and need a real device:
 - `test_webui_i18n` declares no claim
 - `test_webui_job` declares no claim
 - `test_webui_status` declares no claim
+- `test_webui_undo` declares no claim
 
 ## Provenance
 
@@ -105,4 +109,5 @@ result: test_portal|399 passed, 0 failed
 result: test_proof_ledger|25 passed, 0 failed
 result: test_quotas|117 passed, 0 failed
 result: test_rollback|265 passed, 0 failed
+result: test_undo_files|11 passed, 0 failed
 ```

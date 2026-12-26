@@ -1,4 +1,6 @@
 #!/bin/sh
+# PROOF: undo-carries-its-files - an undo point records the policy files it captured with whether each existed, and a restore touches only the files it names
+# PROOF: undo-old-point-refused - a point taken before that list existed is refused with a reason and changes no file
 # What an undo point is allowed to remove. A point that holds a copy of one
 # file must not delete the policy files it never captured: "the point has no
 # copy of this" and "this did not exist then" are different facts, and only
