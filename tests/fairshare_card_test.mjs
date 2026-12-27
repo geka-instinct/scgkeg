@@ -58,7 +58,7 @@ const ABOVE = dict['fair.aboveShare'];
 const policyStatus = [
     'ceiling: 1024 kbit/s',
     'ceiling source: policy in force',
-    'ceiling applies to: traffic without its own device limit',
+    'ceiling applies: traffic without its own device limit',
     'devices: 2',
     'carrying: 1 of 2',
     'above: 1 device(s) keep a limit above the share, so the total can exceed the ceiling',
@@ -76,18 +76,18 @@ check(
 const typedStatus = [
     'ceiling: 1024 kbit/s',
     'ceiling source: last recorded, because no policy is in force',
-    'ceiling applies to: traffic without its own device limit',
+    'ceiling applies: nothing; no policy is in force, so this ceiling is a division target and is not applied to any device',
     'devices: 2',
     'carrying: 1 of 2',
     'above: 1 device(s) keep a limit above the share, so the total can exceed the ceiling',
-    'note: a device with its own limit can exceed the ceiling',
+    'note: a device with its own limit can exceed the share; the ceiling is only a division target here',
     'share: 512 kbit/s',
 ].join('\n');
 
 check(
-    'a ceiling with no policy behind it says the same thing, because the tree behaves the same way',
+    'with no policy the card says the ceiling is only a division target',
     typedStatus,
-    `512 kbit/s each to 1 of 2 devices, ceiling 1024 kbit/s. ${ABOVE.replace('{count}', '1')} ${BINDS}`,
+    `512 kbit/s each to 1 of 2 devices, ceiling 1024 kbit/s. ${ABOVE.replace('{count}', '1')} ${dict['fair.divisionTarget']}`,
 );
 
 // A device-set change is a device change, and a policy change is a policy
@@ -95,7 +95,7 @@ check(
 const deviceStale = [
     'ceiling: 1024 kbit/s',
     'ceiling source: policy in force',
-    'ceiling applies to: traffic without its own device limit',
+    'ceiling applies: traffic without its own device limit',
     'devices: 3',
     'carrying: 3 of 3',
     'stale: applied 4000 s ago',
@@ -110,7 +110,7 @@ check(
 const policyStale = [
     'ceiling: 1024 kbit/s',
     'ceiling source: policy in force',
-    'ceiling applies to: traffic without its own device limit',
+    'ceiling applies: traffic without its own device limit',
     'devices: 2',
     'carrying: 2 of 2',
     'stale: the policy changed since this share was applied (1024 kbit/s applied, 4096 kbit/s now)',
@@ -126,7 +126,7 @@ check(
 const partial = [
     'ceiling: 1024 kbit/s',
     'ceiling source: policy in force',
-    'ceiling applies to: traffic without its own device limit',
+    'ceiling applies: traffic without its own device limit',
     'devices: 4',
     'carrying: 1 of 4',
     'share: 256 kbit/s',
@@ -141,7 +141,7 @@ check(
 const noAbove = [
     'ceiling: 1024 kbit/s',
     'ceiling source: policy in force',
-    'ceiling applies to: traffic without its own device limit',
+    'ceiling applies: traffic without its own device limit',
     'devices: 2',
     'carrying: 2 of 2',
     'share: 512 kbit/s',

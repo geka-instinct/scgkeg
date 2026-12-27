@@ -490,7 +490,6 @@ export default {
   "fair.aboveShare": "{count} device(s) keep a limit above the share.",
   "fair.divisionTarget": "The ceiling is a division target, not a cap: fair sharing divides it and does not enforce it globally.",
   "fair.ceilingBinds": "The ceiling applies to traffic without a device limit of its own, so a device with its own limit can exceed it.",
-  "fair.ceilingEnforced": "The ceiling is enforced globally by the policy in force, so a device limit above the share is still capped by it.",
   "fair.rateLabel": "Ceiling",
   "fair.preview": "Preview",
   "fair.apply": "Apply fair share",

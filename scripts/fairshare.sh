@@ -270,27 +270,42 @@ cmd_apply() {
 
 cmd_status() {
     [ -f "$FAIRSHARE_STATE" ] || { printf 'no fair share applied\n'; return 0; }
-    printf 'ceiling: %s kbit/s\n' "$(state_field ceiling)"
-    if [ -z "$(recorded_rate)" ]; then
+    # The sentence under the ceiling is decided by two facts and nothing else:
+    # whether a policy is in force, and whether the ceiling the state recorded
+    # is the one that policy carries. Every combination is written out here, and
+    # the status prints one of these lines and no other. Patching the sentence
+    # in place is how it moved from one false claim to the next; a sentence read
+    # off a table cannot drift one case at a time.
+    #
+    #   policy in force | recorded ceiling | what the status says
+    #   ----------------|------------------|------------------------------------
+    #   yes             | same             | applies to traffic without its own
+    #                   |                  | device limit; a device with its own
+    #                   |                  | limit can exceed it
+    #   yes             | different        | the policy's rate is what applies; the
+    #                   |                  | recorded one is named as not applied
+    #   no              | any              | a division target: no policy is in
+    #                   |                  | force, so nothing applies it
+    _st_recorded=$(state_field ceiling)
+    _st_policy=$(recorded_rate)
+    printf 'ceiling: %s kbit/s\n' "$_st_recorded"
+    if [ -z "$_st_policy" ]; then
         # The share keeps the last ceiling it was applied with, and saying so is
         # the difference between a limit that is still there and one that looks
         # like it came from a policy that no longer exists.
         _st_from_policy=0
         printf 'ceiling source: last recorded, because no policy is in force\n'
+        printf 'ceiling applies: nothing; no policy is in force, so this ceiling is a division target and is not applied to any device\n'
     else
         _st_from_policy=1
         printf 'ceiling source: policy in force\n'
+        if [ "$_st_recorded" = "$_st_policy" ]; then
+            printf 'ceiling applies: traffic without its own device limit\n'
+        else
+            printf 'ceiling applied: %s kbit/s, from the policy in force\n' "$_st_policy"
+            printf 'ceiling recorded: %s kbit/s, from an earlier pass, not applied\n' "$_st_recorded"
+        fi
     fi
-    # Whether the ceiling is enforced is a fact about where it came from, and
-    # the status is the surface a CLI user reads. It prints the answer once so
-    # the card and the note below cannot drift apart: with a policy in force
-    # the engine enforces the ceiling through reconcile and apply_global, and
-    # without one fair sharing only divides the number it was given.
-    # What the ceiling applies to does not depend on where it came from: the
-    # global limit is a sibling of the device classes, so it bounds the traffic
-    # that has no device limit of its own. A device with its own limit can
-    # exceed it. Saying "enforced" here was the false claim in executable form.
-    printf 'ceiling applies to: traffic without its own device limit\n'
     printf 'devices: %s\n' "$(state_field count)"
     # How many devices actually carry the share, which is not the number the
     # pass addressed: a device that refused, or one held at its own lower
@@ -318,7 +333,11 @@ cmd_status() {
         # in the words a person needs: a device with its own limit can exceed
         # the global one.
         printf 'above: %s device(s) keep a limit above the share, so the total can exceed the ceiling\n' "$_st_above"
-        printf 'note: a device with its own limit can exceed the ceiling\n'
+        if [ "$_st_from_policy" = 1 ]; then
+            printf 'note: a device with its own limit can exceed the ceiling\n'
+        else
+            printf 'note: a device with its own limit can exceed the share; the ceiling is only a division target here\n'
+        fi
     fi
     if [ "$(state_field mode)" = "held" ]; then
         # Nothing is carrying the share: every device keeps a lower limit of its

@@ -698,11 +698,16 @@ export function fairshareStatusLine(text, t) {
   };
   const carrying = field("carrying");
   const carryingCount = carrying ? carrying.split(" of ")[0] : field("devices");
+  // When the policy carries a different rate from the one the state recorded,
+  // the status names the applied rate and the recorded one separately. The
+  // card shows the rate that is actually in the kernel, not the stale number.
+  const applied = field("ceiling applied");
+  const ceilingShown = applied ? applied.split(" ")[0] : field("ceiling");
   const line = t("fair.inForce", {
     share: field("share"),
     carrying: carryingCount,
     count: field("devices"),
-    ceiling: field("ceiling"),
+    ceiling: ceilingShown,
   });
   let reason = "";
   if (/^stale: the policy changed/m.test(body)) reason = t("fair.stalePolicy");
@@ -715,11 +720,13 @@ export function fairshareStatusLine(text, t) {
   // slot where the number goes.
   const aboveMatch = /^(\d+)/.exec(above);
   const aboveCount = aboveMatch ? aboveMatch[1] : above;
-  // The ceiling is a sibling of the device classes, not a cap over them, so a
-  // device with its own limit can exceed it. That is true whatever the ceiling
-  // came from, and the card says it once instead of branching on a source that
-  // does not change the answer.
-  const capSentence = t("fair.ceilingBinds");
+  // Two facts decide the sentence, the same two the status reads off its
+  // table: whether a policy is in force, and therefore whether anything applies
+  // the ceiling at all. A policy ceiling is applied to traffic without its own
+  // device limit, and a device with its own limit can exceed it; a ceiling with
+  // no policy behind it is only a division target and is applied to nothing.
+  const appliedCeiling = /^ceiling applies: traffic without its own device limit/m.test(body);
+  const capSentence = appliedCeiling ? t("fair.ceilingBinds") : t("fair.divisionTarget");
   const note = ` ${t("fair.aboveShare", { count: aboveCount })} ${capSentence}`;
   return reason ? `${line} ${reason}${note}` : `${line}${note}`;
 }
