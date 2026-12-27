@@ -155,21 +155,38 @@ assert_not_contains "$(sed -n 's/^owned=//p' "$STATE/data/fairshare.state" 2>/de
 status=$(run_script fairshare.sh status 2>&1)
 assert_contains "$status" "carrying: 0 of 2" "the status says how many devices actually carry the share, not how many were addressed"
 assert_contains "$status" "above: 1 device(s)" "the status names the device held above the share"
-assert_contains "$status" "ceiling enforced: yes" "the status says a policy ceiling is enforced"
-assert_contains "$status" "the ceiling is enforced globally by the policy in force" "the above-share line says a policy ceiling is enforced"
-assert_not_contains "$status" "so the total can exceed the ceiling" "the above-share line does not claim the total can exceed a policy ceiling"
-assert_contains "$status" "note: the ceiling is enforced globally by the policy in force" "with LIMIT_KPS in force the status does not call the ceiling a division target"
-assert_not_contains "$status" "division target" "the status does not claim a policy ceiling is only divided"
+# Case 1 of the table: a policy is in force and the recorded ceiling is the one
+# it carries, so that ceiling is what the default class holds.
+assert_contains "$status" "ceiling applies: traffic without its own device limit" "with a policy in force the status says what the ceiling applies to"
+assert_contains "$status" "note: a device with its own limit can exceed the ceiling" "with a policy in force the note says a device can exceed the ceiling"
+assert_not_contains "$status" "enforced globally" "the status does not claim the ceiling is enforced over the devices"
+assert_not_contains "$status" "ceiling recorded:" "with the policy and the recorded ceiling equal, nothing is reported as unapplied"
 
-# With no policy the same status must say the ceiling is not enforced, and must
-# not borrow the sentence that belongs to a policy ceiling.
+# The sentence does not depend on where the ceiling came from: with no policy
+# the status says the same thing about what the ceiling applies to, because the
+# tree behaves the same way either way.
 rm -f "$POL"
 status_no=$(run_script fairshare.sh status 2>&1)
-assert_contains "$status_no" "ceiling enforced: no" "with no policy the status says the ceiling is not enforced"
+# Case 3 of the table: no policy, so nothing applies the recorded ceiling and
+# the status has to say that rather than borrow the sentence that describes an
+# applied one.
+assert_contains "$status_no" "ceiling applies: nothing; no policy is in force" "with no policy the status says nothing applies the ceiling"
+assert_contains "$status_no" "the ceiling is only a division target here" "with no policy the note says the ceiling is only a division target"
+assert_not_contains "$status_no" "ceiling applies: traffic without its own device limit" "with no policy the status does not claim the ceiling is applied"
 case "$status_no" in
     *"enforced globally"*) fail "the status claimed a global enforcement with no policy" ;;
     *) pass "the status does not claim a global enforcement that is not there" ;;
 esac
+
+# Case 2 of the table: a policy is in force but the state recorded a different
+# ceiling, so the policy's rate is what applies and the recorded one is named as
+# not applied. The claim must not be attached to the wrong number.
+printf 'LIMIT_KPS=6000\n' > "$POL"
+sed -i 's/^ceiling=.*/ceiling=12000/' "$STATE/data/fairshare.state"
+status_mismatch=$(run_script fairshare.sh status 2>&1)
+assert_contains "$status_mismatch" "ceiling applied: 6000 kbit/s, from the policy in force" "a policy rate that differs from the recorded ceiling is named as what applies"
+assert_contains "$status_mismatch" "ceiling recorded: 12000 kbit/s, from an earlier pass, not applied" "the recorded ceiling is named as not applied"
+assert_not_contains "$status_mismatch" "ceiling applies: traffic without its own device limit" "the applied sentence is not used for a ceiling that is not the recorded one"
 
 # (n) the ceiling is raised underneath an explicit limit. The limit survives the
 # raise, the slices recompute from the new ceiling, and the device is still
@@ -198,6 +215,6 @@ assert_not_contains "$(sed -n 's/^owned=//p' "$STATE/data/fairshare.state")" "aa
 status_raise=$(run_script fairshare.sh status 2>&1)
 assert_contains "$status_raise" "ceiling: 8192 kbit/s" "the status reports the raised ceiling"
 assert_contains "$status_raise" "above: 1 device(s)" "the device is still named as above the share"
-assert_contains "$status_raise" "note: the ceiling is enforced globally by the policy in force" "the raised ceiling is a policy ceiling and is described as enforced"
+assert_contains "$status_raise" "ceiling applies: traffic without its own device limit" "the raised ceiling is described by what it applies to"
 
 finish

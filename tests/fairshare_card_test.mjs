@@ -50,8 +50,7 @@ const check = (name, text, expected) => {
     else cases.push([false, `${name}\n  expected: ${expected}\n  got:      ${out}`]);
 };
 
-const ENFORCED = dict['fair.ceilingEnforced'];
-const DIVIDED = dict['fair.divisionTarget'];
+const BINDS = dict['fair.ceilingBinds'];
 const ABOVE = dict['fair.aboveShare'];
 
 // The status text the script prints, field for field, for a partial pass with a
@@ -59,36 +58,57 @@ const ABOVE = dict['fair.aboveShare'];
 const policyStatus = [
     'ceiling: 1024 kbit/s',
     'ceiling source: policy in force',
-    'ceiling enforced: yes',
+    'ceiling applies: traffic without its own device limit',
     'devices: 2',
     'carrying: 1 of 2',
-    'above: 1 device(s) keep a limit above the share; the ceiling is enforced globally by the policy in force',
-    'note: the ceiling is enforced globally by the policy in force',
+    'above: 1 device(s) keep a limit above the share, so the total can exceed the ceiling',
+    'note: a device with its own limit can exceed the ceiling',
     'share: 512 kbit/s',
 ].join('\n');
 
 check(
-    'a policy ceiling is called enforced, and the above-share sentence appears once',
+    'the card says what the ceiling applies to, and the above-share sentence appears once',
     policyStatus,
-    `512 kbit/s each to 1 of 2 devices, ceiling 1024 kbit/s. ${ABOVE.replace('{count}', '1')} ${ENFORCED}`,
+    `512 kbit/s each to 1 of 2 devices, ceiling 1024 kbit/s. ${ABOVE.replace('{count}', '1')} ${BINDS}`,
 );
 
 // The same status with no policy in force: the ceiling is only divided.
 const typedStatus = [
     'ceiling: 1024 kbit/s',
     'ceiling source: last recorded, because no policy is in force',
-    'ceiling enforced: no',
+    'ceiling applies: nothing; no policy is in force, so this ceiling is a division target and is not applied to any device',
     'devices: 2',
     'carrying: 1 of 2',
     'above: 1 device(s) keep a limit above the share, so the total can exceed the ceiling',
-    'note: the ceiling is a division target, not a cap: fair sharing divides it and does not enforce it globally',
+    'note: a device with its own limit can exceed the share; the ceiling is only a division target here',
     'share: 512 kbit/s',
 ].join('\n');
 
 check(
-    'a typed ceiling is called a division target',
+    'with no policy the card says the ceiling is only a division target',
     typedStatus,
-    `512 kbit/s each to 1 of 2 devices, ceiling 1024 kbit/s. ${ABOVE.replace('{count}', '1')} ${DIVIDED}`,
+    `512 kbit/s each to 1 of 2 devices, ceiling 1024 kbit/s. ${ABOVE.replace('{count}', '1')} ${dict['fair.divisionTarget']}`,
+);
+
+// Case B of the table: the policy carries a different rate from the one the
+// state recorded. The status names the applied rate and the recorded one
+// separately, and the card has to show the applied rate and the applied
+// sentence - not the division-target sentence, which is false here.
+const policyDiffers = [
+    'ceiling: 12000 kbit/s',
+    'ceiling source: policy in force',
+    'ceiling applied: 6000 kbit/s, from the policy in force',
+    'ceiling recorded: 12000 kbit/s, from an earlier pass, not applied',
+    'devices: 2',
+    'carrying: 1 of 2',
+    'above: 1 device(s) keep a limit above the share, so the total can exceed the ceiling',
+    'note: a device with its own limit can exceed the ceiling',
+    'share: 3000 kbit/s',
+].join('\n');
+check(
+    'a policy rate that differs from the recorded ceiling is the rate the card shows, with the applied sentence',
+    policyDiffers,
+    `3000 kbit/s each to 1 of 2 devices, ceiling 6000 kbit/s. ${ABOVE.replace('{count}', '1')} ${BINDS}`,
 );
 
 // A device-set change is a device change, and a policy change is a policy
@@ -96,7 +116,7 @@ check(
 const deviceStale = [
     'ceiling: 1024 kbit/s',
     'ceiling source: policy in force',
-    'ceiling enforced: yes',
+    'ceiling applies: traffic without its own device limit',
     'devices: 3',
     'carrying: 3 of 3',
     'stale: applied 4000 s ago',
@@ -111,7 +131,7 @@ check(
 const policyStale = [
     'ceiling: 1024 kbit/s',
     'ceiling source: policy in force',
-    'ceiling enforced: yes',
+    'ceiling applies: traffic without its own device limit',
     'devices: 2',
     'carrying: 2 of 2',
     'stale: the policy changed since this share was applied (1024 kbit/s applied, 4096 kbit/s now)',
@@ -127,7 +147,7 @@ check(
 const partial = [
     'ceiling: 1024 kbit/s',
     'ceiling source: policy in force',
-    'ceiling enforced: yes',
+    'ceiling applies: traffic without its own device limit',
     'devices: 4',
     'carrying: 1 of 4',
     'share: 256 kbit/s',
@@ -142,7 +162,7 @@ check(
 const noAbove = [
     'ceiling: 1024 kbit/s',
     'ceiling source: policy in force',
-    'ceiling enforced: yes',
+    'ceiling applies: traffic without its own device limit',
     'devices: 2',
     'carrying: 2 of 2',
     'share: 512 kbit/s',
