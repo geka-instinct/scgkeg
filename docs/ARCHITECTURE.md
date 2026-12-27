@@ -86,7 +86,16 @@ on `1:1`: HTB never lets a child exceed its parent's ceil, so a device
 limit above a too-small total was silently capped at the global rate —
 and the module used to verify only the leaf's own rate, so it reported
 success. A per-device limit therefore dominates the global limit
-regardless of the order they were applied in or which is larger. The
+regardless of the order they were applied in or which is larger: a device with
+its own limit can exceed the global one. The global download limit is a sibling
+of the device classes under `1:1`, not a cap over them, so it bounds only the
+traffic that reaches the default class `1:10`, which is traffic with no device
+class of its own. The same holds on upload: the global catch-all police filter
+sits at prio 999, the device police filters at 10-99, and a u32 filter with an
+action is terminal, so a device's upload traffic never reaches the catch-all.
+Making the global limit bind over the device limits means putting the device
+classes under the global cap class and moving the global police ahead of the
+device filters, which is a change to the hierarchy rather than a setting. The
 total is recomputed on every global apply, device apply, device removal
 and reconcile cycle (`apply_total_class()` in `scripts/qos_engine.sh`),
 and the status, proof and doctor outputs report each device's effective

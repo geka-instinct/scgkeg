@@ -250,7 +250,7 @@ export default {
   "devices.durationPlaceholder": "30m (opt.)",
   "devices.limitRemoved": "Limit removed from {ip}.",
   "devices.hint1": "A device limit follows the device: it is tied to the MAC address and moves by itself when the phone gets a new IP. It cannot follow a phone that changes its MAC (Android's \"rotating\" private address). With a duration the limit ends by itself and the previous limit comes back. Soft-block throttles a device to about 1 kbit/s without disconnecting it.",
-  "devices.hint2": "Per-device limits need iproute2 <code>tc</code> with htb support. A global limit is not required: the first device limit builds the htb tree by itself and every other device keeps full speed. BusyBox tc cannot do this, and the page says so instead of showing a fake success. Limits are dual-stack: each device also gets an IPv6 filter per global IPv6 address — download shares one cap with IPv4, upload is policed per protocol (so upload can reach up to twice the rate across both protocols). If this phone's tc rejects IPv6 filters, IPv4 limits still work and the page reports IPv6 as unsupported instead of shaped.",
+  "devices.hint2": "Per-device limits need iproute2 <code>tc</code> with htb support. A global limit is not required: the first device limit builds the htb tree by itself and every other device keeps full speed. BusyBox tc cannot do this, and the page says so instead of showing a fake success. Limits are dual-stack: each device also gets an IPv6 filter per global IPv6 address — download shares one cap with IPv4, upload is policed per protocol (so upload can reach up to twice the rate across both protocols). If this phone's tc rejects IPv6 filters, IPv4 limits still work and the page reports IPv6 as unsupported instead of shaped. The global limit covers traffic without a device limit of its own: a device with its own limit can exceed it.",
 
   // --- clients seen by the hotspot ------------------------------------
   "device.back": "Back to devices",
@@ -489,6 +489,7 @@ export default {
   "fair.stalePolicy": "The policy changed since this share was applied, so the slices are from the ceiling that no longer applies.",
   "fair.aboveShare": "{count} device(s) keep a limit above the share.",
   "fair.divisionTarget": "The ceiling is a division target, not a cap: fair sharing divides it and does not enforce it globally.",
+  "fair.ceilingBinds": "The ceiling applies to traffic without a device limit of its own, so a device with its own limit can exceed it.",
   "fair.ceilingEnforced": "The ceiling is enforced globally by the policy in force, so a device limit above the share is still capped by it.",
   "fair.rateLabel": "Ceiling",
   "fair.preview": "Preview",

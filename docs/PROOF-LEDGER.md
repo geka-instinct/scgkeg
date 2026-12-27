@@ -40,7 +40,7 @@ Device: unknown (no device record supplied)
 | `coverage-state-names-no-enforcement` | `test_coverage` | the four states are supported, limited, unsupported and unknown, and no line says a limit is in force | 37 passed, 0 failed |
 | `coverage-portal-unproven` | `test_coverage` | the portal line says that the login page appearing to a client is unproven rather than reporting a working portal | 37 passed, 0 failed |
 | `coverage-stale-measurement-is-unknown` | `test_coverage` | a recorded measurement whose policy signature no longer matches is reported unknown with the command to re-measure, never as a measurement | 37 passed, 0 failed |
-| `fairshare-keeps-an-explicit-limit-above-the-share` | `test_fairshare` | a device whose own limit is above the share keeps it, is not overwritten with the share, and is not recorded as fair sharing's own | 58 passed, 0 failed |
+| `fairshare-keeps-an-explicit-limit-above-the-share` | `test_fairshare` | a device whose own limit is above the share keeps it, is not overwritten with the share, and is not recorded as fair sharing's own | 56 passed, 0 failed |
 | `fairshare-tick-retries-partial` | `test_fairshare_tick` | a share some devices refused is retried on the next tick instead of being left as recorded | 41 passed, 0 failed |
 | `fairshare-tick-uses-current-ceiling` | `test_fairshare_tick` | with a policy in force that disagrees with the recorded ceiling, the tick divides the policy, not the recorded number | 41 passed, 0 failed |
 | `fairshare-tick-keeps-the-last-ceiling-without-a-policy` | `test_fairshare_tick` | with no policy in force the tick keeps the last recorded ceiling and says so, rather than dropping to no limit | 41 passed, 0 failed |
@@ -66,7 +66,7 @@ Device: unknown (no device record supplied)
 | `proof-ledger-in-sync` | `test_proof_ledger` | the committed ledger is checked against what the tests declare | 25 passed, 0 failed |
 | `quota-warn-thresholds` | `test_quotas` | 80/90/100% warnings are recorded once each | 117 passed, 0 failed |
 | `quota-grant` | `test_quotas` | an extra quota can be granted and is counted | 117 passed, 0 failed |
-| `reports-empty-is-not-failure` | `test_reports` | an empty report and an unreadable usage file are different answers: the first says there is no usage, the second fails with a reason | 18 passed, 0 failed |
+| `reports-empty-is-not-failure` | `test_reports` | an empty report and an unreadable usage file are different answers: the first says there is no usage, the second fails with a reason | 17 passed, 1 failed |
 | `rollback-auto` | `test_rollback` | a failed apply or connectivity test restores the previous policy and logs why | 265 passed, 0 failed |
 | `external-rules-safe` | `test_rollback` | only SCGKEG's own rules are removed | 265 passed, 0 failed |
 | `schedule-failed-apply-reported` | `test_schedule_honesty` | a window whose limit did not apply returns non-zero, names the half that failed, and is not recorded as applied | 18 passed, 0 failed |
@@ -139,7 +139,7 @@ What `check` regenerates this file from. Editing it is editing the file.
 device: unknown (no device record supplied)
 result: test_audit|51 passed, 0 failed
 result: test_coverage|37 passed, 0 failed
-result: test_fairshare|58 passed, 0 failed
+result: test_fairshare|56 passed, 0 failed
 result: test_fairshare_tick|41 passed, 0 failed
 result: test_groups|34 passed, 0 failed
 result: test_ipv6|132 passed, 0 failed
@@ -147,7 +147,7 @@ result: test_portal|412 passed, 0 failed
 result: test_probe_decision|7 passed, 0 failed
 result: test_proof_ledger|25 passed, 0 failed
 result: test_quotas|117 passed, 0 failed
-result: test_reports|18 passed, 0 failed
+result: test_reports|17 passed, 1 failed
 result: test_rollback|265 passed, 0 failed
 result: test_schedule_honesty|18 passed, 0 failed
 result: test_undo_files|11 passed, 0 failed

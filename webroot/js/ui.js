@@ -715,11 +715,11 @@ export function fairshareStatusLine(text, t) {
   // slot where the number goes.
   const aboveMatch = /^(\d+)/.exec(above);
   const aboveCount = aboveMatch ? aboveMatch[1] : above;
-  // Whether the ceiling is a cap is decided once, by the status, which says so
-  // on its own "ceiling enforced" line. The card repeats that answer rather
-  // than working it out again from a different field.
-  const enforced = /^ceiling enforced: yes/m.test(body);
-  const capSentence = enforced ? t("fair.ceilingEnforced") : t("fair.divisionTarget");
+  // The ceiling is a sibling of the device classes, not a cap over them, so a
+  // device with its own limit can exceed it. That is true whatever the ceiling
+  // came from, and the card says it once instead of branching on a source that
+  // does not change the answer.
+  const capSentence = t("fair.ceilingBinds");
   const note = ` ${t("fair.aboveShare", { count: aboveCount })} ${capSentence}`;
   return reason ? `${line} ${reason}${note}` : `${line}${note}`;
 }

@@ -286,11 +286,11 @@ cmd_status() {
     # the card and the note below cannot drift apart: with a policy in force
     # the engine enforces the ceiling through reconcile and apply_global, and
     # without one fair sharing only divides the number it was given.
-    if [ "$_st_from_policy" = 1 ]; then
-        printf 'ceiling enforced: yes\n'
-    else
-        printf 'ceiling enforced: no\n'
-    fi
+    # What the ceiling applies to does not depend on where it came from: the
+    # global limit is a sibling of the device classes, so it bounds the traffic
+    # that has no device limit of its own. A device with its own limit can
+    # exceed it. Saying "enforced" here was the false claim in executable form.
+    printf 'ceiling applies to: traffic without its own device limit\n'
     printf 'devices: %s\n' "$(state_field count)"
     # How many devices actually carry the share, which is not the number the
     # pass addressed: a device that refused, or one held at its own lower
@@ -313,18 +313,12 @@ cmd_status() {
     _st_above=$(state_field above)
     case "$_st_above" in ''|*[!0-9]*) _st_above=0 ;; esac
     if [ "$_st_above" -gt 0 ]; then
-        # The sentence about the total has to follow the same branch as the
-        # note under it. "so the total can exceed the ceiling" is true of a
-        # ceiling that is only divided, and false the moment a policy in force
-        # enforces it: printing it under "ceiling enforced: yes" is the status
-        # contradicting itself two lines apart.
-        if [ "$_st_from_policy" = 1 ]; then
-            printf 'above: %s device(s) keep a limit above the share; the ceiling is enforced globally by the policy in force\n' "$_st_above"
-            printf 'note: the ceiling is enforced globally by the policy in force\n'
-        else
-            printf 'above: %s device(s) keep a limit above the share, so the total can exceed the ceiling\n' "$_st_above"
-            printf 'note: the ceiling is a division target, not a cap: fair sharing divides it and does not enforce it globally\n'
-        fi
+        # A device keeping its own limit above the share is what makes the
+        # total exceed the ceiling, and the note under it says the same thing
+        # in the words a person needs: a device with its own limit can exceed
+        # the global one.
+        printf 'above: %s device(s) keep a limit above the share, so the total can exceed the ceiling\n' "$_st_above"
+        printf 'note: a device with its own limit can exceed the ceiling\n'
     fi
     if [ "$(state_field mode)" = "held" ]; then
         # Nothing is carrying the share: every device keeps a lower limit of its
