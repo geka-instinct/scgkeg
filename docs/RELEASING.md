@@ -47,6 +47,16 @@ The order below is not a preference: it is what the workflow in
    on main, and tag that commit. Never tag a commit whose `versionCode` is at or
    below an artifact already uploaded for the same version.
 
+   **The check that is supposed to catch this only warns.** The release job's
+   "Check the release versionCode" step prints `::warning` and carries on in
+   both bad cases - a non-numeric code, and a code at or below the version's
+   release code - so a tag can still be pushed through it. Until that step
+   fails instead of warning, this item is a human check, not a machine one:
+   read the step's log in the tag run before the release is announced. When
+   the workflow is next touched, make that step exit non-zero for both cases
+   rather than warn, so the one version mistake that can cost a release is
+   caught by the machine.
+
 4. **Wait for the test job on the merge commit to conclude success.** Tag a red
    main and the release job's `needs: test` fails anyway.
 
