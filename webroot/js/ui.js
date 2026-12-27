@@ -17,6 +17,21 @@ setTranslator(t);
 
 const $ = id => document.getElementById(id);
 
+/* ---------- backup: save, check, restore ---------- */
+// The bridge has no file picker, so the path is typed. Restore arms first and
+// the label says what it will do: a restore is a state change, and the file it
+// reads may not be the one the user thinks it is, so the check runs first.
+function backupStamp() {
+  const now = new Date();
+  const pad = n => String(n).padStart(2, "0");
+  return `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}`;
+}
+
+function backupPathValue() {
+  const field = $("backupPath");
+  return (field && field.value ? field.value : "").trim();
+}
+
 function notice(message, kind = "") {
   const box = $("notice");
   if (!box) return;
@@ -2689,6 +2704,71 @@ function bind() {
       busy(button, false);
     }
   });
+  $("backupExport")?.addEventListener("click", async event => {
+    const button = event.currentTarget;
+    const path = backupPathValue() || `/sdcard/Download/scgkeg-backup-${backupStamp()}.txt`;
+    try {
+      busy(button, true);
+      const out = await runJob(t("job.backupExport"), "backup.sh", ["export", path]);
+      if ($("backupPath") && !$("backupPath").value) $("backupPath").value = path;
+      setText("backupOut", out || path);
+    } catch (error) {
+      setText("backupOut", error.message);
+    } finally {
+      busy(button, false);
+    }
+  });
+
+  $("backupVerify")?.addEventListener("click", async event => {
+    const button = event.currentTarget;
+    const path = backupPathValue();
+    if (!path) {
+      setText("backupOut", t("backup.needPath"));
+      return;
+    }
+    try {
+      busy(button, true);
+      const read = await api.backupVerify(path);
+      setText("backupOut", read.ok ? String(read.stdout || "") : t("common.notAvailable", { detail: orUnknown(read.stderr || read.code) }));
+    } catch (error) {
+      setText("backupOut", error.message);
+    } finally {
+      busy(button, false);
+    }
+  });
+
+  $("backupRestore")?.addEventListener("click", async event => {
+    const button = event.currentTarget;
+    const path = backupPathValue();
+    if (!path) {
+      setText("backupOut", t("backup.needPath"));
+      return;
+    }
+    if (!button.dataset.armed) {
+      button.dataset.armed = "1";
+      button.dataset.label = button.textContent;
+      button.textContent = t("backup.confirm");
+      clearTimeout(button._disarmTimer);
+      button._disarmTimer = setTimeout(() => {
+        delete button.dataset.armed;
+        if (button.dataset.label) button.textContent = button.dataset.label;
+      }, 6000);
+      return;
+    }
+    clearTimeout(button._disarmTimer);
+    delete button.dataset.armed;
+    if (button.dataset.label) button.textContent = button.dataset.label;
+    try {
+      busy(button, true);
+      setText("backupOut", await runJob(t("job.backupImport"), "backup.sh", ["import", path]));
+      await refreshDashboard();
+    } catch (error) {
+      setText("backupOut", error.message);
+    } finally {
+      busy(button, false);
+    }
+  });
+
   $("refreshAll")?.addEventListener("click", async () => {
     const button = $("refreshAll");
     try {
