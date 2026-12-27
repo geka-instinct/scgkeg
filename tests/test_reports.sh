@@ -65,7 +65,11 @@ assert_eq "$(ls -l "$D" | awk '{print $5}')" "$before" "the reports do not touch
 # A usage file that cannot be read is a failed read, not a week without usage.
 DATA="$STATE/data/analytics.devices"
 mkdir -p "$STATE/data"
-printf '2026-12-20|aa:bb:cc:dd:ee:01|1048576|2048|0\n' > "$DATA"
+# The row is dated from today, not from a day picked when this was written: a
+# fixed date falls out of the seven-day window as the calendar moves, and the
+# test then fails on a tree nobody touched.
+recent=$(date -u -d '1 day ago' '+%Y-%m-%d' 2>/dev/null || date -u '+%Y-%m-%d')
+printf '%s|aa:bb:cc:dd:ee:01|1048576|2048|0\n' "$recent" > "$DATA"
 before=$(run_script reports.sh top 7 5 2>&1)
 assert_contains "$before" "aa:bb:cc:dd:ee:01" "the report reads a good usage file"
 chmod 000 "$DATA"
