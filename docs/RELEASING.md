@@ -47,6 +47,30 @@ The order below is not a preference: it is what the workflow in
    on main, and tag that commit. Never tag a commit whose `versionCode` is at or
    below an artifact already uploaded for the same version.
 
+   **The release job never stamps a code.** The test job stamps an artifact on
+   every push, and it runs on a tag as well as on a branch, but that artifact is
+   not the one the release publishes: the release job builds the module as
+   written and generates `update.json` from the code in the checked-out
+   `module.prop`. So for a release the committed `versionCode` has to be the
+   release code itself and above every stamped artifact that came before it -
+   nothing on the release path will raise it for you.
+
+   **The check that is supposed to catch this only warns.** The release job's
+   "Check the release versionCode" step prints `::warning` and carries on in
+   three cases, so a tag can still be pushed through it: a non-numeric code; a
+   code *below* this version's release code; and a `version=` line that
+   `scripts/versioncode.sh release` cannot read, where the step cannot compute
+   the code it compares against, warns that it could not, and exits 0 - a
+   malformed `version=` line skips the comparison entirely. A code equal to the
+   release code is the correct state for a release and warns about nothing: the
+   step prints its info line and falls through. A code above it prints a
+   different info line and also continues. Until that step fails instead of
+   warning, this item is a human check, not a machine one: read the step's log
+   in the tag run before the release is announced. When the workflow is next
+   touched, make that step exit non-zero in each of those cases rather than
+   warn, so the one version mistake that can cost a release is caught by the
+   machine.
+
 4. **Wait for the test job on the merge commit to conclude success.** Tag a red
    main and the release job's `needs: test` fails anyway.
 
