@@ -90,6 +90,27 @@ check(
     `512 kbit/s each to 1 of 2 devices, ceiling 1024 kbit/s. ${ABOVE.replace('{count}', '1')} ${dict['fair.divisionTarget']}`,
 );
 
+// Case B of the table: the policy carries a different rate from the one the
+// state recorded. The status names the applied rate and the recorded one
+// separately, and the card has to show the applied rate and the applied
+// sentence - not the division-target sentence, which is false here.
+const policyDiffers = [
+    'ceiling: 12000 kbit/s',
+    'ceiling source: policy in force',
+    'ceiling applied: 6000 kbit/s, from the policy in force',
+    'ceiling recorded: 12000 kbit/s, from an earlier pass, not applied',
+    'devices: 2',
+    'carrying: 1 of 2',
+    'above: 1 device(s) keep a limit above the share, so the total can exceed the ceiling',
+    'note: a device with its own limit can exceed the ceiling',
+    'share: 3000 kbit/s',
+].join('\n');
+check(
+    'a policy rate that differs from the recorded ceiling is the rate the card shows, with the applied sentence',
+    policyDiffers,
+    `3000 kbit/s each to 1 of 2 devices, ceiling 6000 kbit/s. ${ABOVE.replace('{count}', '1')} ${BINDS}`,
+);
+
 // A device-set change is a device change, and a policy change is a policy
 // change: the two stale reasons are different sentences.
 const deviceStale = [

@@ -702,7 +702,8 @@ export function fairshareStatusLine(text, t) {
   // the status names the applied rate and the recorded one separately. The
   // card shows the rate that is actually in the kernel, not the stale number.
   const applied = field("ceiling applied");
-  const ceilingShown = applied ? applied.split(" ")[0] : field("ceiling");
+  const appliedRate = applied ? (applied.match(/^(\d+ kbit\/s)/) || [])[1] : "";
+  const ceilingShown = appliedRate || field("ceiling");
   const line = t("fair.inForce", {
     share: field("share"),
     carrying: carryingCount,
@@ -725,7 +726,15 @@ export function fairshareStatusLine(text, t) {
   // the ceiling at all. A policy ceiling is applied to traffic without its own
   // device limit, and a device with its own limit can exceed it; a ceiling with
   // no policy behind it is only a division target and is applied to nothing.
-  const appliedCeiling = /^ceiling applies: traffic without its own device limit/m.test(body);
+  // Three cases, the same two facts the status uses: a ceiling applied from a
+  // policy that matches the recorded one ("ceiling applies:"), a policy rate
+  // that differs from the recorded ceiling ("ceiling applied:"), and no policy
+  // at all. The first two are applied ceilings and take the applied sentence;
+  // the third is only a division target. Matching only "applies:" left the
+  // differing-rate case printing the division-target sentence beside a status
+  // that said the ceiling was applied.
+  const appliedCeiling = /^ceiling applies: traffic without its own device limit/m.test(body) ||
+    /^ceiling applied:/m.test(body);
   const capSentence = appliedCeiling ? t("fair.ceilingBinds") : t("fair.divisionTarget");
   const note = ` ${t("fair.aboveShare", { count: aboveCount })} ${capSentence}`;
   return reason ? `${line} ${reason}${note}` : `${line}${note}`;
