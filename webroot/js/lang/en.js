@@ -447,7 +447,7 @@ export default {
   "reports.hint": "Read from the recorded per-device rows, not from a live measurement. Days are UTC.",
   "reports.empty": "Nothing recorded for this period yet.",
   "backup.title": "Backup",
-  "backup.hint": "One text file with the policy and settings. Restoring keeps the current state first, so a wrong restore can itself be undone.",
+  "backup.hint": "One text file with the policy and settings. A restore copies the files it replaces first, so a wrong restore can be undone from that copy.",
   "backup.export": "Save a backup",
   "backup.pathLabel": "Backup file on the device",
   "backup.verify": "Check the file",

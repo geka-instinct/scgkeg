@@ -35,6 +35,12 @@ Device: unknown (no device record supplied)
 | `audit-every-state-change` | `test_audit` | every state-changing command the audit test enumerates in the dispatch tables of qos_engine, timers, quotas, groups and portal calls the audit writer, and the read-only commands it enumerates stay out of the trail | 51 passed, 0 failed |
 | `audit-record-shape` | `test_audit` | a record carries a UTC time, a source, a dotted action and a detail, and the trail can be filtered by source | 51 passed, 0 failed |
 | `audit-never-blocks` | `test_audit` | a trail that cannot be written does not fail the command it describes | 51 passed, 0 failed |
+| `backup-partial-import-fails` | `test_backup` | an import that could not restore an entry exits non-zero instead of reporting success | 43 passed, 0 failed |
+| `backup-skip-list-named` | `test_backup` | a partial import names every entry it skipped and the reason, rather than failing in general | 43 passed, 0 failed |
+| `backup-export-under-the-lock` | `test_backup` | the export takes the module's single-writer lock, so it cannot read a file while a writer is changing it | 43 passed, 0 failed |
+| `backup-one-moment` | `test_backup` | every file in one backup comes from the same moment, taken under that lock, with a single creation stamp | 43 passed, 0 failed |
+| `backup-replaces-what-it-carries` | `test_backup` | a restore replaces the files the backup carries and leaves every other file as it was, and says so | 43 passed, 0 failed |
+| `backup-created-stamp-checked` | `test_backup` | the creation stamp is read and checked on verify and import, and a backup without a valid one is refused | 43 passed, 0 failed |
 | `coverage-upload-is-measured` | `test_coverage` | the upload side takes its state from the upload probe's recorded verdict and the policy signature that says whether that verdict still applies, and from nothing else | 37 passed, 0 failed |
 | `coverage-no-measurement-is-unknown` | `test_coverage` | with the police installed and no recorded measurement the upload side is unknown, never supported and never limited | 37 passed, 0 failed |
 | `coverage-state-names-no-enforcement` | `test_coverage` | the four states are supported, limited, unsupported and unknown, and no line says a limit is in force | 37 passed, 0 failed |
@@ -89,7 +95,6 @@ These are asserted by nothing here and need a real device:
 ## Undeclared tests
 
 - `test_analytics` declares no claim
-- `test_backup` declares no claim
 - `test_bundled_tc` declares no claim
 - `test_counters` declares no claim
 - `test_database` declares no claim
@@ -141,6 +146,7 @@ What `check` regenerates this file from. Editing it is editing the file.
 ```
 device: unknown (no device record supplied)
 result: test_audit|51 passed, 0 failed
+result: test_backup|43 passed, 0 failed
 result: test_coverage|37 passed, 0 failed
 result: test_fairshare|62 passed, 0 failed
 result: test_fairshare_tick|41 passed, 0 failed

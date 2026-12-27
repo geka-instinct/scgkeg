@@ -1,6 +1,13 @@
 #!/bin/sh
 # Backup: export the module's state to one text file, check it, restore it.
 #
+# PROOF: backup-partial-import-fails - an import that could not restore an entry exits non-zero instead of reporting success
+# PROOF: backup-skip-list-named - a partial import names every entry it skipped and the reason, rather than failing in general
+# PROOF: backup-export-under-the-lock - the export takes the module's single-writer lock, so it cannot read a file while a writer is changing it
+# PROOF: backup-one-moment - every file in one backup comes from the same moment, taken under that lock, with a single creation stamp
+# PROOF: backup-replaces-what-it-carries - a restore replaces the files the backup carries and leaves every other file as it was, and says so
+# PROOF: backup-created-stamp-checked - the creation stamp is read and checked on verify and import, and a backup without a valid one is refused
+#
 # The properties worth testing are the ones that decide whether a restore is
 # safe: the file is a whitelist of policy files, a version this build does not
 # know is refused, a crafted name cannot write outside the two directories,
@@ -63,5 +70,94 @@ assert_contains "$list" "config/settings.conf" "settings are carried"
 assert_contains "$list" "data/global.conf" "the policy is carried"
 assert_not_contains "$list" "audit.log" "the audit trail is not carried"
 assert_not_contains "$list" "service.log" "logs are not carried"
+
+# (i) a partial import is a failure with a named list, not a success with a note
+{
+    printf 'SCGKEG-BACKUP 1\n'
+    printf 'created=2026-12-27 01:00:00\n'
+    printf -- '--- file: data/global.conf\n'
+    printf 'LIMIT_KPS=256\n\n'
+    printf -- '--- file: data/../../evil.conf\n'
+    printf 'x\n\n'
+    printf -- '--- end\n'
+} > "$TMP/partial.txt"
+partial_out=$(run_script backup.sh import "$TMP/partial.txt" 2>&1)
+partial_rc=$?
+[ "$partial_rc" -ne 0 ] && pass "a partial import exits non-zero" || fail "a partial import reported success"
+assert_contains "$partial_out" "skipped 1 entries" "the import declares how many entries it skipped"
+assert_contains "$partial_out" "data/../../evil.conf" "the import names the entry it skipped"
+assert_contains "$partial_out" "not a plain file in config/ or data/" "the import gives the reason the entry was skipped"
+assert_contains "$partial_out" "the restore is incomplete" "the import says the restore is incomplete"
+assert_eq "$(sed -n 's/^LIMIT_KPS=//p' "$CONF")" "256" "the entries it could restore were restored"
+
+# (j) the restore replaces what the backup carries and leaves the rest alone
+printf 'untouched=1\n' > "$STATE/data/group-members.conf"
+{
+    printf 'SCGKEG-BACKUP 1\n'
+    printf 'created=2026-12-27 01:00:00\n'
+    printf -- '--- file: data/global.conf\n'
+    printf 'LIMIT_KPS=384\n\n'
+    printf -- '--- end\n'
+} > "$TMP/one-file.txt"
+repl_out=$(run_script backup.sh import "$TMP/one-file.txt" 2>&1) || fail "a one-file import failed"
+assert_eq "$(sed -n 's/^LIMIT_KPS=//p' "$CONF")" "384" "the file the backup carries was replaced"
+assert_contains "$(cat "$STATE/data/group-members.conf" 2>/dev/null)" "untouched=1" "a file the backup does not carry is left as it was"
+assert_contains "$repl_out" "the restore replaced the files in this backup" "the import states what it does to the rest of the state"
+
+# (k) the export takes the lock, so it cannot read a half-written file
+mkdir -p "$SCGKEG_RUN_DIR/state.lock" 2>/dev/null || true
+printf '%s\n' "$$" > "$SCGKEG_RUN_DIR/state.lock/pid" 2>/dev/null || true
+SCGKEG_LOCK_TIMEOUT=1 run_script backup.sh export "$TMP/locked.txt" >/dev/null 2>&1
+locked_rc=$?
+[ "$locked_rc" -ne 0 ] && pass "the export waits for the state lock instead of reading past it" || fail "the export ignored the state lock"
+rm -rf "$SCGKEG_RUN_DIR/state.lock" 2>/dev/null || true
+run_script backup.sh export "$TMP/locked.txt" >/dev/null 2>&1 && pass "the export runs once the lock is free" || fail "the export failed with the lock free"
+assert_eq "$(grep -c '^created=' "$TMP/locked.txt")" "1" "one backup carries exactly one creation stamp"
+
+# (m) a backup cannot write a file this build does not export. The whitelist is
+# the format: without this gate any flat name under data/ is a legal entry, so a
+# crafted bundle rewrites the audit trail, a probe verdict, the fair-share
+# ceiling or the version guard's record, and the pre-import copy does not cover
+# what it wrote.
+printf 'keep\n' > "$STATE/data/audit.log"
+{
+    printf 'SCGKEG-BACKUP 1\n'
+    printf 'created=2026-12-27 01:00:00\n'
+    printf -- '--- file: data/audit.log\n'
+    printf 'forged line\n\n'
+    printf -- '--- file: data/fairshare.state\n'
+    printf 'ceiling=999999\n\n'
+    printf -- '--- file: data/version.seen\n'
+    printf 'forged\n\n'
+    printf -- '--- end\n'
+} > "$TMP/crafted.txt"
+run_script backup.sh verify "$TMP/crafted.txt" >/dev/null 2>&1 && fail "a crafted backup verified" || pass "a crafted backup is refused by verify"
+crafted_out=$(run_script backup.sh import "$TMP/crafted.txt" 2>&1)
+crafted_rc=$?
+[ "$crafted_rc" -ne 0 ] && pass "a crafted import exits non-zero" || fail "a crafted import reported success"
+assert_contains "$crafted_out" "this build does not export that file" "the import names why the entry was refused"
+assert_eq "$(cat "$STATE/data/audit.log" 2>/dev/null)" "keep" "the audit trail was not rewritten by a backup"
+[ -f "$STATE/data/fairshare.state" ] && fail "a crafted import wrote the fair-share state" || pass "the fair-share state was not written by a backup"
+[ -f "$STATE/data/version.seen" ] && fail "a crafted import wrote the version guard's record" || pass "the version guard's record was not written by a backup"
+
+# (l) the creation stamp is read and checked, not carried dead
+{
+    printf 'SCGKEG-BACKUP 1\n'
+    printf -- '--- file: data/global.conf\n'
+    printf 'LIMIT_KPS=512\n\n'
+    printf -- '--- end\n'
+} > "$TMP/nostamp.txt"
+run_script backup.sh verify "$TMP/nostamp.txt" >/dev/null 2>&1 && fail "a backup with no creation stamp verified" || pass "a backup with no creation stamp is refused"
+run_script backup.sh import "$TMP/nostamp.txt" >/dev/null 2>&1 && fail "a backup with no creation stamp imported" || pass "a backup with no creation stamp is refused on import"
+{
+    printf 'SCGKEG-BACKUP 1\n'
+    printf 'created=yesterday\n'
+    printf -- '--- file: data/global.conf\n'
+    printf 'LIMIT_KPS=512\n\n'
+    printf -- '--- end\n'
+} > "$TMP/badstamp.txt"
+run_script backup.sh verify "$TMP/badstamp.txt" >/dev/null 2>&1 && fail "a backup with a non-date stamp verified" || pass "a backup with a non-date stamp is refused"
+verify_out=$(run_script backup.sh verify "$BK" 2>&1)
+assert_contains "$verify_out" "created: " "verify prints the stamp it checked"
 
 finish
