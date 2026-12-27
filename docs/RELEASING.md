@@ -47,6 +47,13 @@ The order below is not a preference: it is what the workflow in
    on main, and tag that commit. Never tag a commit whose `versionCode` is at or
    below an artifact already uploaded for the same version.
 
+   **The release build does not stamp a code.** The normal artifact stamp runs
+   only in the main/branch build; the release job builds the module as written
+   and generates `update.json` from the code in the checked-out `module.prop`.
+   So for a release the committed `versionCode` has to be the release code
+   itself and above every stamped artifact that came before it - nothing on the
+   release path will raise it for you.
+
    **The check that is supposed to catch this only warns.** The release job's
    "Check the release versionCode" step prints `::warning` and carries on in
    both bad cases - a non-numeric code, and a code at or below the version's
