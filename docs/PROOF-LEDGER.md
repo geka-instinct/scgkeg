@@ -61,9 +61,9 @@ Device: unknown (no device record supplied)
 | `fairshare-tick-follows-the-device-set` | `test_fairshare_tick` | a swap that keeps the count the same still re-applies, because the devices are not the ones the share was written for | 41 passed, 0 failed |
 | `groups-records-validated` | `test_groups` | a group name and its members are validated at the store: a duplicate name, an invalid name, a name carrying the record separator, and an invalid device address are each refused | 34 passed, 0 failed |
 | `ipv6-gate` | `test_ipv6` | the IPv6 gate mirrors the IPv4 shape and reports partial coverage | 132 passed, 0 failed |
-| `portal-trial-expiry-removal` | `test_portal` | an expired trial removes every chain it installed, not just the nat jump | 412 passed, 0 failed |
-| `portal-rules-partial` | `test_portal` | the half-installed gate reads rules=partial in both directions | 412 passed, 0 failed |
-| `portal-read-clears-trial` | `test_portal` | a status read ends an expired trial and the cleared snapshot keeps what was there | 412 passed, 0 failed |
+| `portal-trial-expiry-removal` | `test_portal` | an expired trial removes every chain it installed, not just the nat jump | 399 passed, 0 failed |
+| `portal-rules-partial` | `test_portal` | the half-installed gate reads rules=partial in both directions | 399 passed, 0 failed |
+| `portal-read-clears-trial` | `test_portal` | a status read ends an expired trial and the cleared snapshot keeps what was there | 399 passed, 0 failed |
 | `probe-decision-ages-a-conclusive-verdict` | `test_probe_decision` | a conclusive verdict whose signature still matches is measured again once it is older than PROBE_MAX_AGE, and is left alone while it is fresh | 7 passed, 0 failed |
 | `probe-decision-follows-the-policy` | `test_probe_decision` | a verdict recorded for another policy signature is due again, whatever its age | 7 passed, 0 failed |
 | `probe-decision-retries-an-inconclusive` | `test_probe_decision` | an inconclusive verdict is retried after AUTO_RETRY_SECONDS and not before | 7 passed, 0 failed |
@@ -152,7 +152,7 @@ result: test_fairshare|62 passed, 0 failed
 result: test_fairshare_tick|41 passed, 0 failed
 result: test_groups|34 passed, 0 failed
 result: test_ipv6|132 passed, 0 failed
-result: test_portal|412 passed, 0 failed
+result: test_portal|399 passed, 0 failed
 result: test_probe_decision|7 passed, 0 failed
 result: test_proof_ledger|25 passed, 0 failed
 result: test_quotas|117 passed, 0 failed
